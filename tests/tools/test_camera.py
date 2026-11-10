@@ -301,6 +301,7 @@ async def test_closer_sends_that_region_and_says_it_is_a_close_up(monkeypatch, t
     assert frame.shape == (594, 1056, 3)
     assert frame[0, 0, 0] == 864 // 8 and frame[0, 0, 1] == 486 // 8  # cut at the bottom right
     assert "close-up of the bottom right of your view" in result["view"]
+    assert "never guess" in result["view"]  # the owner, 11-10: detail, not invention
     assert "closer=bottom right box=864,486,1920,1080 of 1920x1080" in caplog.text
 
 

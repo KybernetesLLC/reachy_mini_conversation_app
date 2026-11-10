@@ -80,7 +80,11 @@ REGIONS: Dict[str, Tuple[float, float]] = {  # name: (x, y), 0 the left or top e
     "bottom right": (1.0, 1.0),
     "held": (0.5, 1.0),
 }
-CLOSE_UP_NOTE = "This picture is a close-up of {where} at full detail, not your whole view."
+CLOSE_UP_NOTE = (
+    "This picture is a close-up of {where} at full detail, not your whole view. Say what you"
+    " can make out in it that you could not before. If it shows nothing more, or not what you"
+    " were asked about, say so, and never guess at what is still too small to see."
+)
 
 
 def close_box(width: int, height: int, closer: str) -> Tuple[int, int, int, int]:
