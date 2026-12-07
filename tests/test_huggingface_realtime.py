@@ -15,6 +15,7 @@ from websockets.exceptions import ConnectionClosedError
 
 import reachy_mini_conversation_app.prompts as prompts_mod
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
+from reachy_mini_conversation_app import instructions_writer as iw
 from reachy_mini_conversation_app.config import config, get_default_voice
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
@@ -62,6 +63,9 @@ def _make_fake_realtime_client(
             pass
 
         async def cancel(self, **_kw: Any) -> None:
+            pass
+
+        async def delete(self, **_kw: Any) -> None:
             pass
 
     class FakeConversation:
@@ -2295,6 +2299,15 @@ def _compose_as(handler: HuggingFaceRealtimeHandler, base: str | None) -> None:
     handler._writer.view = iw.View(base, None, block, None, 0.0)
 
 
+def _tail_texts(create: AsyncMock) -> list[str]:
+    """Return the text of each tail created through `create`, in order."""
+    return [
+        c.kwargs["item"]["content"][0]["text"]
+        for c in create.await_args_list
+        if iw.is_tail_item(c.kwargs["item"].get("id"))
+    ]
+
+
 async def _run_sender(handler: HuggingFaceRealtimeHandler, until: Any) -> None:
     task = asyncio.create_task(handler._response_sender_loop())
     for _ in range(200):
@@ -2312,6 +2325,7 @@ def _sender_handler(monkeypatch: Any) -> tuple[HuggingFaceRealtimeHandler, list[
     handler = _plain_handler()
     handler.connection = MagicMock()
     handler.connection.conversation.item.create = AsyncMock()
+    handler.connection.conversation.item.delete = AsyncMock()
     handler.connection.session.update = AsyncMock()
     _compose_as(handler, "BASE")
     sent: list[dict[str, Any]] = []
@@ -2326,8 +2340,7 @@ def _sender_handler(monkeypatch: Any) -> tuple[HuggingFaceRealtimeHandler, list[
 
 
 @pytest.mark.asyncio
-async def test_the_nudge_writes_no_item_and_no_later_reply_reads_it(monkeypatch: Any) -> None:
-    """The nudge rides on its own create; the next create carries no instructions of its own."""
+async def test_the_nudges_note_rides_in_the_tail_and_no_later_create_reads_it(monkeypatch: Any) -> None:
     handler, sent = _sender_handler(monkeypatch)
     handler._start_user_turn()
     handler._response_started()
@@ -2347,25 +2360,27 @@ async def test_the_nudge_writes_no_item_and_no_later_reply_reads_it(monkeypatch:
     with contextlib.suppress(asyncio.CancelledError):
         await sender
 
-    handler.connection.conversation.item.create.assert_not_awaited()
+    tails = _tail_texts(handler.connection.conversation.item.create)
     handler.connection.session.update.assert_not_awaited()
-    assert hf_mod.MISSED_CALL_NOTE in sent[0]["response"]["instructions"]
-    assert sent[0]["response"]["instructions"].startswith("BASE")
     assert sent[0]["response"]["metadata"] == hf_mod.NUDGE_TAG
-    assert sent[1] == {}  # nothing of the nudge is in the later reply
+    assert "instructions" not in sent[0]["response"]
+    assert hf_mod.MISSED_CALL_NOTE in tails[0]
+    assert sent[1] == {}
+    assert len(tails) == 2 and hf_mod.MISSED_CALL_NOTE not in tails[1]
 
 
 @pytest.mark.asyncio
-async def test_a_nudge_retry_carries_the_instructions_current_at_that_attempt(monkeypatch: Any) -> None:
-    """Ffrozen: the first attempt is rejected, the instructions change, the retry sends the new ones."""
+async def test_a_nudge_retry_carries_the_tail_current_at_that_attempt(monkeypatch: Any) -> None:
+    from dataclasses import replace
+
     handler, sent = _sender_handler(monkeypatch)
     attempts: list[str] = []
 
     async def _create(**kwargs: Any) -> None:
-        attempts.append(kwargs["response"]["instructions"])
+        attempts.append(_tail_texts(handler.connection.conversation.item.create)[-1])
         if len(attempts) == 1:
             handler._last_response_rejected = True
-            _compose_as(handler, "NEW")  # the composition changed before the retry
+            handler._writer.view = replace(handler._writer.view, messages=("NEW",))
         handler._response_started_or_rejected_event.set()
         handler._response_done_event.set()
 
@@ -2373,7 +2388,8 @@ async def test_a_nudge_retry_carries_the_instructions_current_at_that_attempt(mo
     await handler._safe_response_create(response={"metadata": dict(hf_mod.NUDGE_TAG)})
     await _run_sender(handler, lambda: len(attempts) == 2)
 
-    assert attempts == [f"BASE\n\n{hf_mod.MISSED_CALL_NOTE}", f"NEW\n\n{hf_mod.MISSED_CALL_NOTE}"]
+    assert hf_mod.MISSED_CALL_NOTE in attempts[0] and "NEW" not in attempts[0]
+    assert hf_mod.MISSED_CALL_NOTE in attempts[1] and "NEW" in attempts[1]
 
 
 @pytest.mark.asyncio
@@ -2409,8 +2425,8 @@ async def test_a_follow_up_queued_behind_the_nudge_merges_into_it(monkeypatch: A
 
 
 @pytest.mark.asyncio
-async def test_a_nudge_with_no_instructions_sent_is_dropped(monkeypatch: Any) -> None:
-    """With no instructions composed yet the nudge would replace them with the note alone: dropped."""
+async def test_a_nudge_with_no_session_view_is_dropped(monkeypatch: Any) -> None:
+    """With no session view the nudge's note has no tail to go in: the nudge is dropped."""
     handler, sent = _sender_handler(monkeypatch)
     _compose_as(handler, None)
     await handler._safe_response_create(response={"metadata": dict(hf_mod.NUDGE_TAG)})
@@ -2447,7 +2463,7 @@ async def test_a_done_of_the_nudge_is_handled_as_his_reply(
     monkeypatch.setattr(handler, "_after_reply", after.append)
     await handler._run_realtime_session()
 
-    assert (conn.sent == [("delete", "it20")]) is in_band
+    assert (_no_tails(conn.sent) == [("delete", "it20")]) is in_band
     assert (len(after) == 1) is in_band
     assert handler._followup_live is (not in_band)
 
@@ -2492,7 +2508,7 @@ async def test_the_doubling_the_file_is_read_only_at_a_sessions_open(monkeypatch
     handler.want_instructions("a session opened on a live connection")
     handler.parts_changed(SimpleNamespace(held={}))
     assert reads == [1]
-    assert handler._writer.sent == "## Your memory\nold turns\n\ntest"
+    assert handler._writer.front_sent == "test\n\n## Your memory\nold turns"
 
 
 @pytest.mark.asyncio
@@ -3273,7 +3289,7 @@ def _ordering_client(
     class _Conn:
         session = SimpleNamespace(update=AsyncMock())
         input_audio_buffer = SimpleNamespace(append=AsyncMock())
-        conversation = SimpleNamespace(item=SimpleNamespace(create=_item_create))
+        conversation = SimpleNamespace(item=SimpleNamespace(create=_item_create, delete=AsyncMock()))
         response = SimpleNamespace(create=_response_create, cancel=AsyncMock())
 
         def __init__(self) -> None:
@@ -3451,10 +3467,21 @@ async def _line_during_a_search(monkeypatch: Any, speak: str) -> list[tuple[str,
     return sent
 
 
+def _no_tails(sent: list[tuple[str, Any]]) -> list[tuple[str, Any]]:
+    """Return the sent events but the writer's tail creates and deletes."""
+    return [
+        (kind, payload)
+        for kind, payload in sent
+        if not iw.is_tail_item(payload.get("id") if isinstance(payload, dict) else payload)
+    ]
+
+
 def _kinds(sent: list[tuple[str, Any]]) -> list[str]:
-    """Name each sent event: output, line (the user item), filler, create, or item."""
+    """Name each sent event but the tail's: output, line (the user item), filler, create, or item."""
     kinds = []
     for kind, payload in sent:
+        if kind == "item" and iw.is_tail_item(payload.get("id")):
+            continue
         if kind == "item":
             if payload.get("type") == "function_call_output":
                 kinds.append("output")
@@ -3508,7 +3535,7 @@ async def test_a_say_with_no_tool_running_is_one_reply(monkeypatch: Any) -> None
     await handler._run_realtime_session()
 
     assert _kinds(sent) == ["line", "create"]
-    assert sent[1][1] == {}
+    assert _no_tails(sent)[1][1] == {}
 
 
 @pytest.mark.asyncio
@@ -4365,13 +4392,13 @@ async def test_a_tool_cancelled_with_its_session_sends_nothing_into_the_next(
         (*_response("r1", "", (("c1", "express"),)), _settle), sent, handler
     )
     await handler._run_realtime_session()
-    assert sent == []  # express was still running when the session closed
+    assert _no_tails(sent) == []  # express was still running when the session closed
 
     with caplog.at_level(logging.INFO):
         handler.client = _ordering_client((_settle, _settle), sent, handler)
         await handler._run_realtime_session()
 
-    assert sent == []
+    assert _no_tails(sent) == []
     assert "dropped a tool result from a closed session: express (c1)" in caplog.text
     assert [(r["name"], r["status"], r["session"]) for r in reports] == [
         ("express", "cancelled", False)
@@ -4775,6 +4802,36 @@ async def test_his_reply_and_tool_call_reach_the_ledger(monkeypatch: Any) -> Non
     assert handler._prune.calls["c1"][1] is not None
 
 
+@pytest.mark.asyncio
+async def test_the_tail_never_reaches_the_ledger_and_its_answers_reach_the_writer(monkeypatch: Any) -> None:
+    """The ledger skips the tail, so a trim never deletes it and it is not counted toward TRIM_AT.
+
+    Its echo, its "deleted" answer and a "not found" answer to the writer's own delete go to the
+    writer; a "not found" answer to the talk prune's delete is only logged.
+    """
+    tail = SimpleNamespace(id="tail_abc", type="message", role="user")
+    seen: list[tuple[str, Any]] = []
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent("conversation.item.created", item=tail),
+            _FakeEvent("conversation.item.deleted", item_id="tail_abc"),
+            _FakeEvent(
+                "error",
+                error=SimpleNamespace(
+                    message="not found", code=None, type="conversation_item_not_found", event_id="tail_delete_1"
+                ),
+            ),
+        ),
+    )
+    monkeypatch.setattr(handler._writer, "tail_created", lambda item_id: seen.append(("created", item_id)))
+    monkeypatch.setattr(handler._writer, "tail_deleted", lambda item_id: seen.append(("deleted", item_id)))
+    monkeypatch.setattr(handler._writer, "tail_not_found", lambda event_id: seen.append(("not found", event_id)))
+    await handler._run_realtime_session()
+    assert "tail_abc" not in handler._prune.items and not handler._prune.users
+    assert seen == [("created", "tail_abc"), ("deleted", "tail_abc"), ("not found", "tail_delete_1")]
+
+
 def _handler():
     return HuggingFaceRealtimeHandler(
         ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
@@ -5013,7 +5070,11 @@ def _creates(conn: _SessionConn) -> list[dict[str, Any]]:
 
 
 def _announced(conn: _SessionConn) -> list[str]:
-    return [c.kwargs["item"]["content"][0]["text"] for c in conn.conversation.item.create.await_args_list]
+    return [
+        c.kwargs["item"]["content"][0]["text"]
+        for c in conn.conversation.item.create.await_args_list
+        if not iw.is_tail_item(c.kwargs["item"].get("id"))
+    ]
 
 
 async def _only_the_marker_is_sent(handler: HuggingFaceRealtimeHandler, conn: _SessionConn) -> None:
@@ -6140,7 +6201,7 @@ async def test_markup_in_deltas_after_the_release_is_scrubbed_in_a_session(
 
     monkeypatch.setattr(handler, "_scrub_at_done", scrub)
     await handler._run_realtime_session()
-    assert conn.sent == [("delete", "it12")]
+    assert _no_tails(conn.sent) == [("delete", "it12")]
 
 
 @pytest.mark.asyncio
@@ -6165,7 +6226,7 @@ async def test_a_session_reply_ending_in_an_open_tag_is_scrubbed(monkeypatch: An
 
     monkeypatch.setattr(handler, "_scrub_at_done", scrub)
     await handler._run_realtime_session()
-    assert conn.sent == [("delete", "it13")]
+    assert _no_tails(conn.sent) == [("delete", "it13")]
 
 
 # --- thoughts (the companion, 11-12): a message from afar, answered in writing ----------
@@ -6455,10 +6516,10 @@ async def test_a_thoughts_done_reaches_his_instructions_by_the_companions_part(m
     assert handler._writer.view.messages == (
         "(a thought from Hadley, answered) did you see the boat? / (your reply) Yes, a big one!",
     )
-    assert handler._writer.current().endswith(
+    assert (
         "### Thoughts you answered in this conversation\n"
-        "(a thought from Hadley, answered) did you see the boat? / (your reply) Yes, a big one!\n\ntest"
-    )
+        "(a thought from Hadley, answered) did you see the boat? / (your reply) Yes, a big one!"
+    ) in iw.compose_tail(handler._writer.view)
 # --- each response by its id (route all, Unit 7: ConvoAll rule 6) ---------------------------
 
 
@@ -6855,24 +6916,19 @@ async def _let_tasks_run() -> None:
 
 @pytest.mark.asyncio
 async def test_an_empty_transcript_withdraws_the_line_before_the_recreate(monkeypatch: Any) -> None:
-    """Fu8leannoempty (OneOwnerLine): an empty end withdraws the line before the re-create.
-
-    The empty turn's re-create (his reply was cut mid-way) is queued only after that write.
-    """
-    from reachy_mini_conversation_app import instructions_writer as iw
-
+    """An empty end withdraws the line from the tail before the empty turn's re-create."""
     wire: list[tuple[str, bool]] = []
     handler = _session_handler(monkeypatch, ())
     handler._clear_queue = lambda: (5.0, 3.0)  # a barge-in 3 s before his reply's end
 
     def _patch() -> None:
-        async def update(**kwargs: Any) -> None:
-            wire.append(("update", iw.LINE_HEADING in (kwargs["session"].get("instructions") or "")))
+        async def tail(**kwargs: Any) -> None:
+            wire.append(("tail", iw.LINE_HEADING in kwargs["item"]["content"][0]["text"]))
 
         async def create(**_kwargs: Any) -> None:
             wire.append(("create", False))
 
-        handler.connection.session.update = update
+        handler.connection.conversation.item.create = tail
         handler._safe_response_create = create
 
     async def _line_comes() -> None:
@@ -6892,7 +6948,7 @@ async def test_an_empty_transcript_withdraws_the_line_before_the_recreate(monkey
     )
     await handler._run_realtime_session()
 
-    assert wire == [("update", True), ("update", False), ("create", False)]
+    assert wire == [("tail", False), ("tail", True), ("tail", False), ("create", False)]
 
 
 @pytest.mark.asyncio
@@ -6906,7 +6962,7 @@ async def test_a_failed_transcription_withdraws_the_open_items_line(monkeypatch:
     async def _line_comes() -> None:
         handler.parts_changed(_line_record("i0"))
         await _let_tasks_run()
-        seen.append(iw.LINE_HEADING in (handler._writer.sent or ""))
+        seen.append(iw.LINE_HEADING in (handler._writer.tail_sent or ""))
 
     handler.client = _make_fake_realtime_client(
         events=(
@@ -6914,7 +6970,7 @@ async def test_a_failed_transcription_withdraws_the_open_items_line(monkeypatch:
             _FakeEvent("input_audio_buffer.speech_started", item_id="i1"),
             _line_comes,
             _FakeEvent("conversation.item.input_audio_transcription.failed", item_id="i1"),
-            lambda: seen.append(iw.LINE_HEADING in (handler._writer.sent or "")),
+            lambda: seen.append(iw.LINE_HEADING in (handler._writer.tail_sent or "")),
         )
     )
     await handler._run_realtime_session()
@@ -6964,7 +7020,7 @@ async def test_the_open_item_survives_connect_before_the_tracker_reset(monkeypat
             (
                 handler.input_transcript_chunks_by_item.item_id,
                 handler._writer.view.open_item,
-                iw.LINE_HEADING in (handler._writer.sent or ""),
+                iw.LINE_HEADING in (handler._writer.tail_sent or ""),
             )
         )
 
@@ -7074,21 +7130,16 @@ async def test_a_newer_response_created_ends_the_older_replys_turn() -> None:
 
 @pytest.mark.asyncio
 async def test_a_transcript_with_text_sends_no_write(monkeypatch: Any) -> None:
-    """Rule 9: at the open item's transcript with text nothing is written.
-
-    His reply still reads the line; the change waits for the reply's done.
-    """
-    from reachy_mini_conversation_app import instructions_writer as iw
-
+    """At the open item's transcript with text nothing is written: his reply reads the line."""
     handler = _session_handler(monkeypatch, ())
-    updates: list[bool] = []
+    tails: list[bool] = []
     seen: list[tuple[int, bool]] = []
 
     def _patch() -> None:
-        async def update(**kwargs: Any) -> None:
-            updates.append(iw.LINE_HEADING in (kwargs["session"].get("instructions") or ""))
+        async def tail(**kwargs: Any) -> None:
+            tails.append(iw.LINE_HEADING in kwargs["item"]["content"][0]["text"])
 
-        handler.connection.session.update = update
+        handler.connection.conversation.item.create = tail
 
     async def _line_comes() -> None:
         handler.parts_changed(_line_record("i0"))
@@ -7096,7 +7147,7 @@ async def test_a_transcript_with_text_sends_no_write(monkeypatch: Any) -> None:
 
     async def _after() -> None:
         await _let_tasks_run()
-        seen.append((len(updates), handler._writer.pending()))
+        seen.append((len(tails), iw.LINE_HEADING in (handler._writer.tail_sent or "")))
 
     handler.client = _make_fake_realtime_client(
         events=(
@@ -7112,54 +7163,37 @@ async def test_a_transcript_with_text_sends_no_write(monkeypatch: Any) -> None:
     )
     await handler._run_realtime_session()
 
-    assert updates == [True]
-    assert seen == [(1, True)]
+    assert tails == [False, True]
+    assert seen == [(2, True)]
 
 
 @pytest.mark.asyncio
 async def test_a_microphone_stopped_mid_turn_withdraws_the_line_and_ends_the_turn(monkeypatch: Any) -> None:
-    """end_user_turn withdraws the open item's line and ends rule 14's turn.
-
-    No transcript event will come after the microphone stops.
-    """
-    from dataclasses import replace
-
-    from reachy_mini_conversation_app import instructions_writer as iw
-
+    """end_user_turn withdraws the open item's line and ends the turn: no transcript will come."""
     handler, _ = _sender_handler(monkeypatch)
-    texts: list[str] = []
-
-    async def _update(**kwargs: Any) -> None:
-        texts.append(kwargs["session"]["instructions"])
-
-    handler.connection.session.update = AsyncMock(side_effect=_update)
-    line = iw.Line("i1", 1, _ACT, 1, None, 0.0)
-    handler._writer.view = replace(handler._writer.view, line=line, open_item="i2", heard="i1")
-    handler._writer.sent = handler._writer.current()
+    _line_shown(handler)
+    handler._writer.tail_sent = iw.compose_tail(handler._writer.view)
     handler._turn_opened("i2")
     await handler.end_user_turn()
 
+    texts = _tail_texts(handler.connection.conversation.item.create)
     assert len(texts) == 1 and iw.LINE_HEADING not in texts[0]
+    handler.connection.session.update.assert_not_awaited()
     assert handler._open_turn is None and handler._writer.view.open_item is None
 
 
 @pytest.mark.asyncio
 async def test_a_stale_follow_up_at_its_deadline_withdraws_the_line_then_goes(monkeypatch: Any) -> None:
-    """Rule 14's deadline, _OWED_OUTPUT_TIMEOUT: the newer turn is ended as by the forced path.
+    """At _OWED_OUTPUT_TIMEOUT the newer turn ends as by the forced path; the follow-up goes.
 
-    Its line is withdrawn (no measure reset) before the follow-up is created.
+    The follow-up never reads the line, and nothing starts the drop detector's measure again.
     """
-    from dataclasses import replace
-
-    from reachy_mini_conversation_app import instructions_writer as iw
-
     monkeypatch.setattr(hf_mod, "_OWED_OUTPUT_TIMEOUT", 0.05)
     handler, sent = _sender_handler(monkeypatch)
     order: list[str] = []
 
-    async def _update(**kwargs: Any) -> None:
-        text = kwargs["session"]["instructions"]
-        order.append("withdrawn" if iw.LINE_HEADING not in text else "shown")
+    async def _tail(**kwargs: Any) -> None:
+        order.append("shown" if iw.LINE_HEADING in kwargs["item"]["content"][0]["text"] else "withdrawn")
 
     async def _create(**kwargs: Any) -> None:
         order.append("create")
@@ -7167,11 +7201,10 @@ async def test_a_stale_follow_up_at_its_deadline_withdraws_the_line_then_goes(mo
         handler._response_started_or_rejected_event.set()
         handler._response_done_event.set()
 
-    handler.connection.session.update = AsyncMock(side_effect=_update)
+    handler.connection.conversation.item.create = AsyncMock(side_effect=_tail)
     handler.connection.response.create = AsyncMock(side_effect=_create)
-    line = iw.Line("i1", 1, _ACT, 1, None, 0.0)
-    handler._writer.view = replace(handler._writer.view, line=line, open_item="i2", heard="i1")
-    handler._writer.sent = handler._writer.current()  # the line is on the server
+    _line_shown(handler)
+    handler._writer.tail_sent = iw.compose_tail(handler._writer.view)  # the line is in the tail
     measured: list[bool] = []
     handler._writer.on_sent = lambda: measured.append(True)
     handler._followup_pending = True
@@ -7355,51 +7388,41 @@ def _line_shown(handler: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_nudge_create_carries_no_line(monkeypatch: Any) -> None:
-    """Fnxownline (NxOthersNoLine): the nudge's create carries no line.
-
-    Fnxownline (NxOthersNoLine): the nudge's create carries the composition without the moment's
-    line, plus the note.
-    """
-    from reachy_mini_conversation_app import instructions_writer as iw
-
-    handler, _ = _sender_handler(monkeypatch)
+async def test_the_nudges_tail_carries_its_note_and_no_line(monkeypatch: Any) -> None:
+    handler, sent = _sender_handler(monkeypatch)
     _line_shown(handler)
-    assert iw.LINE_HEADING in handler._writer.current()
-    sent = handler._with_nudge_instructions({"response": {"metadata": dict(hf_mod.NUDGE_TAG)}})
-    assert sent["response"]["instructions"] == f"BASE\n\n{hf_mod.MISSED_CALL_NOTE}"
+    await handler._safe_response_create(response={"metadata": dict(hf_mod.NUDGE_TAG)})
+    await _run_sender(handler, lambda: bool(sent))
 
-
-@pytest.mark.asyncio
-async def test_a_plain_create_while_a_line_is_shown_is_sent_without_it(monkeypatch: Any) -> None:
-    """Fnxannline (NoSpent, NxOthersNoLine): other creates go without the line.
-
-    Fnxannline (NoSpent, NxOthersNoLine): say(), request_reply, a follow-up or a re-create sent
-    while a line is shown or held carries the composition without it; with no line it is sent as it
-    was, and a create with instructions of its own (out of band) is never changed.
-    """
-    handler, _ = _sender_handler(monkeypatch)
-    assert handler._with_nudge_instructions({}) == {}
-    _line_shown(handler)
-    assert handler._with_nudge_instructions({}) == {"response": {"instructions": "BASE"}}
-    own = {"response": {"conversation": "none", "instructions": "Say this."}}
-    assert handler._with_nudge_instructions(own) == own
+    tails = _tail_texts(handler.connection.conversation.item.create)
+    assert len(tails) == 1
+    assert hf_mod.MISSED_CALL_NOTE in tails[0] and iw.LINE_HEADING not in tails[0]
+    assert "instructions" not in sent[0]["response"]
 
 
 @pytest.mark.asyncio
 async def test_a_plain_create_during_an_open_turn_reaches_the_server_without_the_line(
     monkeypatch: Any,
 ) -> None:
-    """A plain create during an open turn reaches the server without the line.
-
-    The sender's own path: a plain create queued while a line is shown goes with
-    response.instructions, so it never reads the session's line (the robot: 4 plain creates during
-    an open turn, 11-21 to 11-23).
-    """
-    from reachy_mini_conversation_app import instructions_writer as iw
-
+    """A create the fork starts while a line is shown goes after a tail without the line."""
     handler, sent = _sender_handler(monkeypatch)
     _line_shown(handler)
+    handler._writer.tail_sent = iw.compose_tail(handler._writer.view)
     await handler._safe_response_create()
     await _run_sender(handler, lambda: bool(sent))
-    assert iw.LINE_HEADING not in sent[0]["response"]["instructions"]
+
+    tails = _tail_texts(handler.connection.conversation.item.create)
+    assert sent == [{}]
+    assert len(tails) == 1 and iw.LINE_HEADING not in tails[0]
+
+
+@pytest.mark.asyncio
+async def test_an_out_of_band_create_writes_no_tail(monkeypatch: Any) -> None:
+    handler, sent = _sender_handler(monkeypatch)
+    _line_shown(handler)
+    own = {"response": {"conversation": "none", "instructions": "Say this."}}
+    await handler._safe_response_create(**own)
+    await _run_sender(handler, lambda: bool(sent))
+
+    assert sent == [own]
+    handler.connection.conversation.item.create.assert_not_awaited()

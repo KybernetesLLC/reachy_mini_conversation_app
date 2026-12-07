@@ -97,7 +97,7 @@ def test_a_trim_starts_at_trim_at_user_items_and_leaves_at_most_trim_to() -> Non
     _chat(prune, tp.TRIM_AT - 3, notes=(1,))
     assert prune.trim_point() is None  # under TRIM_AT
     prune = tp.TalkPrune()
-    users = _chat(prune, tp.TRIM_AT - 2, notes=(2, 5))  # 8 turns and 2 notes: 10 user items
+    users = _chat(prune, tp.TRIM_AT - 2, notes=(2, 5))  # TRIM_AT - 2 turns and 2 notes: TRIM_AT user items
     point = prune.trim_point()
     assert point is not None and point != users[-1] and point in prune.heard
     conn = Conn()

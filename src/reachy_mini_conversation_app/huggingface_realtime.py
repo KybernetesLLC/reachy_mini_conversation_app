@@ -257,9 +257,9 @@ def note_item_text(text: str) -> str:
     return NOTE_TEXT.format(text=text.replace("[", "(").replace("]", ")"))
 
 
-# The missed-call nudge is its own in-band reply: its create carries the session's instructions
-# plus MISSED_CALL_NOTE as response.instructions, built at each send attempt, so no later reply
-# reads the note. Tagged so a merge of plain creates (_requeue) never drops it.
+# The missed-call nudge is its own in-band reply: MISSED_CALL_NOTE goes in the tail written
+# before its create, and the writer takes it out at the nudge's done, so no later reply reads
+# it. Tagged so a merge of plain creates (_requeue) never drops it.
 NUDGE_TAG = {"companion": "nudge"}
 
 
@@ -2059,35 +2059,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # He is told the thought and his reply by the companion's "messages" part (route all,
         # Unit 6), built from the reply reported above; the app keeps no record of its own.
 
-    def _with_nudge_instructions(self, kwargs: dict[str, Any]) -> dict[str, Any] | None:
-        """Return the create to send, without the moment's line: only his reply reads it.
-
-        Called at every send attempt, so a retry carries the instructions as they are then.
-        response.instructions replaces the session's for that response only, so it carries them
-        all.
-
-        Returns:
-            For the nudge, the create with the instructions composed now, without the line,
-            plus MISSED_CALL_NOTE; None, which drops the nudge, before any instructions are
-            composed. For any other create with no instructions of its own while a line is shown
-            or held, the create with the instructions without the line; otherwise the create as
-            given.
-        """
-        if _is_nudge(kwargs):
-            base = self._writer.current(line=False)
-            if base is None:
-                logger.warning("missed-call nudge dropped: no instructions sent yet")
-                return None
-            return {**kwargs, "response": {**kwargs["response"], "instructions": f"{base}\n\n{MISSED_CALL_NOTE}"}}
-        response = kwargs.get("response") or {}
-        if "instructions" in response or not self._writer.line_held():
-            return kwargs
-        base = self._writer.current(line=False)
-        if base is None:
-            return kwargs
-        logger.info("A create while the moment's line is shown: sent without it")
-        return {**kwargs, "response": {**response, "instructions": base}}
-
     async def _response_sender_loop(self) -> None:
         """Send the queued response.create requests one at a time, for the session's life.
 
@@ -2145,6 +2116,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                 if not self.connection:
                     break
+                if not await self._write_tail_before_create(kwargs):
+                    break
 
                 if announcement and not announcement_added:
                     if not await self._add_announcement_item(self.connection, announcement):
@@ -2159,11 +2132,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self._last_response_rejected = False
                 self._response_started_or_rejected_event.clear()
                 conn = self.connection
-                to_send = self._with_nudge_instructions(kwargs)  # at this attempt, never at the queue
-                if to_send is None:
-                    break
                 try:
-                    await self.connection.response.create(**to_send)
+                    await self.connection.response.create(**kwargs)
                     self._session_creates += 1
                     logger.info(
                         "response.create sent (%s, attempt %d)",
@@ -2218,6 +2188,22 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 # Given up, or its done never came: the companion gives it again (Thought.tla
                 # ReportLoss), and with nothing in flight it is answered then.
                 logger.info("thought %s not answered: its create was not sent", thought_id)
+
+    async def _write_tail_before_create(self, kwargs: dict[str, Any]) -> bool:
+        """Bring the tail up to date for an in-band response the fork starts; False drops it.
+
+        Such a response never reads the moment's line, and the nudge's tail carries its note.
+        An out-of-band response reads only its own input. With no session view yet the nudge
+        is dropped, as its note could not reach it.
+        """
+        if (kwargs.get("response") or {}).get("conversation") == "none":
+            return True
+        nudge = _is_nudge(kwargs)
+        written = await self._writer.before_own_create(note=MISSED_CALL_NOTE if nudge else None)
+        if nudge and not written:
+            logger.warning("missed-call nudge dropped: no instructions sent yet")
+            return False
+        return True
 
     async def _add_announcement_item(self, conn: Any, announcement: str) -> bool:
         """Add a say's text as a user item before its create; return whether it was added."""
@@ -2456,12 +2442,18 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._report_tool_call(report_payload)
 
     def _on_item_created(self, event: Any) -> None:
-        """Record a conversation item the backend created in the talk prune's ledger.
+        """Record a conversation item the backend created: a tail to the writer, any other in the ledger.
 
         His replies and tool calls come only as response.output_item.added; the person's items
-        and the fork's own come as conversation.item.created.
+        and the fork's own come as conversation.item.created. The talk prune never holds a tail,
+        so a trim never deletes one and the tail does not count toward TRIM_AT.
         """
-        self._prune.seen(getattr(event, "item", None))
+        item = getattr(event, "item", None)
+        item_id = getattr(item, "id", None)
+        if instructions_writer.is_tail_item(item_id):
+            self._writer.tail_created(item_id)
+            return
+        self._prune.seen(item)
         self._maybe_trim()
 
     async def _on_speech_started(self, event: Any) -> None:
@@ -2489,14 +2481,15 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     async def _on_error(self, event: Any) -> None:
         """Handle the backend's error event: a rejected create, a refusal, or another error.
 
-        A delete answered not found is logged only: it never answers a response.create, so it
-        wakes no waiting sender.
+        A delete answered not found goes to the writer, which matches its own by the event id;
+        it never answers a response.create, so it wakes no waiting sender.
         """
         err = getattr(event, "error", None)
         msg = getattr(err, "message", str(err) if err else "unknown error")
         code = getattr(err, "code", "") or getattr(err, "type", "")
         if code == "conversation_item_not_found":
             logger.info("Realtime: %s", msg)
+            self._writer.tail_not_found(getattr(err, "event_id", None))
             return
         if code == "conversation_already_has_active_response":
             # The sender waits on _response_done_event and sees this flag when the active
@@ -2628,6 +2621,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         "response.output_item.added",
                     ):
                         self._on_item_created(event)
+                    if event.type == "conversation.item.deleted":
+                        self._writer.tail_deleted(getattr(event, "item_id", None))
                     if event.type == "input_audio_buffer.speech_started":
                         await self._on_speech_started(event)
 

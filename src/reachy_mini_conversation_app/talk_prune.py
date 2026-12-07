@@ -36,9 +36,10 @@ LEDGER_MAX = 2000  # items and tool pairs remembered; the oldest go first
 LAG_SECONDS = 60.0  # the time cut's margin: an item arrives before its transcript is stamped
 # The hosted backend's chat_size is not known: speech-to-speech defaults it to 30, and the
 # lowest evidence for the hosted value is compactions at about 14 user items. Every user item
-# counts toward it, images and notes included, and the trim's deletes wait for the companion's
-# block, so TRIM_AT leaves a margin of about two user items under 14.
-TRIM_AT = 13
+# counts toward it, images, notes and the writer's tail included, and the trim's deletes wait
+# for the companion's block. The tail is never in this ledger, so TRIM_AT counts it by being one
+# lower, and leaves a margin of about two user items under 14.
+TRIM_AT = 12
 TRIM_TO = 6
 
 Stamp = tuple[int, float]  # an item's arrival: (its order in the session, wall-clock seconds)
