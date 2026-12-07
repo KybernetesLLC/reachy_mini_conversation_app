@@ -63,7 +63,7 @@ def _profile_instructions() -> str:
 def get_profile_instructions() -> str:
     """Return the active profile's instructions, the stable base of his instructions.
 
-    Sent last, after the companion's parts (instructions_writer.compose).
+    Sent first, before the session block (instructions_writer.compose_front).
     """
     return _profile_instructions()
 

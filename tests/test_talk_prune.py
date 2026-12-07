@@ -55,9 +55,9 @@ def test_a_call_whose_output_is_owed_is_never_deleted() -> None:
 
 def test_a_cut_item_not_in_the_ledger_falls_back_to_the_time_cut() -> None:
     """Round-6 review, item 4: with S's cut item absent (another session's, evicted, or none), the
-    cut is by S's time, LAG_S before it; with no time either, nothing goes."""
+    cut is by S's time, LAG_SECONDS before it; with no time either, nothing goes."""
     prune, conn = _ledger(), Conn()
-    assert asyncio.run(prune.delete_before(conn, "gone", up_to=150.0 + tp.LAG_S)) == 3
+    assert asyncio.run(prune.delete_before(conn, "gone", up_to=150.0 + tp.LAG_SECONDS)) == 3
     assert conn.deleted == ["u1", "a1", "call", "out"]
     prune, conn = _ledger(), Conn()
     assert asyncio.run(prune.delete_before(conn, None)) == 0 and conn.deleted == []
@@ -97,7 +97,7 @@ def test_a_trim_starts_at_trim_at_user_items_and_leaves_at_most_trim_to() -> Non
     _chat(prune, tp.TRIM_AT - 3, notes=(1,))
     assert prune.trim_point() is None  # under TRIM_AT
     prune = tp.TalkPrune()
-    users = _chat(prune, tp.TRIM_AT - 2, notes=(2, 5))  # 8 turns and 2 notes: 10 user items
+    users = _chat(prune, tp.TRIM_AT - 2, notes=(2, 5))  # TRIM_AT - 2 turns and 2 notes: TRIM_AT user items
     point = prune.trim_point()
     assert point is not None and point != users[-1] and point in prune.heard
     conn = Conn()

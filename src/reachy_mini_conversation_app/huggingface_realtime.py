@@ -257,10 +257,9 @@ def note_item_text(text: str) -> str:
     return NOTE_TEXT.format(text=text.replace("[", "(").replace("]", ")"))
 
 
-# The missed-call nudge is its own in-band reply (route all, rule 7): its create carries the
-# session's instructions plus MISSED_CALL_NOTE as response.instructions, built at each send
-# attempt, so no system item is written and no later reply reads the note. Tagged so a
-# merge of plain creates (_requeue) never drops it.
+# The missed-call nudge is its own in-band reply: MISSED_CALL_NOTE goes in the tail written
+# before its create, and the writer takes it out at the nudge's done, so no later reply reads
+# it. Tagged so a merge of plain creates (_requeue) never drops it.
 NUDGE_TAG = {"companion": "nudge"}
 
 
@@ -507,14 +506,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self.instance_path = instance_path
         self._voice_override: str | None = self._normalize_startup_voice(startup_voice)
         self._realtime_connect_query: dict[str, str] = {}
-        self._prune = talk_prune.TalkPrune()  # the companion's context budget (11-04)
-        # The writer of his instructions (route all, Unit 4): their only sender. The parts it
-        # composes are the console's record (parts.py), read through `parts_source`.
+        self._prune = talk_prune.TalkPrune()
+        # The only sender of his instructions. The parts it composes are the console's record
+        # (parts.py), read through `parts_source`.
         self._writer = instructions_writer.InstructionsWriter(
             self._prune, connection=lambda: self.connection, on_sent=self._instructions_landed
         )
         self.parts_source: Callable[[], Any] | None = None
-        # The latest user item whose transcript was heard: a drop's report names it (rule 9).
+        # The latest user item whose transcript was heard: a drop's report names it.
         self._heard_item: str | None = None
 
         # Debouncing for partial transcripts
@@ -764,8 +763,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             live.heard,
         )
         if live.in_band:
-            await self._writer.at_done()  # rule 2, as at a real done: before the event
-            self._turn_ended(live.heard)  # rule 14: the forced path ends its turn
+            await self._writer.at_done()  # as at a real done: before the done event is set
+            self._turn_ended(live.heard)
         self._end_tracked(response_id, real=False)
 
     async def _force_overdue(self) -> bool:
@@ -843,7 +842,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     ) -> RealtimeSessionCreateRequestParam:
         """Return the Hugging Face OpenAI-compatible session config."""
         self.memory_read_at = time.monotonic()  # taken before the read: never after it
-        text, header = read_session_block()  # unbounded, naming its S (route all, rule 4)
+        text, header = read_session_block()  # the whole block, naming the S it is cut at
         instructions = self._writer.connect(
             self.memory_read_at, get_profile_instructions(), text, header, self._held_parts()
         )
@@ -1072,24 +1071,27 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._open_turn_ended.set()
 
     async def _wait_for_newer_turn(self, kwargs: dict[str, Any]) -> bool | None:
-        """Hold a tool's follow-up while a newer person's turn is open (rule 14).
+        """Hold a tool's follow-up or the missed-call nudge while a newer person's turn is open (rule 14).
 
         Every follow-up's own turn has ended, so an open turn is a newer one: created now, the
-        follow-up would read that turn's line (ConvoAll Fu8leannofu, NoFuNewer). It waits, as
+        follow-up would read that turn's line (ConvoAll Fu8leannofu, NoFuNewer), and its tail
+        would replace the one the person's reply reads. The nudge is held alike, so the person's
+        reply never reads MISSED_CALL_NOTE; it goes after their turn ends. It waits, as
         `_wait_for_owed_outputs` does and to the same bound, `_OWED_OUTPUT_TIMEOUT`, for the
         turn's end: an empty or failed end, or the done or forced path of its reply. At the bound
         the turn is ended as by the forced path: its line is withdrawn (no measure reset).
 
-        Return False when nothing was held, True when it was and the follow-up still goes, and
-        None when the newer turn's reply took the follow-up (its response.created clears
-        `_followup_pending`): that reply carried the tool's answer, so the follow-up is dropped,
-        the model's skip (ConvoAll FollowUp, fFu' = "none"). An empty or failed newer turn makes
-        no reply, so its follow-up still goes.
+        Return False when nothing was held, True when it was and the create still goes (the
+        nudge always), and None when the newer turn's reply took the follow-up (its
+        response.created clears `_followup_pending`): that reply carried the tool's answer, so
+        the follow-up is dropped, the model's skip (ConvoAll FollowUp, fFu' = "none"). An empty
+        or failed newer turn makes no reply, so its follow-up still goes.
         """
         item = self._open_turn
-        if kwargs or not self._followup_pending or item is None:
+        nudge = _is_nudge(kwargs)
+        if item is None or not (nudge or (not kwargs and self._followup_pending)):
             return False
-        logger.info("tool follow-up held: a newer turn is open")
+        logger.info("%s held: a newer turn is open", "missed-call nudge" if nudge else "tool follow-up")
         try:
             await asyncio.wait_for(self._open_turn_ended.wait(), timeout=_OWED_OUTPUT_TIMEOUT)
         except asyncio.TimeoutError:
@@ -1099,7 +1101,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             )
             self._writer.turn_ended(item)
             self._turn_ended(item)
-            await self._writer.at_done()  # the forced path's write: the line withdrawn
+            await self._writer.at_done()  # as on the forced path: the line is withdrawn
+        if nudge:
+            logger.info("missed-call nudge released: the newer turn ended")
+            return True
         if not self._followup_pending:
             logger.info("tool follow-up dropped: the newer turn's reply carried the tool's answer")
             return None
@@ -1646,12 +1651,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     async def end_user_turn(self) -> None:
         """End a half-heard user turn: the microphone was muted or stopped mid-utterance.
 
-        The companion's audio audit (2026-10-09, A4): no speech_stopped would ever
-        come, so _user_speaking stayed set and the listening pose stayed held.
+        No speech_stopped or transcript will come for the open item, so the turn ends here as
+        at an empty end, and the listening pose is released.
         """
         self._user_speaking = False
-        # No transcript event will come for the open item: its line is withdrawn and rule 14's
-        # turn ends here (Units 8-9), as at an empty end.
         item = self._open_turn
         if await self._writer.at_empty_end(item, "the microphone stopped"):
             self._turn_ended(item)
@@ -1791,32 +1794,36 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         return False
 
     def _held_parts(self) -> dict[str, Any]:
-        """The companion's parts as the console holds them (parts.py), or none."""
+        """Return the companion's parts as the console holds them (parts.py), or none."""
         source = self.parts_source
         record = source() if callable(source) else None
         return dict(getattr(record, "held", None) or {})
 
     def parts_changed(self, record: Any) -> None:
-        """The console took a conversation.parts message (on the handler's loop)."""
+        """Pass the console's parts record to the writer; called on the handler's loop."""
         self._writer.parts_changed(dict(getattr(record, "held", None) or {}))
 
     def want_instructions(self, why: str) -> None:
+        """Ask the writer to send his instructions again; `why` is for the log."""
         self._writer.want(why)
 
     def _instructions_landed(self) -> None:
-        """The writer sent his instructions, or deleted items: the measure starts afresh.
+        """Start the drop detector's measure afresh: the writer changed the chat on purpose.
 
-        A reply already in flight read the chat as it was before, so its end is not measured
-        (a trim's deletes would otherwise show as a drop at the next reply).
+        A reply already in flight read the chat as it was before, so its end is not measured,
+        or a trim's deletes would show as a drop at the next reply.
         """
         self._ctx_base = self._ctx_peak = None
         self._ctx_skip = not self._response_done_event.is_set()
 
     def _after_reply(self, usage: Any) -> None:
-        """At an in-band reply's end, on the handler's loop, after the writer's done write: a
-        drop the reply's input shows is reported to the companion with the latest heard user
-        item (rule 9). The companion bounds the block there and re-sends it; the writer sends
-        it at once and then deletes the items through that one."""
+        """Report a conversation drop that an in-band reply's input tokens show.
+
+        Called at the reply's end, after the writer's done write. The drop is reported to the
+        writer and the companion with the latest heard user item; the companion bounds the
+        block there and re-sends it, and the writer sends it and then deletes the items
+        through that one.
+        """
         if self._watch_context(usage):
             mark = getattr(self.connection, "wire_mark", None)  # the wire log's reader clears here
             if callable(mark):
@@ -1825,11 +1832,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._notify_session("context_dropped", item_id=self._heard_item)
 
     def _maybe_trim(self) -> None:
-        """Trim the chat before the backend compacts it (talk_prune.TRIM_AT, the owner 11-22).
+        """Start a trim once the ledger holds talk_prune.TRIM_AT user items.
 
-        Rule 9's sequence started on purpose: the companion is told the trim point, bounds the
-        block there and re-sends it; the writer deletes through it only after that write. One at
-        a time: nothing starts while a drop or trim waits for its block.
+        A trim runs as a conversation drop started on purpose: the companion is told the trim
+        point, bounds the block there and re-sends it, and the writer deletes through it after
+        that write. Nothing starts while a drop or trim waits for its block.
         """
         if self.connection is None or self._writer.drop_pending():
             return
@@ -2058,47 +2065,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # He is told the thought and his reply by the companion's "messages" part (route all,
         # Unit 6), built from the reply reported above; the app keeps no record of its own.
 
-    def _with_nudge_instructions(self, kwargs: dict[str, Any]) -> dict[str, Any] | None:
-        """Return the create to send, without the moment's line unless it is his reply.
-
-        Return the create to send: for the nudge, the instructions composed now, without the
-        moment's line, plus the note; for any other create with no instructions of its own while a
-        line is shown or held, the composition without the line (rule 10: only his reply to the
-        person's turn reads the line; a follow-up, say(), request_reply or a re-create does not).
-
-        None drops the nudge: with no instructions composed yet, it would replace them with the note
-        alone.
-
-        Built at every send attempt (ConvoAll Ffrozen: a retry sent the copy made at the queue).
-        response.instructions replaces the session's for that reply only, so it carries them all.
-        """
-        if _is_nudge(kwargs):
-            base = self._writer.current(line=False)
-            if base is None:
-                logger.warning("missed-call nudge dropped: no instructions sent yet")
-                return None
-            return {**kwargs, "response": {**kwargs["response"], "instructions": f"{base}\n\n{MISSED_CALL_NOTE}"}}
-        response = kwargs.get("response") or {}
-        if "instructions" in response or not self._writer.line_held():
-            return kwargs
-        base = self._writer.current(line=False)
-        if base is None:
-            return kwargs
-        logger.info("A create while the moment's line is shown: sent without it")
-        return {**kwargs, "response": {**response, "instructions": base}}
-
     async def _response_sender_loop(self) -> None:
-        """Dedicated worker that sends ``response.create()`` calls serially.
+        """Send the queued response.create requests one at a time, for the session's life.
 
-        This logic was designed to comply with the response.create() docstring specification for event ordering:
-        https://github.com/openai/openai-python/blob/3e0c05b84a2056870abf3bd6a5e7849020209cc3/src/openai/resources/realtime/realtime.py#L649C1-L651C30
-
-        For each queued request the worker:
-        1. Waits until no response is active (_response_done_event).
-        2. Sends response.create().
-        3. Waits until the receiver observes response.created or a rejection.
-        4. Waits for the response cycle to complete (response.done).
-        5. If the server rejected with active_response, retries from step 1.
+        The backend runs one response at a time. Each request is sent only once no response is
+        live and its tool outputs are in, and the next waits for its response.done. A create the
+        backend rejects because a response is active is sent again, at most five times.
+        Parallel tool calls' empty creates merge into one; an announcement, a thought and the
+        nudge never merge away.
         """
         while self.connection:
             try:
@@ -2146,54 +2120,28 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         "Timed out waiting for previous response to finish; forcing ahead"
                     )
 
-                if not self.connection:
-                    break
-
-                if announcement and not announcement_added:
-                    try:
-                        await self.connection.conversation.item.create(
-                            item={
-                                "type": "message",
-                                "role": "user",
-                                "content": [
-                                    {"type": "input_text", "text": announcement}
-                                ],
-                            },
-                        )
-                    except Exception as e:
-                        logger.warning(
-                            "Announcement dropped: its item could not be added (%s)", e
-                        )
-                        break
-                    announcement_added = True
-
                 held = False if announcement else await self._wait_for_newer_turn(kwargs)
                 if held is None:
                     break  # the newer turn's reply answered for the tool
                 if held:
                     continue  # the turn's end may bring its reply: wait for that again first
+                if not self.connection or not await self._write_tail_before_create(kwargs):
+                    break
+
+                if announcement and not announcement_added:
+                    if not await self._add_announcement_item(self.connection, announcement):
+                        break
+                    announcement_added = True
                 self._last_response_rejected = False
                 self._response_started_or_rejected_event.clear()
                 conn = self.connection
-                to_send = self._with_nudge_instructions(kwargs)  # at this attempt, never at the queue
-                if to_send is None:
-                    break
                 try:
-                    await self.connection.response.create(**to_send)
+                    await self.connection.response.create(**kwargs)
                     self._session_creates += 1
-                    # 2026-10-21 16:51: a tool's follow-up after a say was never answered, and
-                    # these steps logged only at debug. One line per create sent.
-                    if kwargs.get("response", {}).get("conversation") == "none":
-                        # out of band: never a follow-up (the review of eea54bb)
-                        kind = "thought" if _thought_id(kwargs) else "filler"
-                    elif _is_nudge(kwargs):
-                        kind = "nudge"
-                    elif announcement_added:
-                        kind = "announcement"
-                    else:
-                        kind = "follow-up" if self._followup_pending else "plain"
                     logger.info(
-                        "response.create sent (%s, attempt %d)", kind, attempts + 1
+                        "response.create sent (%s, attempt %d)",
+                        self._create_kind(kwargs, announcement_added),
+                        attempts + 1,
                     )
                 except Exception as e:
                     logger.info("_response_sender_loop: send failed: %s", e)
@@ -2243,6 +2191,47 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 # Given up, or its done never came: the companion gives it again (Thought.tla
                 # ReportLoss), and with nothing in flight it is answered then.
                 logger.info("thought %s not answered: its create was not sent", thought_id)
+
+    async def _write_tail_before_create(self, kwargs: dict[str, Any]) -> bool:
+        """Bring the tail up to date for an in-band response the fork starts; False drops it.
+
+        Such a response never reads the moment's line, and the nudge's tail carries its note.
+        An out-of-band response reads only its own input. With no session view yet the nudge
+        is dropped, as its note could not reach it.
+        """
+        if (kwargs.get("response") or {}).get("conversation") == "none":
+            return True
+        nudge = _is_nudge(kwargs)
+        written = await self._writer.before_own_create(note=MISSED_CALL_NOTE if nudge else None)
+        if nudge and not written:
+            logger.warning("missed-call nudge dropped: no instructions sent yet")
+            return False
+        return True
+
+    async def _add_announcement_item(self, conn: Any, announcement: str) -> bool:
+        """Add a say's text as a user item before its create; return whether it was added."""
+        try:
+            await conn.conversation.item.create(
+                item={
+                    "type": "message",
+                    "role": "user",
+                    "content": [{"type": "input_text", "text": announcement}],
+                },
+            )
+        except Exception as e:  # the boundary: the say is dropped, the sender goes on
+            logger.warning("Announcement dropped: its item could not be added (%s)", e)
+            return False
+        return True
+
+    def _create_kind(self, kwargs: dict[str, Any], announcement_added: bool) -> str:
+        """Return the kind of a create being sent, for its log line."""
+        if kwargs.get("response", {}).get("conversation") == "none":
+            return "thought" if _thought_id(kwargs) else "filler"  # out of band: never a follow-up
+        if _is_nudge(kwargs):
+            return "nudge"
+        if announcement_added:
+            return "announcement"
+        return "follow-up" if self._followup_pending else "plain"
 
     async def _handle_tool_result(self, completed_tool: ToolNotification) -> None:
         """Process the result of a tool call."""
@@ -2455,6 +2444,77 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             # the report itself is in-memory only and never blocks a tool call.
             self._report_tool_call(report_payload)
 
+    def _on_item_created(self, event: Any) -> None:
+        """Record a conversation item the backend created: a tail to the writer, any other in the ledger.
+
+        His replies and tool calls come only as response.output_item.added; the person's items
+        and the fork's own come as conversation.item.created. The talk prune never holds a tail,
+        so a trim never deletes one and the tail does not count toward TRIM_AT.
+        """
+        item = getattr(event, "item", None)
+        item_id = getattr(item, "id", None)
+        if instructions_writer.is_tail_item(item_id):
+            self._writer.tail_created(item_id)
+            return
+        self._prune.seen(item)
+        self._maybe_trim()
+
+    async def _on_speech_started(self, event: Any) -> None:
+        """Open the person's turn: stop his reply's playback, listen, and tell the writer."""
+        self._new_user_turn()
+        self._user_speaking = True
+        self._last_speech_at = time.monotonic()
+        self._mark_activity("user_speech_started", getattr(event, "item_id", None))
+        self._turn_user_done_at = None
+        self._turn_response_created_at = None
+        self._turn_first_audio_at = None
+        self._gate_drop_held()
+        cut = self._clear_queue() if self._clear_queue else None
+        if isinstance(cut, tuple) and cut[1] > 0.0:
+            logger.info("barge-in: %.1f s of a %.1f s reply unplayed", cut[1], cut[0])
+        left = cut[1] if isinstance(cut, tuple) else 0.0
+        # his reply cut mid-way: if the turn proves empty, he goes on
+        self._cut_mid_reply = left > MID_REPLY_LEFT_S
+        self.deps.movement_manager.set_listening(True)
+        started = getattr(event, "item_id", None)
+        self._turn_opened(started)
+        await self._writer.turn_started(started, self._heard_item)
+        logger.debug("User speech started")
+
+    async def _on_error(self, event: Any) -> None:
+        """Handle the backend's error event: a rejected create, a refusal, or another error.
+
+        A delete answered not found goes to the writer, which matches its own by the event id;
+        it never answers a response.create, so it wakes no waiting sender.
+        """
+        err = getattr(event, "error", None)
+        msg = getattr(err, "message", str(err) if err else "unknown error")
+        code = getattr(err, "code", "") or getattr(err, "type", "")
+        if code == "conversation_item_not_found":
+            logger.info("Realtime: %s", msg)
+            self._writer.tail_not_found(getattr(err, "event_id", None))
+            return
+        if code == "conversation_already_has_active_response":
+            # The sender waits on _response_done_event and sees this flag when the active
+            # response finishes.
+            self._last_response_rejected = True
+            self._response_started_or_rejected_event.set()
+            logger.info("response.create rejected; worker will retry after active response finishes")
+        else:
+            self._response_started_or_rejected_event.set()
+            if "function call outputs are pending" in str(msg) and await self._recover_refused_reply():
+                logger.info("Realtime refusal [%s], reply in hand: %s", code, msg)
+                return
+            logger.error("Realtime error [%s]: %s (raw=%s)", code, msg, err)
+        if code == "input_audio_buffer_commit_empty":
+            self.deps.movement_manager.set_listening(False)
+        # Only errors a person can act on are shown; a say's cancel that came late is not one.
+        if code not in (
+            "input_audio_buffer_commit_empty",
+            "conversation_already_has_active_response",
+        ) and "cancel" not in str(code):
+            await self.output_queue.put(AdditionalOutputs({"role": "assistant", "content": f"[error] {msg}"}))
+
     async def _run_realtime_session(self) -> None:
         """Establish and manage a single realtime session."""
         tool_specs = get_tool_specs()
@@ -2558,45 +2618,16 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                 async for event in self.connection:
                     logger.debug("Realtime event: %s", event.type)
-                    # his replies and tool calls come only as response.output_item.added (the
-                    # backend at ff4aec3; 11-14: 164 messages, 25 calls, none by item.created)
                     if event.type in (
                         "conversation.item.created",
                         "conversation.item.added",
                         "response.output_item.added",
                     ):
-                        self._prune.seen(getattr(event, "item", None))
-                        self._maybe_trim()
+                        self._on_item_created(event)
+                    if event.type == "conversation.item.deleted":
+                        self._writer.tail_deleted(getattr(event, "item_id", None))
                     if event.type == "input_audio_buffer.speech_started":
-                        self._new_user_turn()
-                        self._user_speaking = True
-                        self._last_speech_at = time.monotonic()
-                        self._mark_activity(
-                            "user_speech_started", getattr(event, "item_id", None)
-                        )
-                        self._turn_user_done_at = None
-                        self._turn_response_created_at = None
-                        self._turn_first_audio_at = None
-                        self._gate_drop_held()
-                        cut = self._clear_queue() if self._clear_queue else None
-                        left = cut[1] if isinstance(cut, tuple) else 0.0
-                        if (
-                            left > 0.0
-                        ):  # a day of these says whether the ends are cut (11-03)
-                            logger.info(
-                                "barge-in: %.1f s of a %.1f s reply unplayed",
-                                left,
-                                cut[0],
-                            )
-                        # his reply cut mid-way: if the turn proves empty, he goes on (11-03)
-                        self._cut_mid_reply = left > MID_REPLY_LEFT_S
-                        self.deps.movement_manager.set_listening(True)
-                        # Units 8-9, rules 6 and 9: the open item, and one write of anything
-                        # pending (an older item's line withdrawn); rule 14's turn opens.
-                        started = getattr(event, "item_id", None)
-                        self._turn_opened(started)
-                        await self._writer.turn_started(started, self._heard_item)
-                        logger.debug("User speech started")
+                        await self._on_speech_started(event)
 
                     if event.type == "input_audio_buffer.speech_stopped":
                         self._user_speaking = False
@@ -2979,59 +3010,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         )
                         await self._tool_started(tool_name, call_id)
 
-                    # server error
                     if event.type == "error":
-                        err = getattr(event, "error", None)
-                        msg = getattr(
-                            err, "message", str(err) if err else "unknown error"
-                        )
-                        code = getattr(err, "code", "") or getattr(err, "type", "")
-
-                        if code == "conversation_item_not_found":
-                            # A delete of an item already gone (a scrub, a prune): never an
-                            # answer to a response.create, so it wakes no waiting sender.
-                            logger.info("Realtime: %s", msg)
-                            continue
-                        if code == "conversation_already_has_active_response":
-                            # response.create was rejected.  The sender worker
-                            # is waiting on _response_done_event; when the active
-                            # response finishes it will wake up and see this flag.
-                            self._last_response_rejected = True
-                            self._response_started_or_rejected_event.set()
-                            logger.info(
-                                "response.create rejected; worker will retry after active response finishes"
-                            )
-                        else:
-                            self._response_started_or_rejected_event.set()
-                            if "function call outputs are pending" in str(msg):
-                                if (
-                                    await self._recover_refused_reply()
-                                ):  # a race, handled
-                                    logger.info(
-                                        "Realtime refusal [%s], reply in hand: %s",
-                                        code,
-                                        msg,
-                                    )
-                                    continue
-                            logger.error(
-                                "Realtime error [%s]: %s (raw=%s)", code, msg, err
-                            )
-
-                        if code == "input_audio_buffer_commit_empty":
-                            self.deps.movement_manager.set_listening(False)
-
-                        # Only show user-facing errors, not internal state errors.
-                        if code not in (
-                            "input_audio_buffer_commit_empty",
-                            "conversation_already_has_active_response",
-                        ) and "cancel" not in str(
-                            code
-                        ):  # a say's cancel that came late
-                            await self.output_queue.put(
-                                AdditionalOutputs(
-                                    {"role": "assistant", "content": f"[error] {msg}"}
-                                )
-                            )
+                        await self._on_error(event)
             finally:
                 logger.info(
                     "Session to the voice service: %d images, %d KB, %d response.create",
