@@ -296,14 +296,14 @@ async def test_batched_writes_keep_a_floor_and_at_once_writes_do_not(caplog) -> 
 
 def test_a_reported_drop_with_no_block_is_let_go() -> None:
     """The Units 3+4 review, finding 3: a companion restarted mid-session publishes no block; the
-    wait ends after DROP_WAIT_S, so trims and drops are not stalled for the session."""
+    wait ends after DROP_WAIT_SECONDS, so trims and drops are not stalled for the session."""
     clock = {"t": 0.0}
     conn = Conn()
     writer = iw.InstructionsWriter(Prune(conn), connection=lambda: conn, clock=lambda: clock["t"])
     writer.report_drop("u4")
-    clock["t"] = iw.DROP_WAIT_S - 1
+    clock["t"] = iw.DROP_WAIT_SECONDS - 1
     assert writer.drop_pending()
-    clock["t"] = iw.DROP_WAIT_S + 1
+    clock["t"] = iw.DROP_WAIT_SECONDS + 1
     assert not writer.drop_pending() and writer._drop is None
 
 
