@@ -678,11 +678,17 @@ class InstructionsWriter:
     # --- the backend's answers about the tail ---------------------------------------------------
 
     def tail_created(self, item_id: str) -> None:
-        """Note the backend's echo of a tail's create: the current one, or a stray."""
+        """Note the backend's echo of a tail's create: the current one, or a stray.
+
+        A stray is an older tail id echoed with no delete of it pending; it is held again even if
+        it was let go, so the next replacement deletes it.
+        """
         if item_id == self.tail.current:
             self.tail.echoed = True
-        elif item_id in self.tail.held and item_id not in self.tail.deletes.values():
-            self.tail.strays.add(item_id)  # its delete was answered before its create landed
+        elif is_tail_item(item_id) and item_id not in self.tail.deletes.values():
+            # Its delete was answered, or its id let go at the deadline, before its create landed.
+            self.tail.held.setdefault(item_id, None)
+            self.tail.strays.add(item_id)
 
     def tail_deleted(self, item_id: str | None) -> None:
         """Let go of a tail id the backend answered "deleted"."""

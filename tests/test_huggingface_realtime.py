@@ -7,7 +7,7 @@ import contextlib
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock, call
-from collections.abc import Callable
+from collections.abc import Callable, Awaitable
 
 import numpy as np
 import pytest
@@ -2341,6 +2341,7 @@ def _sender_handler(monkeypatch: Any) -> tuple[HuggingFaceRealtimeHandler, list[
 
 @pytest.mark.asyncio
 async def test_the_nudges_note_rides_in_the_tail_and_no_later_create_reads_it(monkeypatch: Any) -> None:
+    """The nudge's create carries no instructions; its note is in its tail, and the next reply's tail has none."""
     handler, sent = _sender_handler(monkeypatch)
     handler._start_user_turn()
     handler._response_started()
@@ -2371,6 +2372,7 @@ async def test_the_nudges_note_rides_in_the_tail_and_no_later_create_reads_it(mo
 
 @pytest.mark.asyncio
 async def test_a_nudge_retry_carries_the_tail_current_at_that_attempt(monkeypatch: Any) -> None:
+    """A rejected nudge sent again goes with the tail written at that attempt, not the first one's."""
     from dataclasses import replace
 
     handler, sent = _sender_handler(monkeypatch)
@@ -7111,6 +7113,106 @@ async def test_a_stale_follow_up_goes_after_an_empty_newer_turn(monkeypatch: Any
     assert record == ["check", "create while None", "check"]
 
 
+def _line_session(
+    monkeypatch: Any, queue: Callable[[HuggingFaceRealtimeHandler], Awaitable[None]]
+) -> tuple[HuggingFaceRealtimeHandler, list[str], list[tuple[str, bool, bool]]]:
+    """Build a session where the fork queues its own create while a person's turn is open.
+
+    Turn 1 (i1) was heard and the moment's line targets it; turn 2 (i2) starts, `queue` queues
+    the fork's create, then i2's transcript completes and the backend queues the person's reply
+    (r2), which runs to its done. Each create is recorded; at i2's transcript and at r2's created
+    the tail is recorded as (moment, whether it holds the line, whether it holds the nudge's note).
+    """
+    handler = _session_handler(monkeypatch, ())
+    line = SimpleNamespace(name="line", version=1, value={"item": "i1", "call": 1, "text": "ACT"}, session=None)
+    handler.parts_source = lambda: SimpleNamespace(held={"line": line})
+    record: list[str] = []
+    tails: list[tuple[str, bool, bool]] = []
+
+    async def _create(**kwargs: Any) -> None:
+        record.append("nudge" if hf_mod._is_nudge(kwargs) else "create")
+
+    async def _heard() -> None:
+        handler._heard_item = "i1"
+
+    async def _queue() -> None:
+        handler.connection.response.create = _create
+        await queue(handler)
+        await asyncio.sleep(0.05)
+
+    def _tail(moment: str) -> Callable[[], Awaitable[None]]:
+        async def _record() -> None:
+            await asyncio.sleep(0.05)
+            text = handler._writer.tail_sent or ""
+            tails.append((moment, iw.LINE_HEADING in text, hf_mod.MISSED_CALL_NOTE in text))
+
+        return _record
+
+    async def _settle() -> None:
+        await asyncio.sleep(0.1)
+
+    handler.client = _make_fake_realtime_client(
+        events=(
+            _heard,
+            _FakeEvent("input_audio_buffer.speech_started", item_id="i2"),
+            _queue,
+            _FakeEvent("conversation.item.input_audio_transcription.completed", item_id="i2", transcript="Hello"),
+            _tail("transcript"),
+            _FakeEvent("response.created", response=SimpleNamespace(id="r2")),
+            _tail("created"),
+            _FakeEvent("response.done", response=SimpleNamespace(id="r2", usage=None)),
+            _settle,
+        )
+    )
+    return handler, record, tails
+
+
+@pytest.mark.asyncio
+async def test_a_person_speaking_while_a_tool_runs_keeps_the_line_in_their_replys_tail(monkeypatch: Any) -> None:
+    """A tool's follow-up held for a newer turn writes no tail until it goes (LineReaches).
+
+    The person's reply reads the line; that reply carries the tool's answer, so the follow-up
+    is dropped and writes nothing at all.
+    """
+
+    async def _follow_up(handler: HuggingFaceRealtimeHandler) -> None:
+        handler._followup_pending = True  # as _handle_tool_result sets it
+        await handler._safe_response_create()
+
+    handler, record, tails = _line_session(monkeypatch, _follow_up)
+    await handler._run_realtime_session()
+
+    assert tails == [("transcript", True, False), ("created", True, False)]
+    assert record == []
+
+
+@pytest.mark.asyncio
+async def test_a_nudge_queued_while_a_person_speaks_waits_and_their_reply_never_reads_its_note(
+    monkeypatch: Any,
+) -> None:
+    """The missed-call nudge is held for a newer turn as a follow-up is, then goes after its reply.
+
+    The person's reply reads the line and not MISSED_CALL_NOTE; the nudge's own tail carries it.
+    """
+
+    async def _nudge(handler: HuggingFaceRealtimeHandler) -> None:
+        await handler._safe_response_create(response={"metadata": dict(hf_mod.NUDGE_TAG)})
+
+    handler, record, tails = _line_session(monkeypatch, _nudge)
+    notes: list[bool] = []
+    real = handler._writer.before_own_create
+
+    async def _spy(*, note: str | None = None) -> bool:
+        notes.append(note == hf_mod.MISSED_CALL_NOTE)
+        return await real(note=note)
+
+    monkeypatch.setattr(handler._writer, "before_own_create", _spy)
+    await handler._run_realtime_session()
+
+    assert tails == [("transcript", True, False), ("created", True, False)]
+    assert record == ["nudge"] and notes == [True]
+
+
 @pytest.mark.asyncio
 async def test_a_newer_response_created_ends_the_older_replys_turn() -> None:
     """Rule 14, as the forced path: a newer created ends the older reply's turn.
@@ -7389,6 +7491,7 @@ def _line_shown(handler: Any) -> None:
 
 @pytest.mark.asyncio
 async def test_the_nudges_tail_carries_its_note_and_no_line(monkeypatch: Any) -> None:
+    """The nudge's tail has MISSED_CALL_NOTE and not the moment's line."""
     handler, sent = _sender_handler(monkeypatch)
     _line_shown(handler)
     await handler._safe_response_create(response={"metadata": dict(hf_mod.NUDGE_TAG)})
@@ -7418,6 +7521,7 @@ async def test_a_plain_create_during_an_open_turn_reaches_the_server_without_the
 
 @pytest.mark.asyncio
 async def test_an_out_of_band_create_writes_no_tail(monkeypatch: Any) -> None:
+    """An out-of-band create goes as queued, with no tail op: it reads only its own input."""
     handler, sent = _sender_handler(monkeypatch)
     _line_shown(handler)
     own = {"response": {"conversation": "none", "instructions": "Say this."}}

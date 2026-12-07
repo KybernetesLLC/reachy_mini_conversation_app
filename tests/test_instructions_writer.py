@@ -27,10 +27,14 @@ ACT = "If she answers, react to it first."
 
 
 class Clock:
+    """A monotonic clock the test moves by hand."""
+
     def __init__(self) -> None:
+        """Start at 100 s."""
         self.now = 100.0
 
     def __call__(self) -> float:
+        """Return the current time."""
         return self.now
 
 
@@ -42,6 +46,7 @@ class Backend:
     """
 
     def __init__(self) -> None:
+        """Start with an empty chat and a connection-shaped surface that records each call."""
         self.wire: list[tuple[str, object]] = []
         self.chat: list[str] = []
         self.texts: dict[str, str] = {}
@@ -83,26 +88,34 @@ class Backend:
             self.writer.tail_not_found(op["event_id"])
 
     def flush(self) -> None:
+        """Apply the deferred ops in order, as a response's end does."""
         deferred, self.deferred = self.deferred, []
         for kind, op in deferred:
             self._apply(kind, op)
 
     def tails(self) -> list[str]:
+        """Return the tail ids now in the chat."""
         return [item_id for item_id in self.chat if iw.is_tail_item(item_id)]
 
     def tail_ops(self) -> list[str]:
+        """Return the kinds of the tail ops sent, in order."""
         return [kind for kind, item_id in self.wire if kind != "update" and iw.is_tail_item(item_id)]
 
     def updates(self) -> list[str]:
+        """Return each front written by session.update, in order."""
         return [text for kind, text in self.wire if kind == "update"]
 
 
 class Prune:
+    """The talk prune's delete call, recorded on the backend's wire."""
+
     def __init__(self, backend: Backend) -> None:
+        """Record calls on `backend`'s wire."""
         self.calls: list[tuple] = []
         self.backend = backend
 
     async def delete_before(self, conn, item_id, *, through=False, up_to=None) -> int:
+        """Record the cut and report one item deleted."""
         self.calls.append((item_id, through, up_to))
         conn.wire.append(("delete_before", item_id))
         return 1
@@ -165,11 +178,13 @@ def _view(**fields) -> iw.View:
 
 
 def test_the_front_is_the_profile_then_the_block_then_s() -> None:
+    """The front is the profile, the session block, then S, in that order."""
     assert iw.compose_front(_view()) == f"BASE\n\n## Your memory\nturns\n\n{iw.S_HEADING}\nAlli asked about ferries."
 
 
 @pytest.mark.asyncio
 async def test_s_joins_the_front_at_once_before_its_deletes() -> None:
+    """S joining writes the front at once, then deletes what S covers; each restarts the measure."""
     writer, backend, prune, measured, _ = _writer()
     await _open(backend=backend, writer=writer)
     writer.parts_changed({"summary": _part("summary", 2, S1, session=None)})
@@ -182,6 +197,7 @@ async def test_s_joins_the_front_at_once_before_its_deletes() -> None:
 
 @pytest.mark.asyncio
 async def test_two_front_writes_started_together_never_interleave() -> None:
+    """Two sends started together write the front once: the second finds it already sent."""
     writer, backend, _, _, _ = _writer()
     await _open(writer, backend)
     writer.view = replace(writer.view, base="NEW")
@@ -191,6 +207,7 @@ async def test_two_front_writes_started_together_never_interleave() -> None:
 
 @pytest.mark.asyncio
 async def test_an_older_or_another_sessions_block_is_never_taken_and_a_clear_of_s_goes_at_once() -> None:
+    """A block older than the one held, or from another session, is ignored; S's clear writes the front."""
     writer, backend, _, _, _ = _writer()
     await _open(writer, backend)
     writer.parts_changed({"block": _block(5, "## Your memory\nfive")})
@@ -206,6 +223,7 @@ async def test_an_older_or_another_sessions_block_is_never_taken_and_a_clear_of_
 
 @pytest.mark.asyncio
 async def test_the_s_a_block_names_joins_with_it_and_an_older_link_s_never_replaces_it() -> None:
+    """The S a block names is taken with it, and a later link record with an older S never replaces it."""
     writer, backend, _, _, _ = _writer()
     await _open(writer, backend, held={"summary": _part("summary", 1, S1, session=None)})
     writer.parts_changed({"summary": _part("summary", 1, S1, session=None), "block": _block(3, "cut at S2", s=S2)})
@@ -216,6 +234,7 @@ async def test_the_s_a_block_names_joins_with_it_and_an_older_link_s_never_repla
 
 @pytest.mark.asyncio
 async def test_the_catch_up_goes_at_once_and_an_unmarked_block_waits_for_the_next_front_write() -> None:
+    """A catch-up block writes the front at once; an unmarked block waits, even past a done."""
     writer, backend, _, measured, _ = _writer()
     await _open(writer, backend)
     writer.parts_changed({"block": _block(2, "## Your memory\nmore", top=5)})
@@ -229,6 +248,7 @@ async def test_the_catch_up_goes_at_once_and_an_unmarked_block_waits_for_the_nex
 
 @pytest.mark.asyncio
 async def test_a_drops_items_go_after_the_block_that_holds_them() -> None:
+    """A drop's deletes wait for the block bounded through the dropped item, then follow its write."""
     writer, backend, prune, _, _ = _writer()
     await _open(writer, backend)
     writer.report_drop("u7")
@@ -244,6 +264,7 @@ async def test_a_drops_items_go_after_the_block_that_holds_them() -> None:
 
 @pytest.mark.asyncio
 async def test_a_new_session_spends_s_deletes_and_drops_a_pending_drop() -> None:
+    """A session opened with S already in its header deletes nothing for it and forgets a pending drop."""
     writer, backend, prune, _, _ = _writer()
     writer.report_drop("u1")
     await _open(writer, backend, header={"top": 1, "s": S1})
@@ -253,6 +274,7 @@ async def test_a_new_session_spends_s_deletes_and_drops_a_pending_drop() -> None
 
 @pytest.mark.asyncio
 async def test_a_failed_front_write_is_logged_never_raised_and_deletes_nothing() -> None:
+    """A failed front write is logged, not raised, and its deletes are not sent."""
     writer, backend, prune, _, _ = _writer()
     await _open(writer, backend)
 
@@ -266,6 +288,7 @@ async def test_a_failed_front_write_is_logged_never_raised_and_deletes_nothing()
 
 
 def test_a_reported_drop_with_no_block_is_let_go() -> None:
+    """A drop no block arrives for is let go after DROP_WAIT_SECONDS."""
     writer, _, _, _, clock = _writer()
     writer.report_drop("u4")
     clock.now += iw.DROP_WAIT_SECONDS - 1
@@ -288,6 +311,7 @@ async def test_a_part_between_the_read_and_the_open_goes_in_a_second_write_on_th
 
 @pytest.mark.asyncio
 async def test_a_wanted_front_goes_at_the_next_done() -> None:
+    """After `want`, a changed front is written at the next done and not before."""
     writer, backend, _, _, _ = _writer()
     await _open(writer, backend)
     writer.parts_changed({"block": _block(2, "## Your memory\nnew")})
@@ -345,6 +369,7 @@ def test_nothing_else_sends_his_session_instructions() -> None:
 
 
 def test_the_tail_is_the_heading_messages_just_now_the_cue_a_note_then_the_line() -> None:
+    """The tail's sections come in a fixed order between its heading and its end line."""
     now = iw.Now(
         _now(1, speaker={"text": "Ada is speaking to you.", "at": SESSION}, here=["Ada is here."],
              agenda=["A timer, due today 16:05."], lines=["You're bright."]).value,
@@ -361,16 +386,19 @@ def test_the_tail_is_the_heading_messages_just_now_the_cue_a_note_then_the_line(
 
 
 def test_a_tail_with_no_parts_is_never_empty() -> None:
+    """With no per-turn parts the tail is its heading, the recall cue and its end line."""
     assert iw.compose_tail(_view()) == f"{iw.TAIL_HEADING}\n\n{iw.RECALL_CUE}\n\n{iw.TAIL_END}"
 
 
 def test_only_lines_of_text_are_taken_from_the_messages_part() -> None:
+    """The messages part yields only non-blank strings from a list."""
     assert iw.part_messages(_part("messages", 2, [HI, "", "   ", 3, None, ["x"]])) == (HI,)
     assert iw.part_messages(_part("messages", 2, {"lines": [HI]})) == ()
     assert iw.part_messages(None) == ()
 
 
 def test_an_older_sessions_speaker_is_never_shown() -> None:
+    """A speaker line stamped before the session's start is left out of the tail."""
     old = iw.Now(_now(1, speaker={"text": "Ada is speaking to you.", "at": SESSION - 0.5}).value, 1, None)
     assert "Ada" not in iw.compose_tail(_view(now=old))
     fresh = iw.Now(_now(2, speaker={"text": "Ada is speaking to you.", "at": SESSION}).value, 2, None)
@@ -378,6 +406,7 @@ def test_an_older_sessions_speaker_is_never_shown() -> None:
 
 
 def test_a_line_shows_only_while_a_turn_is_open_and_keyed_by_the_heard_item() -> None:
+    """The moment's line shows only in an open turn that follows the item it was written for."""
     line = iw.Line("i1", 1, ACT, 1, None, 0.0)
     assert ACT in iw.compose_tail(_view(line=line, open_item="i2", heard="i1"))
     assert ACT not in iw.compose_tail(_view(line=line, open_item=None, heard="i1"))  # its turn ended
@@ -385,6 +414,7 @@ def test_a_line_shows_only_while_a_turn_is_open_and_keyed_by_the_heard_item() ->
 
 
 def test_a_tail_id_is_the_writers_own_and_never_a_persons_item() -> None:
+    """Only ids with the writer's prefix are tail ids."""
     assert iw.is_tail_item("tail_0123") and not iw.is_tail_item("item_C9x") and not iw.is_tail_item(None)
 
 
@@ -393,6 +423,7 @@ def test_a_tail_id_is_the_writers_own_and_never_a_persons_item() -> None:
 
 @pytest.mark.asyncio
 async def test_every_speech_started_replaces_the_tail_with_a_new_writer_id() -> None:
+    """Each speech_started replaces the tail, unchanged or not, and never restarts the drop measure."""
     writer, backend, _, measured, _ = _writer()
     await _open(writer, backend)
     await writer.turn_started("i1", None)
@@ -404,6 +435,7 @@ async def test_every_speech_started_replaces_the_tail_with_a_new_writer_id() -> 
 
 @pytest.mark.asyncio
 async def test_a_line_taken_in_an_open_turn_replaces_the_tail_at_once_and_its_done_withdraws_it(caplog) -> None:
+    """A line taken in an open turn goes into the tail at once; the reply's done takes it out."""
     writer, backend, _, _, _ = _writer()
     await _open(writer, backend)
     await writer.turn_started("i2", "i1")
@@ -420,6 +452,7 @@ async def test_a_line_taken_in_an_open_turn_replaces_the_tail_at_once_and_its_do
 
 @pytest.mark.asyncio
 async def test_a_line_taken_before_its_turn_is_shown_at_its_speech_started() -> None:
+    """A line taken with no turn open writes nothing until the next speech_started shows it."""
     writer, backend, _, _, _ = _writer()
     await _open(writer, backend)
     writer.parts_changed({"line": _line(1, "i1")})
@@ -431,6 +464,7 @@ async def test_a_line_taken_before_its_turn_is_shown_at_its_speech_started() -> 
 
 @pytest.mark.asyncio
 async def test_an_expired_line_is_not_shown_at_speech_started() -> None:
+    """A line past its expiry is left out of the tail written at speech_started."""
     writer, backend, _, _, clock = _writer()
     await _open(writer, backend)
     writer.parts_changed({"line": _line(1, "i1", expires_at=clock.now + 1)})
@@ -441,6 +475,7 @@ async def test_an_expired_line_is_not_shown_at_speech_started() -> None:
 
 @pytest.mark.asyncio
 async def test_a_part_changed_with_no_turn_open_waits_for_the_next_replacement() -> None:
+    """A per-turn part changed with no turn open is written at the next replacement point."""
     writer, backend, _, _, _ = _writer()
     await _open(writer, backend)
     writer.parts_changed({"messages": _part("messages", 2, [HI], session=None)})
@@ -452,6 +487,7 @@ async def test_a_part_changed_with_no_turn_open_waits_for_the_next_replacement()
 
 @pytest.mark.asyncio
 async def test_a_silent_companions_just_now_is_dropped_at_its_expiry_in_an_open_turn() -> None:
+    """The "just now" part past its expiry is taken out of the tail by the expiry timer."""
     import time
 
     writer, backend, _, measured, _ = _writer()
@@ -466,6 +502,7 @@ async def test_a_silent_companions_just_now_is_dropped_at_its_expiry_in_an_open_
 
 @pytest.mark.asyncio
 async def test_a_quiet_done_and_an_unchanged_own_create_send_nothing() -> None:
+    """A done or own create with the tail unchanged and no stray sends no tail op."""
     writer, backend, _, _, _ = _writer()
     await _open(writer, backend)
     await writer.turn_started("i1", None)
@@ -477,6 +514,7 @@ async def test_a_quiet_done_and_an_unchanged_own_create_send_nothing() -> None:
 
 @pytest.mark.asyncio
 async def test_an_own_create_before_a_session_writes_nothing_and_says_so() -> None:
+    """Before any session view, an own create writes nothing and returns False."""
     writer, backend, _, _, _ = _writer()
     assert await writer.before_own_create(note=MISSED_CALL_NOTE) is False
     assert backend.wire == []
@@ -484,6 +522,7 @@ async def test_an_own_create_before_a_session_writes_nothing_and_says_so() -> No
 
 @pytest.mark.asyncio
 async def test_a_failed_tail_op_is_logged_and_its_id_stays_held(caplog) -> None:
+    """A failed create is logged, and its id stays held so the next replacement deletes it."""
     writer, backend, _, _, _ = _writer()
     await _open(writer, backend)
     await writer.turn_started("i1", None)
@@ -571,6 +610,30 @@ async def test_a_folded_tail_held_to_its_deadline_costs_no_tail_op_at_a_done_or_
 
 
 @pytest.mark.asyncio
+async def test_a_create_landing_after_its_id_was_let_go_is_deleted_at_the_next_replacement() -> None:
+    """An orphan tail: its create lands after its id was let go at the deadline.
+
+    A resume left its create deferred, its delete was answered "not found", and the id was let
+    go 60 s later; when the create lands, its echo holds the id again as a stray.
+    """
+    writer, backend, _, _, clock = _writer()
+    await _open(writer, backend)
+    await writer.turn_started("i1", None)
+    backend.deferring = True
+    await writer.turn_started("i2", None)  # delete the first, create the orphan: deferred
+    orphan = writer.tail.current
+    backend.deferring = False  # the resume closed the queued reply; nothing flushed
+    await writer.turn_started("i3", None)  # the orphan's delete: not found
+    clock.now += iw.NOT_FOUND_DEADLINE_SECONDS + 1
+    await writer.turn_started("i4", None)  # the orphan's id let go
+    assert orphan not in writer.tail.held
+    backend.flush()  # a later response's end applies its create
+    assert orphan in backend.tails() and orphan in writer.tail.strays
+    await writer.at_done()
+    assert backend.tails() == [writer.tail.current]
+
+
+@pytest.mark.asyncio
 async def test_t_echo_a_tail_delete_never_names_a_persons_item() -> None:
     """t_echo_HA: the tail's id is the writer's, never taken from the next created echo."""
     writer, backend, _, _, _ = _writer()
@@ -624,6 +687,7 @@ async def test_t_nodone_a_say_in_an_open_turn_gives_the_line_back_at_its_done() 
 
 @pytest.mark.asyncio
 async def test_a_reconnect_starts_with_no_tail_and_deletes_nothing_of_the_last_session() -> None:
+    """A new session starts with no tail ids held: nothing of the dropped session is deleted."""
     writer, backend, _, _, _ = _writer()
     await _open(writer, backend)
     await writer.turn_started("i1", None)
@@ -688,12 +752,14 @@ def _per_turn_parts(draw) -> dict:
 @settings(max_examples=100, deadline=None)
 @given(parts=_per_turn_parts(), other=_per_turn_parts())
 def test_property_the_front_is_byte_identical_for_any_per_turn_parts(parts: dict, other: dict) -> None:
+    """FrontStable: no per-turn part changes the front's bytes."""
     assert iw.compose_front(_view(**parts)) == iw.compose_front(_view(**other)) == iw.compose_front(_view())
 
 
 @settings(max_examples=100, deadline=None)
 @given(parts=_per_turn_parts(), note=st.none() | st.just(MISSED_CALL_NOTE))
 def test_property_every_per_turn_part_given_appears_in_the_tail(parts: dict, note: str | None) -> None:
+    """Every per-turn part given appears in the tail, and a part not given leaves no section."""
     view = _view(**parts)
     tail = iw.compose_tail(view, note=note)
     assert tail.startswith(iw.TAIL_HEADING) and tail.endswith(iw.TAIL_END) and iw.RECALL_CUE in tail
@@ -707,18 +773,25 @@ def test_property_every_per_turn_part_given_appears_in_the_tail(parts: dict, not
             assert speaker["text"] in tail
     if view.line is not None and view.open_item is not None and view.line.item == view.heard:
         assert tail.endswith(f"{iw.LINE_HEADING}\n{view.line.text}\n\n{iw.TAIL_END}")
-    if note is not None:
-        assert note in tail
+    else:
+        assert iw.LINE_HEADING not in tail
+    if not view.messages:
+        assert iw.MESSAGES_HEADING not in tail
+    if view.now is None:
+        assert iw.NOW_HEADING not in tail
+    assert (MISSED_CALL_NOTE in tail) == (note is not None)
 
 
 @settings(max_examples=100, deadline=None)
 @given(parts=_per_turn_parts())
 def test_property_the_tail_stays_within_its_token_budget(parts: dict) -> None:
+    """The tail stays within TAIL_TOKEN_BUDGET over the parts' real ranges, with the nudge's note."""
     tail = iw.compose_tail(_view(**parts), note=MISSED_CALL_NOTE)
     assert iw.tail_tokens(tail) <= iw.TAIL_TOKEN_BUDGET
 
 
 def test_the_tail_at_the_ranges_ends_is_within_its_token_budget() -> None:
+    """The tail with every part at its range's end stays within TAIL_TOKEN_BUDGET."""
     now = {
         "time": "t" * 40,
         "here": ["h" * 80] * 3,

@@ -1071,24 +1071,27 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._open_turn_ended.set()
 
     async def _wait_for_newer_turn(self, kwargs: dict[str, Any]) -> bool | None:
-        """Hold a tool's follow-up while a newer person's turn is open (rule 14).
+        """Hold a tool's follow-up or the missed-call nudge while a newer person's turn is open (rule 14).
 
         Every follow-up's own turn has ended, so an open turn is a newer one: created now, the
-        follow-up would read that turn's line (ConvoAll Fu8leannofu, NoFuNewer). It waits, as
+        follow-up would read that turn's line (ConvoAll Fu8leannofu, NoFuNewer), and its tail
+        would replace the one the person's reply reads. The nudge is held alike, so the person's
+        reply never reads MISSED_CALL_NOTE; it goes after their turn ends. It waits, as
         `_wait_for_owed_outputs` does and to the same bound, `_OWED_OUTPUT_TIMEOUT`, for the
         turn's end: an empty or failed end, or the done or forced path of its reply. At the bound
         the turn is ended as by the forced path: its line is withdrawn (no measure reset).
 
-        Return False when nothing was held, True when it was and the follow-up still goes, and
-        None when the newer turn's reply took the follow-up (its response.created clears
-        `_followup_pending`): that reply carried the tool's answer, so the follow-up is dropped,
-        the model's skip (ConvoAll FollowUp, fFu' = "none"). An empty or failed newer turn makes
-        no reply, so its follow-up still goes.
+        Return False when nothing was held, True when it was and the create still goes (the
+        nudge always), and None when the newer turn's reply took the follow-up (its
+        response.created clears `_followup_pending`): that reply carried the tool's answer, so
+        the follow-up is dropped, the model's skip (ConvoAll FollowUp, fFu' = "none"). An empty
+        or failed newer turn makes no reply, so its follow-up still goes.
         """
         item = self._open_turn
-        if kwargs or not self._followup_pending or item is None:
+        nudge = _is_nudge(kwargs)
+        if item is None or not (nudge or (not kwargs and self._followup_pending)):
             return False
-        logger.info("tool follow-up held: a newer turn is open")
+        logger.info("%s held: a newer turn is open", "missed-call nudge" if nudge else "tool follow-up")
         try:
             await asyncio.wait_for(self._open_turn_ended.wait(), timeout=_OWED_OUTPUT_TIMEOUT)
         except asyncio.TimeoutError:
@@ -1099,6 +1102,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._writer.turn_ended(item)
             self._turn_ended(item)
             await self._writer.at_done()  # as on the forced path: the line is withdrawn
+        if nudge:
+            logger.info("missed-call nudge released: the newer turn ended")
+            return True
         if not self._followup_pending:
             logger.info("tool follow-up dropped: the newer turn's reply carried the tool's answer")
             return None
@@ -2114,21 +2120,18 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         "Timed out waiting for previous response to finish; forcing ahead"
                     )
 
-                if not self.connection:
-                    break
-                if not await self._write_tail_before_create(kwargs):
+                held = False if announcement else await self._wait_for_newer_turn(kwargs)
+                if held is None:
+                    break  # the newer turn's reply answered for the tool
+                if held:
+                    continue  # the turn's end may bring its reply: wait for that again first
+                if not self.connection or not await self._write_tail_before_create(kwargs):
                     break
 
                 if announcement and not announcement_added:
                     if not await self._add_announcement_item(self.connection, announcement):
                         break
                     announcement_added = True
-
-                held = False if announcement else await self._wait_for_newer_turn(kwargs)
-                if held is None:
-                    break  # the newer turn's reply answered for the tool
-                if held:
-                    continue  # the turn's end may bring its reply: wait for that again first
                 self._last_response_rejected = False
                 self._response_started_or_rejected_event.clear()
                 conn = self.connection
