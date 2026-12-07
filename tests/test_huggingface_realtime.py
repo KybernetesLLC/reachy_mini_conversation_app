@@ -7530,3 +7530,38 @@ async def test_an_out_of_band_create_writes_no_tail(monkeypatch: Any) -> None:
 
     assert sent == [own]
     handler.connection.conversation.item.create.assert_not_awaited()
+
+
+
+def test_a_heard_reply_is_marked_with_its_response_and_the_time_from_its_first_audio() -> None:
+    """reply.heard pairs with the response whose audio was pushed, each response once."""
+    handler = _handler()
+    marks: list[tuple[str, dict]] = []
+    handler.connection = SimpleNamespace(wire_mark=lambda kind, **data: marks.append((kind, data)))
+    handler._first_audio_at = {"r1": 10.0, "r2": 20.0}
+
+    handler.mark_reply_heard(first_push_at=10.5, heard_at=11.0)  # r1's audio
+    handler.mark_reply_heard(first_push_at=10.6, heard_at=11.2)  # r1 is marked already
+    handler.mark_reply_heard(first_push_at=5.0, heard_at=6.0)  # before any first audio
+    handler._first_audio_at["r3"] = 30.0
+    handler.mark_reply_heard(first_push_at=30.2, heard_at=30.0 + 31.0)  # too long after
+
+    assert marks == [
+        (
+            "reply.heard",
+            {"response_id": "r1", "after_first_audio_seconds": 1.0, "push_to_sound_seconds": 0.5},
+        )
+    ]
+    assert handler._first_audio_at == {}  # r2 was older than the heard r3
+
+
+def test_only_a_responses_first_audio_delta_is_kept_and_only_the_newest_few() -> None:
+    """The heard mark's first-audio times: one per response, bounded."""
+    handler = _handler()
+    for number in range(12):
+        handler._note_first_audio(f"r{number}")
+    first = handler._first_audio_at["r11"]
+    handler._note_first_audio("r11")
+
+    assert list(handler._first_audio_at) == [f"r{n}" for n in range(4, 12)]
+    assert handler._first_audio_at["r11"] == first
