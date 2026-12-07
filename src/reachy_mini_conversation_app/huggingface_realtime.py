@@ -243,6 +243,9 @@ REALTIME_MAX_MESSAGE_BYTES = 16 * 2**20
 # no response active, so it never sits between a person's last word and the reply (the
 # backend takes one response at a time).
 NOTE_QUIET_SECONDS = 2.0
+# A reply first heard this long after a response's first audio delta is not taken as that response.
+HEARD_AFTER_AUDIO_MAX_SECONDS = 30.0
+FIRST_AUDIO_KEPT = 8  # responses whose first audio delta time is kept for the heard mark
 _NOTE_POLL_SECONDS = 0.25
 
 # A companion note (person recognition, task 11: who has joined, who is no longer
@@ -620,6 +623,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._first_reply_at: float | None = None
         self._user_speaking = False
         self._last_speech_at = 0.0  # monotonic; the session's open counts as speech
+        # response id -> its first audio delta's arrival (monotonic), for the reply.heard mark
+        self._first_audio_at: dict[str, float] = {}
         self._note_tasks: set[asyncio.Task[Any]] = set()
         # Why the last note was dropped, for the RPC to report (a now note's answer).
         self.note_drop_reason: str | None = None
@@ -1831,6 +1836,44 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._writer.report_drop(self._heard_item)
             self._notify_session("context_dropped", item_id=self._heard_item)
 
+    def _note_first_audio(self, response_id: str | None) -> None:
+        """Keep when a response's first audio delta arrived; only the newest few are kept."""
+        if not response_id or response_id in self._first_audio_at:
+            return
+        self._first_audio_at[response_id] = time.monotonic()
+        while len(self._first_audio_at) > FIRST_AUDIO_KEPT:
+            del self._first_audio_at[next(iter(self._first_audio_at))]
+
+    def mark_reply_heard(self, first_push_at: float, heard_at: float) -> None:
+        """Note in the wire log which response was first heard, and how long after its first audio.
+
+        The heard reply is the newest response whose first audio delta arrived by the reply's
+        first push. Writes a ``reply.heard`` mark with that response's id, the seconds from its
+        first audio delta to ``heard_at``, and the push-to-sound lag. Each response is marked
+        once; with no such response, or one older than HEARD_AFTER_AUDIO_MAX_SECONDS, nothing.
+
+        Args:
+            first_push_at: When the reply's audio was first pushed to the speaker, monotonic.
+            heard_at: When the speaker's monitor first heard it, monotonic.
+
+        """
+        started = [(at, rid) for rid, at in self._first_audio_at.items() if at <= first_push_at]
+        if not started:
+            return
+        audio_at, response_id = max(started)
+        for rid in [rid for rid, at in self._first_audio_at.items() if at <= audio_at]:
+            del self._first_audio_at[rid]  # this one, and any older: none can be heard later
+        if heard_at - audio_at > HEARD_AFTER_AUDIO_MAX_SECONDS:
+            return
+        mark = getattr(self.connection, "wire_mark", None)
+        if callable(mark):
+            mark(
+                "reply.heard",
+                response_id=response_id,
+                after_first_audio_seconds=round(heard_at - audio_at, 3),
+                push_to_sound_seconds=round(heard_at - first_push_at, 3),
+            )
+
     def _maybe_trim(self) -> None:
         """Start a trim once the ledger holds talk_prune.TRIM_AT user items.
 
@@ -2924,6 +2967,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             decoded_pcm_bytes, dtype=np.int16
                         ).reshape(1, -1)
                         self._mark_activity("assistant_audio_delta")
+                        self._note_first_audio(getattr(event, "response_id", None))
                         self._response_spoke()
                         if (
                             self._turn_user_done_at is not None

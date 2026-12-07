@@ -1410,12 +1410,22 @@ class LocalStream:
                     "Reply heard after %s (first push to sound on the speaker's monitor)",
                     verdict.cause,
                 )
+                self._mark_reply_heard()
             elif verdict.action == "heard_late":
                 logger.warning(
                     "Reply heard late: %s (logged only, no rebuild)", verdict.cause
                 )
             else:
                 logger.debug("Reply %s: %s", verdict.action, verdict.cause)
+
+    def _mark_reply_heard(self) -> None:
+        """Tell the handler when the reply just judged was first heard, for the wire log."""
+        measured = self._replies.last_lag()
+        mark = getattr(self.handler, "mark_reply_heard", None)
+        if measured is None or not callable(mark):
+            return
+        push_to_sound_seconds, heard_at = measured
+        mark(heard_at - push_to_sound_seconds, heard_at)
 
     def _init_settings_ui_if_needed(self) -> None:
         """Attach minimal settings UI to the settings app.

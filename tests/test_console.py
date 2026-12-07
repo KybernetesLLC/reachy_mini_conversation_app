@@ -4118,6 +4118,16 @@ async def test_the_playback_guard_rebuilds_off_the_event_loop_after_unheard_repl
     assert rebuilt == [(robot.media.audio, "unheard replies", "3 replies in a row pushed but not heard within 5 s", False)]
 
 
+def test_a_heard_reply_is_told_to_the_handler_with_when_it_was_heard() -> None:
+    """The wire log's reply.heard mark: the reply's first push and the monitor's first sound."""
+    stream = LocalStream(MagicMock(), _audio_robot())
+    stream._replies = SimpleNamespace(last_lag=lambda: (0.31, 50.0))
+
+    stream._mark_reply_heard()
+
+    stream.handler.mark_reply_heard.assert_called_once_with(50.0 - 0.31, 50.0)
+
+
 @pytest.mark.asyncio
 async def test_a_reply_heard_late_is_logged_and_never_rebuilds(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
@@ -4140,7 +4150,9 @@ async def test_a_reply_heard_late_is_logged_and_never_rebuilds(
             return []
         return verdicts.pop()
 
-    stream._replies = SimpleNamespace(tick=tick, unheard_in_a_row=0, armed=True)
+    stream._replies = SimpleNamespace(
+        tick=tick, unheard_in_a_row=0, armed=True, last_lag=lambda: (0.31, 50.0)
+    )
     monkeypatch.setattr(playback_health, "keep_monitor", _monitor_unavailable)
     rebuilt: list[str] = []
     monkeypatch.setattr(playback_health.GOVERNOR, "rebuild", lambda audio, trigger, cause: rebuilt.append(trigger))
