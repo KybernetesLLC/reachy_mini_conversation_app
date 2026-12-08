@@ -3,10 +3,11 @@
 What he is told comes in two layers around the talk. The front is the session's instructions:
 the profile, the session block and S (the talk's earlier part in short). The tail is one
 user-role conversation item at the talk's end: the recent text messages he answered, "just
-now", a recall cue and the moment's line. The backend's language model reuses the processed
-prompt up to the first change, so the front is written only at a session's open, with S's join
-or clear, or with a conversation drop's or a trim's block, and every per-turn change goes into
-the tail, which is replaced by deleting it and creating it again.
+now", the memories that bear on the talk, a recall cue and the moment's line. The backend's
+language model reuses the processed prompt up to the first change, so the front is written only
+at a session's open, with S's join or clear, or with a conversation drop's or a trim's block,
+and every per-turn change goes into the tail, which is replaced by deleting it and creating it
+again.
 
 `take`, `compose_front` and `compose_tail` are pure. `InstructionsWriter` holds one session's
 view, decides when the front is written and when the tail is replaced, keeps every tail id until
@@ -35,9 +36,10 @@ DROP_WAIT_SECONDS = 30.0  # a reported drop or trim whose block has not come by 
 NOT_FOUND_DEADLINE_SECONDS = 60.0
 CHARACTERS_PER_TOKEN = 3.5  # the logs' and the budget's token estimate
 # The tail's token budget over the parts' real ranges (test_instructions_writer's property):
-# "just now" up to 1,000 characters and an agenda of 6 lines, 5 messages of 300 characters, a
-# 140-character line, the missed-call note, the recall cue and the headings.
-TAIL_TOKEN_BUDGET = 1100
+# "just now" up to 1,000 characters and an agenda of 6 lines, 5 messages of 300 characters,
+# memories of 875 characters, a 140-character line, the missed-call note, the recall cue and the
+# headings.
+TAIL_TOKEN_BUDGET = 1360
 TAIL_ID_PREFIX = "tail_"
 TAIL_HEADING = "## Context for your reply (nobody said this aloud)"
 RECALL_CUE = "Before you say you don't know or don't remember something, call recall."
@@ -47,6 +49,8 @@ TAIL_END = "(End of context.)"
 S_HEADING = "### Earlier in this talk, in short"
 MESSAGES_HEADING = "### Thoughts you answered in this conversation"
 NOW_HEADING = "### Just now"
+MEMORIES_HEADING = "### From your memory, maybe bearing on this"
+MEMORIES_PART = "memories"
 NOW_PART = "now"
 LINE_PART = "line"
 LINE_HEADING = "### This moment"
@@ -121,6 +125,7 @@ class View:
         messages: The lines of the recent text messages he answered.
         now: The "just now" part, or None.
         line: The moment's line, or None.
+        memories: The lines of the companion's "memories" part for this session.
         open_item: The person's item whose transcript has not ended, or None.
         heard: The heard item at that turn's speech_started: the item a line must be keyed by.
 
@@ -134,6 +139,7 @@ class View:
     messages: tuple[str, ...] = ()
     now: Now | None = None
     line: Line | None = None
+    memories: tuple[str, ...] = ()
     open_item: str | None = None
     heard: str | None = None
 
@@ -176,6 +182,7 @@ def take(view: View, held: Mapping[str, Any], now: float) -> tuple[View, list[st
         messages=part_messages(held.get("messages")),
         now=part_now(held.get(NOW_PART), now),
         line=line,
+        memories=part_memories(held.get(MEMORIES_PART), view.session),
     )
     return taken, reasons
 
@@ -241,6 +248,17 @@ def part_messages(part: Any) -> tuple[str, ...]:
     return tuple(line for line in value if isinstance(line, str) and line.strip())
 
 
+def part_memories(part: Any, session: float | None) -> tuple[str, ...]:
+    """Return the lines of the companion's "memories" part; none unless it is this session's.
+
+    None held, a clear, a value that is not a list, or a part looked up for another session
+    gives none, so one talk's memories never reach the next.
+    """
+    if session is None or getattr(part, "session", None) != session:
+        return ()
+    return part_messages(part)
+
+
 def part_line(part: Any, at: float) -> Line | None:
     """Return the companion's "line" part, or None.
 
@@ -291,9 +309,10 @@ def compose_front(view: View) -> str:
 
 
 def compose_tail(view: View, *, note: str | None = None) -> str:
-    """Return the tail's text: the messages, "just now", the recall cue, a note, then the line.
+    """Return the tail's text, from the messages he answered to the moment's line.
 
-    It starts with TAIL_HEADING and ends with TAIL_END, which mark it as context and not anyone's
+    In order: the messages, "just now", the memories, the recall cue, a note, then the line. It
+    starts with TAIL_HEADING and ends with TAIL_END, which mark it as context and not anyone's
     speech. It is never empty.
 
     Args:
@@ -305,6 +324,8 @@ def compose_tail(view: View, *, note: str | None = None) -> str:
     if view.messages:
         sections.append(f"{MESSAGES_HEADING}\n" + "\n".join(view.messages))
     sections.append(now_text(view))
+    if view.memories:
+        sections.append(f"{MEMORIES_HEADING}\n" + "\n".join(view.memories))
     sections.append(RECALL_CUE)
     sections.append(note or "")
     sections.append(line_text(view))

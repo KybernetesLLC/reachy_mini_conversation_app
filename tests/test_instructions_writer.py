@@ -377,17 +377,35 @@ def test_the_tail_is_the_heading_messages_just_now_the_cue_a_note_then_the_line(
         None,
     )  # fmt: skip
     line = iw.Line("i1", 1, ACT, 1, None, 0.0)
-    view = _view(messages=(HI,), now=now, line=line, open_item="i2", heard="i1")
+    view = _view(messages=(HI,), now=now, line=line, memories=(MEMORY,), open_item="i2", heard="i1")
     assert iw.compose_tail(view, note="NOTE") == (
         f"{iw.TAIL_HEADING}\n\n{iw.MESSAGES_HEADING}\n{HI}\n\n"
         f"{iw.NOW_HEADING}\nIt's noon.\nAda is here.\nAda is speaking to you.\nA timer, due today 16:05.\n"
-        f"You're bright.\n\n{iw.RECALL_CUE}\n\nNOTE\n\n{iw.LINE_HEADING}\n{ACT}\n\n{iw.TAIL_END}"
+        f"You're bright.\n\n{iw.MEMORIES_HEADING}\n{MEMORY}\n\n{iw.RECALL_CUE}\n\nNOTE\n\n{iw.LINE_HEADING}\n{ACT}\n\n{iw.TAIL_END}"
     )
 
 
 def test_a_tail_with_no_parts_is_never_empty() -> None:
     """With no per-turn parts the tail is its heading, the recall cue and its end line."""
     assert iw.compose_tail(_view()) == f"{iw.TAIL_HEADING}\n\n{iw.RECALL_CUE}\n\n{iw.TAIL_END}"
+
+
+MEMORY = "- Ada keeps bees (Matt told you, 2026-11-02)"
+
+
+def test_the_memories_part_is_taken_only_for_its_own_session() -> None:
+    """A memories part looked up for another session, or with no session, is never shown."""
+    assert iw.part_memories(_part("memories", 3, [MEMORY], session=SESSION), SESSION) == (MEMORY,)
+    assert iw.part_memories(_part("memories", 3, [MEMORY], session=SESSION - 1), SESSION) == ()
+    assert iw.part_memories(_part("memories", 3, [MEMORY], session=None), SESSION) == ()
+    assert iw.part_memories(_part("memories", 3, None, session=SESSION), SESSION) == ()
+
+
+def test_a_take_holds_the_sessions_memories_and_writes_no_front() -> None:
+    """The memories part reaches the view's tail, and taking it is no reason to write the front."""
+    view, reasons = iw.take(_view(), {"memories": _part("memories", 4, [MEMORY])}, 1.0)
+    assert view.memories == (MEMORY,) and reasons == []
+    assert MEMORY in iw.compose_tail(view)
 
 
 def test_only_lines_of_text_are_taken_from_the_messages_part() -> None:
@@ -706,8 +724,11 @@ async def test_a_reconnect_starts_with_no_tail_and_deletes_nothing_of_the_last_s
 # The parts' real ranges, from the companion: "just now" is cut at 1,000 characters (awareness
 # settings' now_chars), the agenda left out; the agenda shows at most 5 rows (reminder_words
 # AGENDA_ROWS) and a count line; at most 5 answered messages of 300 characters each
-# (answered_messages MAX, LINE_MAX); the moment's line is capped at 140 (moment_thinker LINE_MAX).
+# (answered_messages MAX, LINE_MAX); the moment's line is capped at 140 (moment_thinker LINE_MAX);
+# the memories at most 5 lines in 875 characters (memories_part's settings' ranges).
 NOW_CHARS = 1000
+MEMORY_LINES = 5
+MEMORY_CHARS = 875
 AGENDA_LINES = 6
 AGENDA_LINE_CHARS = 80
 MESSAGES = 5
@@ -738,12 +759,20 @@ def _per_turn_parts(draw) -> dict:
     speaker = draw(st.none() | _sentence(100).map(lambda text: {"text": text, "at": speaker_at}))
     agenda = draw(st.lists(_sentence(AGENDA_LINE_CHARS), max_size=AGENDA_LINES))
     value = {"time": time_line, "here": here, "speaker": speaker, "lines": lines, "agenda": agenda}
+    memories, memory_budget = [], MEMORY_CHARS
+    for _ in range(draw(st.integers(0, MEMORY_LINES))):
+        if memory_budget < 2:
+            break
+        text = draw(_sentence(memory_budget - 1))
+        memories.append(text)
+        memory_budget -= len(text) + 1
     has_now = draw(st.booleans())
     line_item = draw(st.sampled_from(["i1", "i9"]))
     return {
         "now": iw.Now(value, 1, None) if has_now else None,
         "messages": tuple(draw(st.lists(_sentence(MESSAGE_CHARS), max_size=MESSAGES))),
         "line": draw(st.none() | _sentence(LINE_CHARS).map(lambda text: iw.Line(line_item, 1, text, 1, None, 0.0))),
+        "memories": tuple(memories),
         "open_item": draw(st.none() | st.just("i2")),
         "heard": "i1",
     }
@@ -764,6 +793,9 @@ def test_property_every_per_turn_part_given_appears_in_the_tail(parts: dict, not
     tail = iw.compose_tail(view, note=note)
     assert tail.startswith(iw.TAIL_HEADING) and tail.endswith(iw.TAIL_END) and iw.RECALL_CUE in tail
     assert all(message in tail for message in view.messages)
+    assert all(memory in tail for memory in view.memories)
+    if not view.memories:
+        assert iw.MEMORIES_HEADING not in tail
     if view.now is not None:
         value = view.now.value
         given_lines = [value["time"] or "", *value["here"], *value["agenda"], *value["lines"]]
@@ -805,6 +837,7 @@ def test_the_tail_at_the_ranges_ends_is_within_its_token_budget() -> None:
     view = _view(
         now=iw.Now(now, 1, None),
         messages=("m" * MESSAGE_CHARS,) * MESSAGES,
+        memories=("r" * (MEMORY_CHARS // MEMORY_LINES - 1),) * MEMORY_LINES,
         line=iw.Line("i1", 1, "x" * LINE_CHARS, 1, None, 0.0),
         open_item="i2",
         heard="i1",
