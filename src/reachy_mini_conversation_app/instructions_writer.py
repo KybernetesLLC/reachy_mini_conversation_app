@@ -3,10 +3,11 @@
 What he is told comes in two layers around the talk. The front is the session's instructions:
 the profile, the session block and S (the talk's earlier part in short). The tail is one
 user-role conversation item at the talk's end: the recent text messages he answered, "just
-now", the memories that bear on the talk, a recall cue and the moment's line. The backend's language model reuses the processed
-prompt up to the first change, so the front is written only at a session's open, with S's join
-or clear, or with a conversation drop's or a trim's block, and every per-turn change goes into
-the tail, which is replaced by deleting it and creating it again.
+now", the memories that bear on the talk, a recall cue and the moment's line. The backend's
+language model reuses the processed prompt up to the first change, so the front is written only
+at a session's open, with S's join or clear, or with a conversation drop's or a trim's block,
+and every per-turn change goes into the tail, which is replaced by deleting it and creating it
+again.
 
 `take`, `compose_front` and `compose_tail` are pure. `InstructionsWriter` holds one session's
 view, decides when the front is written and when the tail is replaced, keeps every tail id until
