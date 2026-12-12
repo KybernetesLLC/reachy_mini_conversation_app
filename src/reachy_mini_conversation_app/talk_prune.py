@@ -39,8 +39,11 @@ LAG_SECONDS = 60.0  # the time cut's margin: an item arrives before its transcri
 # counts toward it, images, notes and the writer's tail included, and the trim's deletes wait
 # for the companion's block. The tail is never in this ledger, so TRIM_AT counts it by being one
 # lower, and leaves a margin of about two user items under 14.
+# Each trim moves the trimmed turns into the front, so the backend reprocesses the whole prompt
+# for the next reply (about 2 s against 0.65 s). Trims come every TRIM_AT - TRIM_TO user items;
+# a low TRIM_TO spaces them out, and the trimmed turns stay word for word in the front.
 TRIM_AT = 12
-TRIM_TO = 6
+TRIM_TO = 2
 
 Stamp = tuple[int, float]  # an item's arrival: (its order in the session, wall-clock seconds)
 

@@ -143,3 +143,14 @@ def test_a_trim_point_is_never_the_latest_user_item_when_the_newer_are_notes() -
     prune = tp.TalkPrune()
     users = _chat(prune, tp.TRIM_AT)
     assert prune.trim_point() == users[tp.TRIM_AT - tp.TRIM_TO - 1]
+
+
+def test_an_unheard_item_at_the_cut_moves_the_point_to_the_next_heard_turn() -> None:
+    """The trim point is the first heard user item at or after the cut, never the latest."""
+    prune = tp.TalkPrune()
+    cut = tp.TRIM_AT - tp.TRIM_TO - 1
+    for n in range(tp.TRIM_AT):
+        prune.seen(_item(f"u{n}"))
+        if n != cut:
+            prune.mark_heard(f"u{n}")
+    assert prune.trim_point() == f"u{cut + 1}"
