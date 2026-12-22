@@ -3452,21 +3452,6 @@ def test_a_barge_in_marks_the_reply_flushed_never_unheard() -> None:
     assert flushed == [7.0]
 
 
-@pytest.mark.asyncio
-async def test_the_tracker_keeps_the_playout_end_and_a_barge_in_cuts_it() -> None:
-    """The one playout end is the tracker's."""
-    robot = _audio_robot(push_audio_sample=MagicMock())
-    handler = MagicMock()
-    stream = LocalStream(handler, robot)
-    stream._now = lambda: 42.0
-    frame = np.full(2400, 9830, dtype=np.int16)  # 0.1 s at 24 kHz
-    handler.emit = AsyncMock(side_effect=_stop_after(stream, (24000, frame)))
-    await stream.play_loop()
-    assert stream._replies.play_end(42.0) == pytest.approx(42.1)
-    stream.clear_audio_queue()
-    assert stream._replies.play_end(42.0) == 42.0
-
-
 def test_the_sound_wrapper_is_installed_at_startup() -> None:
     """Every play_sound caller is seen from the start: the SDK audio's method is wrapped."""
     from reachy_mini_conversation_app import playback_health

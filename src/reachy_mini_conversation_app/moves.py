@@ -68,10 +68,9 @@ TURN_RANGE_DEG = tuple(companion.value("perception.facing", "TURN_RANGE_DEG", (1
 TURN_SPEED = float(companion.value("perception.facing", "TURN_SPEED", math.radians(20.0)))
 
 
-def _body_limit(name: str, default: float) -> float:
-    """A commanded body limit in degrees, from the companion's facing.py (its settings, ``[facing]``) or
-    the default when the companion is not there; outside the range, the default (with one warning)."""
-    value = float(companion.value("perception.facing", name, default))
+def _body_limit(name: str, value: float, default: float) -> float:
+    """A commanded body limit in degrees: ``value``, read from the companion's facing.py (its settings,
+    ``[facing]``), or ``default`` (with one warning) when it is outside the range."""
     if not TURN_RANGE_DEG[0] <= value <= TURN_RANGE_DEG[1]:
         logger.warning("facing.%s=%s is not %.0f to %.0f degrees; using %s", name, value, *TURN_RANGE_DEG, default)
         return default
@@ -80,8 +79,12 @@ def _body_limit(name: str, default: float) -> float:
 
 def _body_limits() -> Tuple[float, float]:
     """The commanded body limits (lowest, highest, radians); positive yaw is his left."""
-    left = _body_limit("TURN_LEFT_DEG", TURN_LEFT_DEFAULT_DEG)
-    right = _body_limit("TURN_RIGHT_DEG", TURN_RIGHT_DEFAULT_DEG)
+    left = _body_limit(
+        "TURN_LEFT_DEG", float(companion.value("perception.facing", "TURN_LEFT_DEG", TURN_LEFT_DEFAULT_DEG)), TURN_LEFT_DEFAULT_DEG
+    )
+    right = _body_limit(
+        "TURN_RIGHT_DEG", float(companion.value("perception.facing", "TURN_RIGHT_DEG", TURN_RIGHT_DEFAULT_DEG)), TURN_RIGHT_DEFAULT_DEG
+    )
     return math.radians(-right), math.radians(left)
 
 

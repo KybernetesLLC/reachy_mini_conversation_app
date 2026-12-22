@@ -97,9 +97,9 @@ src/reachy_mini_conversation_app/
   huggingface_realtime.py # Hugging Face backend + shared realtime conversation loop
   conversation_handler.py # wires audio/tools/backend together
   config.py               # configuration + env loading
-  personality.py          # personality/profile loading
+  profile_store.py        # profile loading
   tools/                  # LLM-callable tools (one file per tool)
-  audio/, memory/, sounds/, static/
+  audio/, memory/, sounds/
 profiles/                 # bundled personalities (one dir per profile)
 tests/                    # pytest suite, mirrors the src layout
 ```

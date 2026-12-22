@@ -5,7 +5,6 @@ from profile_files import write_profile
 
 from reachy_mini_conversation_app.profile_store import (
     ProfileFormatError,
-    list_profile_names,
     read_profile_from_directory,
 )
 
@@ -51,14 +50,3 @@ def test_invalid_profile_document_is_rejected(tmp_path: Path, document: str, err
 
     with pytest.raises(ProfileFormatError, match=error):
         read_profile_from_directory("invalid", profile_directory)
-
-
-def test_profile_listing_requires_profile_document(tmp_path: Path) -> None:
-    """Directories without profile.md should not be treated as profiles."""
-    write_profile("visible", tmp_path / "visible", "Hello.", [])
-    legacy_directory = tmp_path / "legacy"
-    legacy_directory.mkdir()
-    (legacy_directory / "instructions.txt").write_text("Legacy.\n", encoding="utf-8")
-
-    assert list_profile_names(tmp_path) == ["visible"]
-

@@ -101,7 +101,7 @@ def run(
 
     from reachy_mini_conversation_app.console import LocalStream
     from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
-    
+
     if robot is None:
         try:
             robot_kwargs = {}

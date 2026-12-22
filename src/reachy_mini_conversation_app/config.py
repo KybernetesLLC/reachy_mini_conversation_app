@@ -60,7 +60,6 @@ HF_AVAILABLE_VOICES: list[str] = [
     "Vivian",
 ]
 
-HF_BACKEND = "huggingface"
 HF_REALTIME_CONNECTION_MODE_ENV = "HF_REALTIME_CONNECTION_MODE"
 HF_REALTIME_WS_URL_ENV = "HF_REALTIME_WS_URL"
 REALTIME_TRANSCRIPTION_LANGUAGE_ENV = "REALTIME_TRANSCRIPTION_LANGUAGE"
@@ -205,22 +204,6 @@ def parse_hf_realtime_url(realtime_url: str) -> HFRealtimeURLParts:
         port=parsed.port or HF_DEFAULTS.direct_port,
         has_realtime_path=has_realtime_path,
     )
-
-
-def parse_hf_direct_target(ws_url: str | None) -> tuple[str | None, int | None]:
-    """Extract host and port from a direct Hugging Face realtime URL."""
-    if not ws_url:
-        return None, None
-    try:
-        parsed = parse_hf_realtime_url(ws_url)
-        return parsed.host, parsed.port
-    except Exception:
-        return None, None
-
-
-def build_hf_direct_ws_url(host: str, port: int) -> str:
-    """Build the direct Hugging Face realtime websocket URL used by the app."""
-    return f"ws://{host}:{port}/v1/realtime"
 
 
 def _collect_profile_names(profiles_root: Path) -> set[str]:

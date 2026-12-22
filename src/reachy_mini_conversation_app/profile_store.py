@@ -147,14 +147,3 @@ def read_packaged_default_profile() -> ProfileDefinition:
 def profile_directory_has_definition(profile_directory: Path) -> bool:
     """Return whether a directory contains a profile definition."""
     return (profile_directory / PROFILE_FILENAME).is_file()
-
-
-def list_profile_names(profiles_root: Path) -> list[str]:
-    """List profile directory names containing a supported definition."""
-    if not profiles_root.is_dir():
-        return []
-    return sorted(
-        profile_directory.name
-        for profile_directory in profiles_root.iterdir()
-        if profile_directory.is_dir() and profile_directory_has_definition(profile_directory)
-    )

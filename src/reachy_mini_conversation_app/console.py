@@ -1,8 +1,4 @@
-"""Bidirectional local audio stream with optional web settings UI.
-
-If the selected backend is missing its required API key, a settings page is
-served via the Reachy Mini Apps settings server so users can configure it.
-"""
+"""Bidirectional local audio stream."""
 
 import os
 import re
@@ -1746,7 +1742,7 @@ class LocalStream:
             except Exception as e:
                 self._set_backend_connection_state("disconnected", e)
                 logger.warning(
-                    "Backend failed to start: %s. Settings UI remains available; retrying in %.1f seconds.",
+                    "Backend failed to start: %s. retrying in %.1f seconds.",
                     e,
                     self._backend_retry_delay,
                     exc_info=logger.isEnabledFor(logging.DEBUG),
@@ -1756,7 +1752,7 @@ class LocalStream:
                     return
                 self._set_backend_connection_state("disconnected")
                 logger.info(
-                    "Backend session ended. Settings UI remains available; retrying in %.1f seconds.",
+                    "Backend session ended. retrying in %.1f seconds.",
                     self._backend_retry_delay,
                 )
             finally:
