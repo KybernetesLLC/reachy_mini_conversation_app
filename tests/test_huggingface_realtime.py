@@ -324,16 +324,6 @@ async def test_a_result_whose_handling_raises_leaves_the_batch(monkeypatch: Any)
     assert handler._in_flight_tool_calls == set()
 
 
-def test_handler_uses_hf_startup_voice_at_startup(monkeypatch: Any) -> None:
-    """Hugging Face startup should restore persisted HF voices."""
-    handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
-        startup_voice="Aiden",
-    )
-
-    assert handler.get_current_voice() == "Aiden"
-
-
 def test_handler_ignores_unsupported_hf_profile_voice(monkeypatch: Any) -> None:
     """Unsupported profile voices should not be sent to the Hugging Face backend."""
     monkeypatch.setattr(
@@ -610,33 +600,6 @@ async def test_build_realtime_client_deployed_resolves_hf_token(
     assert client_kwargs["base_url"] == "https://hf.example.test/v1"
     assert client_kwargs["websocket_base_url"] == "wss://hf.example.test/v1"
     assert handler._realtime_connect_query == {"session_token": "allocated"}
-
-
-@pytest.mark.asyncio
-async def test_change_voice_updates_live_hf_session_without_restart(
-    monkeypatch: Any,
-) -> None:
-    """Changing Hugging Face voice should update the active session in place."""
-    captured_update: dict[str, Any] = {}
-
-    class FakeSession:
-        async def update(self, **kwargs: Any) -> None:
-            captured_update.update(kwargs)
-
-    class FakeConnection:
-        session = FakeSession()
-
-    handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
-    )
-    handler.connection = FakeConnection()
-
-    result = await handler.change_voice("Serena")
-
-    assert result == "Voice changed to Serena."
-    assert handler.get_current_voice() == "Serena"
-    session = captured_update["session"]
-    assert session["audio"]["output"]["voice"] == "Serena"
 
 
 @pytest.mark.asyncio

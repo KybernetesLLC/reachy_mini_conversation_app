@@ -91,15 +91,10 @@ def run(
         get_hf_connection_selection,
         refresh_runtime_config_from_env,
     )
-    from reachy_mini_conversation_app.startup_settings import (
-        StartupSettings,
-        load_startup_settings_into_runtime,
-    )
 
     logger = setup_logger(args.debug)
     logger.info("Starting Reachy Mini Conversation App")
     set_instance_path(instance_path)
-    startup_settings = StartupSettings()
 
     if instance_path is not None:
         try:
@@ -112,11 +107,6 @@ def run(
                 logger.info("Loaded instance configuration from %s", env_path)
         except Exception as e:
             logger.warning("Failed to load instance configuration: %s", e)
-
-        try:
-            startup_settings = load_startup_settings_into_runtime(instance_path)
-        except Exception as e:
-            logger.warning("Failed to load startup settings: %s", e)
 
     logger.info(
         "Configured Hugging Face realtime backend, connection mode: %s",
@@ -181,7 +171,6 @@ def run(
     handler = HuggingFaceRealtimeHandler(
         deps,
         instance_path=instance_path,
-        startup_voice=startup_settings.voice,
     )
 
     stream_manager: LocalStream | None = None
@@ -203,7 +192,6 @@ def run(
         robot,
         settings_app=effective_settings_app,
         instance_path=instance_path,
-        startup_voice=startup_settings.voice,
     )
 
     # The page is served immediately, so the API must be live before the slow startup work below.

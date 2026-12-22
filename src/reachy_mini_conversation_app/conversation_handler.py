@@ -151,18 +151,8 @@ class ConversationHandler(AsyncStreamHandler, ABC):
         ...
 
     @abstractmethod
-    async def get_available_voices(self) -> list[str]:
-        """Return voices available for the active backend."""
-        ...
-
-    @abstractmethod
     def get_current_voice(self) -> str:
         """Return the current voice."""
-        ...
-
-    @abstractmethod
-    async def change_voice(self, voice: str) -> str:
-        """Change the current voice."""
         ...
 
     def want_instructions(self, why: str) -> None:

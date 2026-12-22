@@ -32,27 +32,11 @@ from reachy_mini_conversation_app import startup, companion, playback_health
 from reachy_mini_conversation_app.moves import BODY_YAW_LOW, BODY_YAW_HIGH
 from reachy_mini_conversation_app.utils import clamp, finite_number
 from reachy_mini_conversation_app.config import (
-    HF_BACKEND,
     HF_REALTIME_WS_URL_ENV,
-    get_default_voice,
-    get_hf_session_url,
-    get_available_voices,
-    get_hf_direct_ws_url,
     has_hf_realtime_target,
-    parse_hf_direct_target,
-    get_hf_connection_selection,
     refresh_runtime_config_from_env,
 )
-from reachy_mini_conversation_app.prompts import get_session_voice
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, frame_rms, audio_to_float32
-from reachy_mini_conversation_app.voice_routes import (
-    build_voice_ops,
-    register_voice_methods,
-)
-from reachy_mini_conversation_app.startup_settings import (
-    read_startup_settings,
-    write_startup_settings,
-)
 from reachy_mini_conversation_app.audio.startup_config import apply_audio_startup_config
 from reachy_mini_conversation_app.conversation_handler import (
     ConversationHandler,
@@ -66,40 +50,15 @@ from gi.repository import Gst  # noqa: E402
 
 try:
     # FastAPI is provided by the Reachy Mini Apps runtime
-    from fastapi import FastAPI, Response
+    from fastapi import FastAPI
     from pydantic import BaseModel
-    from fastapi.responses import FileResponse
-    from starlette.staticfiles import StaticFiles
 except Exception:  # pragma: no cover - only loaded when settings_app is used
     FastAPI = object  # type: ignore
-    FileResponse = object  # type: ignore
-    StaticFiles = object  # type: ignore
     BaseModel = object  # type: ignore
 
 logger = logging.getLogger(__name__)
 
 NOTE_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")  # a companion note id the app uses as an item id
-
-
-def _detach_framework_root_routes(app: "FastAPI") -> None:
-    """Strip framework routes that would shadow the settings UI."""
-    routes = getattr(app, "router", None)
-    routes = getattr(routes, "routes", None) if routes else getattr(app, "routes", None)
-    if routes is None:
-        return
-    survivors = []
-    for route in routes:
-        path = getattr(route, "path", None)
-        is_catch_all = (
-            isinstance(path, str) and path.startswith("/{") and path.endswith(":path}")
-        )
-        if path in ("/", "/static") or is_catch_all:
-            logger.debug(
-                "detaching framework-provided route %r (%s)", path, type(route).__name__
-            )
-            continue
-        survivors.append(route)
-    routes[:] = survivors
 
 
 def _finite_float(value: object, message: str) -> float:
@@ -297,7 +256,6 @@ class LocalStream:
         *,
         settings_app: Optional[FastAPI] = None,
         instance_path: Optional[str] = None,
-        startup_voice: Optional[str] = None,
         preroll_clock: Callable[[], float] = time.monotonic,
     ):
         """Initialize the stream with a realtime handler and pipelines.
@@ -390,7 +348,6 @@ class LocalStream:
         # an asyncio.Event cannot be waited on for the cleared state.
         self._session_gate_changed = asyncio.Event()
         self._tasks: List[asyncio.Task[None]] = []
-        self._voice_override = startup_voice
         self._settings_app: Optional[FastAPI] = settings_app
         self._instance_path: Optional[str] = instance_path
         self._settings_initialized = False
@@ -1036,54 +993,6 @@ class LocalStream:
             "session_wanted": wanted,
         }
 
-    async def get_available_voices(self) -> list[str]:
-        """Return the voices available for the Hugging Face backend."""
-        return get_available_voices()
-
-    def get_current_voice(self) -> str:
-        """Return the currently selected voice override or profile voice."""
-        if self._voice_override:
-            return self._voice_override
-        try:
-            return get_session_voice(default=get_default_voice())
-        except Exception as exc:
-            logger.warning("Failed to resolve the current profile voice: %s", exc)
-            return get_default_voice()
-
-    async def change_voice(self, voice: str) -> str:
-        """Change the voice through the active handler without rebuilding the backend."""
-        try:
-            status = await self.handler.change_voice(voice)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.error("Error changing voice to %r: %s", voice, e)
-            return f"Failed to change voice: {e}"
-
-        try:
-            current_voice = self.handler.get_current_voice()
-            if isinstance(current_voice, str) and current_voice.strip():
-                self._voice_override = current_voice
-        except Exception as e:
-            logger.debug(
-                "Could not sync LocalStream voice override after voice change: %s", e
-            )
-        if self._voice_override:
-            self._persist_voice_override(self._voice_override)
-        return status
-
-    def _persist_voice_override(self, voice: str) -> None:
-        """Persist the chosen voice as the startup voice, keeping the startup profile."""
-        if not self._instance_path:
-            return
-        try:
-            existing = read_startup_settings(self._instance_path)
-            write_startup_settings(
-                self._instance_path, profile=existing.profile, voice=voice
-            )
-        except Exception as e:
-            logger.warning("Failed to persist startup voice: %s", e)
-
     def _start_media_if_wanted(self) -> None:
         """Start the pipelines, unless the app was started deaf.
 
@@ -1213,64 +1122,12 @@ class LocalStream:
         mark(heard_at - push_to_sound_seconds, heard_at)
 
     def _init_settings_ui_if_needed(self) -> None:
-        """Attach minimal settings UI to the settings app.
-
-        Always mounts the UI when a settings_app is provided so that users
-        see a confirmation message even if the API key is already configured.
-        """
+        """Mount the /rpc control surface on the settings app, once."""
         if self._settings_initialized:
             return
         if self._settings_app is None:
             return
         settings_app = self._settings_app
-
-        static_dir = Path(__file__).parent / "static"
-        index_file = static_dir / "index.html"
-        logger.info("Serving settings UI from %s", static_dir)
-
-        # Framework pre-registers GET / and /static; strip them so our routes aren't shadowed.
-        _detach_framework_root_routes(settings_app)
-
-        if hasattr(settings_app, "mount"):
-            try:
-                settings_app.mount(
-                    "/static", StaticFiles(directory=str(static_dir)), name="static"
-                )
-            except Exception:
-                logger.exception("Failed to mount settings UI static assets")
-                raise
-
-        def _status_payload() -> dict[str, object]:
-            hf_session_url = get_hf_session_url()
-            hf_ws_url = get_hf_direct_ws_url()
-            hf_direct_host, hf_direct_port = parse_hf_direct_target(hf_ws_url)
-            hf_connection_selection = get_hf_connection_selection()
-            has_hf_connection = hf_connection_selection.has_target
-            backend_connection = self._backend_connection_status()
-            return {
-                "backend": HF_BACKEND,
-                "has_key": has_hf_connection,
-                "has_hf_session_url": bool(hf_session_url),
-                "has_hf_ws_url": bool(hf_ws_url),
-                "has_hf_connection": has_hf_connection,
-                "hf_connection_mode": hf_connection_selection.mode,
-                "hf_direct_host": hf_direct_host,
-                "hf_direct_port": hf_direct_port,
-                "can_proceed": has_hf_connection,
-                "can_proceed_with_hf": has_hf_connection,
-                "capture": self._capture_on,
-                **backend_connection,
-            }
-
-        # GET / -> index.html
-        @settings_app.get("/")
-        def _root() -> FileResponse:
-            return FileResponse(str(index_file))
-
-        # GET /favicon.ico -> optional, avoid noisy 404s on some browsers
-        @settings_app.get("/favicon.ico")
-        def _favicon() -> Response:
-            return Response(status_code=204)
 
         # ── JSON-RPC control surface (/rpc) ──────────────────────────────
         # The single wire format both the local browser UI and remote WebRTC
@@ -1281,7 +1138,7 @@ class LocalStream:
         # SDK isn't marked py.typed, so mypy sees rpc.method as untyped; safe here.
         @rpc.method("conversation.status")  # type: ignore[untyped-decorator]
         def _rpc_status(_params: dict[str, object]) -> dict[str, object]:
-            return _status_payload()
+            return {"capture": self._capture_on, **self._backend_connection_status()}
 
         @rpc.method("conversation.say")  # type: ignore[untyped-decorator]
         async def _rpc_say(params: dict[str, object]) -> dict[str, object]:
@@ -1788,21 +1645,6 @@ class LocalStream:
 
         rpc.mount(settings_app)
         self._rpc = rpc
-
-        try:
-            voice_ops = build_voice_ops(
-                self.handler,
-                lambda: self._asyncio_loop,
-                get_voices=self.get_available_voices,
-                get_current_voice=self.get_current_voice,
-                change_voice=self.change_voice,
-            )
-            # voices.* over JSON-RPC.
-            register_voice_methods(rpc, voice_ops)
-        except Exception:
-            logger.exception(
-                "Failed to register voice methods; the voice picker will be unavailable"
-            )
 
         self._settings_initialized = True
 

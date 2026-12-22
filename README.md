@@ -232,7 +232,7 @@ Built-in motion content is published as open Hugging Face datasets:
 
 Create custom profiles with dedicated instructions and per-profile tool access.
 
-When `startup_settings.json` exists, its profile is used (the default if it names none); `REACHY_MINI_CUSTOM_PROFILE=<name>` (selecting `profiles/<name>/`) applies only when the file is absent.
+`REACHY_MINI_CUSTOM_PROFILE=<name>` selects `profiles/<name>/`.
 
 Every profile directory contains one strict schema-version-1 `profile.md`. TOML metadata is enclosed by `+++`; the remaining Markdown body is the realtime assistant prompt:
 

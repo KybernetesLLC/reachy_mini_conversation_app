@@ -13,7 +13,7 @@ from collections.abc import Callable
 
 import numpy as np
 import pytest
-from fastapi import FastAPI, HTTPException
+from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from reachy_mini.utils import create_head_pose
@@ -26,10 +26,9 @@ from reachy_mini_conversation_app.moves import (
     MovementManager,
     PoseSequenceMove,
 )
-from reachy_mini_conversation_app.config import HF_AVAILABLE_VOICES, config
+from reachy_mini_conversation_app.config import config
 from reachy_mini_conversation_app.console import LocalStream
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
-from reachy_mini_conversation_app.voice_routes import build_voice_ops
 
 
 def _rpc_call(app: FastAPI, method: str, params: Any = None) -> dict[str, Any]:
@@ -213,7 +212,7 @@ async def test_closing_drops_responses_queued_for_the_next_session() -> None:
     stream.handler._pending_responses.put_nowait({"response": {}})
     stream.handler._pending_responses.put_nowait({"response": {}})
     # No startup loop is running here; mark the gate parked directly (see the
-    # identical comment in test_closing_the_session_does_not_request_a_restart).
+    # identical comment in test_closing_and_opening_the_session_keeps_the_handler).
     stream._session_parked.set()
 
     await stream.close_session()
@@ -250,7 +249,7 @@ def test_conversation_session_opens_closes_and_reads_back() -> None:
     stream = LocalStream(handler, robot, settings_app=app)
     stream._init_settings_ui_if_needed()
     # No startup loop is running here; mark the gate parked directly (see the
-    # identical comment in test_closing_the_session_does_not_request_a_restart).
+    # identical comment in test_closing_and_opening_the_session_keeps_the_handler).
     stream._session_parked.set()
 
     assert _rpc_call(app, "conversation.session")["result"] == {
@@ -283,7 +282,7 @@ def test_status_over_rpc_carries_session_wanted() -> None:
     stream = LocalStream(handler, robot, settings_app=app)
     stream._init_settings_ui_if_needed()
     # No startup loop is running here; mark the gate parked directly (see the
-    # identical comment in test_closing_the_session_does_not_request_a_restart).
+    # identical comment in test_closing_and_opening_the_session_keeps_the_handler).
     stream._session_parked.set()
 
     assert _rpc_call(app, "conversation.status")["result"]["session_wanted"] is True
@@ -719,49 +718,7 @@ def test_rest_api_is_removed_in_favor_of_rpc() -> None:
     assert client.get("/api/v1/conversation_events").status_code == 404
 
     # ...but /rpc drives it fine.
-    assert _rpc_call(app, "conversation.status")["result"]["backend"]
-
-
-def test_settings_ui_detaches_framework_catch_all_before_own_routes() -> None:
-    """Framework fallback routes should not shadow the UI or the /rpc endpoint."""
-    app = FastAPI()
-
-    @app.get("/{path:path}")
-    def _framework_fallback(path: str) -> None:
-        raise HTTPException(status_code=404)
-
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(MagicMock(), robot, settings_app=app)
-    stream._init_settings_ui_if_needed()
-    client = TestClient(app)
-
-    assert client.get("/").status_code == 200
-    assert client.get("/static/js/api.js").status_code == 200
-    assert _rpc_call(app, "conversation.status")["result"]["backend"]
-
-
-def test_status_reports_direct_hf_ws_url_as_ready(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Settings API should treat a direct Hugging Face websocket as a valid configuration."""
-    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "local")
-    monkeypatch.setattr(config, "HF_REALTIME_SESSION_URL", None)
-    monkeypatch.setattr(config, "HF_REALTIME_WS_URL", "ws://127.0.0.1:8765/v1/realtime")
-
-    app = FastAPI()
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(MagicMock(), robot, settings_app=app, instance_path=str(tmp_path))
-    stream._init_settings_ui_if_needed()
-
-    data = _rpc_call(app, "conversation.status")["result"]
-
-    assert data["backend"] == "huggingface"
-    assert data["has_hf_session_url"] is False
-    assert data["has_hf_ws_url"] is True
-    assert data["has_hf_connection"] is True
-    assert data["hf_connection_mode"] == "local"
-    assert data["can_proceed_with_hf"] is True
+    assert "backend_connected" in _rpc_call(app, "conversation.status")["result"]
 
 
 def test_status_reports_backend_connection_failure(
@@ -782,12 +739,9 @@ def test_status_reports_backend_connection_failure(
     stream._init_settings_ui_if_needed()
 
     data = _rpc_call(app, "conversation.status")["result"]
-    assert data["backend"] == "huggingface"
     assert data["backend_connected"] is False
     assert data["backend_connection_state"] == "disconnected"
     assert data["backend_error"] == "RuntimeError: connect failed"
-    assert data["can_proceed"] is True
-    assert data["can_proceed_with_hf"] is True
 
 
 def test_backend_startup_failure_is_recorded_without_raising(
@@ -872,46 +826,11 @@ def test_media_warmup_overlaps_audio_startup_config(monkeypatch: pytest.MonkeyPa
         asyncio.set_event_loop(asyncio.new_event_loop())
 
 
-@pytest.mark.asyncio
-async def test_voice_ops_return_hf_voices() -> None:
-    """With no running loop, voices() falls back to the Hugging Face catalog."""
-    ops = build_voice_ops(MagicMock(), lambda: None)
-    assert await ops.voices() == HF_AVAILABLE_VOICES
-
-
-@pytest.mark.asyncio
-async def test_voice_ops_apply_voice() -> None:
-    """apply_voice delegates to the handler and reports the status."""
-    handler = MagicMock()
-    handler.change_voice = AsyncMock(return_value="Voice changed to cedar.")
-    ops = build_voice_ops(handler, lambda: asyncio.get_running_loop())
-
-    result = await ops.apply_voice("cedar")
-
-    assert result == {"ok": True, "status": "Voice changed to cedar."}
-    handler.change_voice.assert_awaited_once_with("cedar")
-
-
-@pytest.mark.asyncio
-async def test_local_stream_change_voice_delegates_without_backend_restart() -> None:
-    """LocalStream voice changes should update the active handler without rebuilding it."""
-    handler = MagicMock()
-    handler.change_voice = AsyncMock(return_value="Voice changed to Serena.")
-    handler.get_current_voice = MagicMock(return_value="Serena")
-    stream = LocalStream(handler, MagicMock())
-
-    status = await stream.change_voice("Serena")
-
-    assert status == "Voice changed to Serena."
-    handler.change_voice.assert_awaited_once_with("Serena")
-    assert stream._voice_override == "Serena"
-
-
-def test_local_stream_launch_waits_for_missing_hf_target_without_starting_media(
+def test_local_stream_launch_returns_without_starting_media_when_the_hf_target_is_missing(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Startup should wait for settings input when the Hugging Face target is missing."""
+    """With no Hugging Face target in the environment, launch logs it and starts no media."""
     monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "local")
     monkeypatch.setattr(config, "HF_REALTIME_SESSION_URL", None)
     monkeypatch.setattr(config, "HF_REALTIME_WS_URL", None)
@@ -925,13 +844,13 @@ def test_local_stream_launch_waits_for_missing_hf_target_without_starting_media(
 
     init_settings_ui = MagicMock()
     monkeypatch.setattr(stream, "_init_settings_ui_if_needed", init_settings_ui)
-    monkeypatch.setattr("reachy_mini_conversation_app.console.time.sleep", MagicMock(side_effect=KeyboardInterrupt))
 
     stream.launch()
 
     init_settings_ui.assert_called_once()
     media.start_recording.assert_not_called()
     media.start_playing.assert_not_called()
+
 
 
 def _bare_stream() -> LocalStream:
@@ -946,27 +865,6 @@ def test_seconds_since_activity_reads_handler() -> None:
     stream.handler.last_activity_time = time.monotonic() - 5.0
 
     assert stream.seconds_since_activity() >= 5.0
-
-
-def test_get_current_voice_prefers_override() -> None:
-    """A manual voice override wins over the profile voice."""
-    stream = _bare_stream()
-    stream._voice_override = "Serena"
-
-    assert stream.get_current_voice() == "Serena"
-
-
-@pytest.mark.asyncio
-async def test_change_voice_reports_handler_failure() -> None:
-    """A failing handler voice change is surfaced as an error string, not raised."""
-    handler = MagicMock()
-    handler.change_voice = AsyncMock(side_effect=RuntimeError("backend down"))
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(handler, robot)
-
-    result = await stream.change_voice("Serena")
-
-    assert "Failed to change voice" in result
 
 
 def _monitor_unavailable(monitor: Any, audio: Any, now: float, found: Any = None) -> str:
@@ -1951,18 +1849,16 @@ def test_tool_call_observer_is_wired_to_handler_on_attach() -> None:
     handler.set_tool_call_observer.assert_called_once()
 
 
-def test_rpc_settings_methods() -> None:
-    """Voice settings are reachable over /rpc, and the removed personality and tool settings are not."""
+def test_the_removed_settings_methods_are_not_on_rpc() -> None:
+    """The voice, personality and backend-config settings are not reachable over /rpc."""
     app = FastAPI()
     stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
     with TestClient(app).websocket_connect("/rpc") as ws:
-        ws.send_json({"jsonrpc": "2.0", "id": "2", "method": "voices.list"})
-        r2 = ws.receive_json()
-        ws.send_json({"jsonrpc": "2.0", "id": "1", "method": "personalities.list"})
-        r1 = ws.receive_json()
-    assert isinstance(r2["result"], list)
-    assert "error" in r1
+        for number, method in enumerate(("voices.list", "personalities.list", "backend.config")):
+            ws.send_json({"jsonrpc": "2.0", "id": str(number), "method": method})
+            assert "error" in ws.receive_json()
+
 
 
 def test_a_parked_start_has_no_session_wanted(monkeypatch: pytest.MonkeyPatch) -> None:
