@@ -30,18 +30,14 @@ from reachy_mini.media.media_manager import MediaBackend
 from reachy_mini_conversation_app import parts as parts_record
 from reachy_mini_conversation_app import startup, companion, playback_health
 from reachy_mini_conversation_app.moves import BODY_YAW_LOW, BODY_YAW_HIGH
-from reachy_mini_conversation_app.utils import clamp, finite_number, write_text_atomic
+from reachy_mini_conversation_app.utils import clamp, finite_number
 from reachy_mini_conversation_app.config import (
     HF_BACKEND,
     HF_REALTIME_WS_URL_ENV,
-    HF_LOCAL_CONNECTION_MODE,
-    HF_DEPLOYED_CONNECTION_MODE,
-    HF_REALTIME_CONNECTION_MODE_ENV,
     get_default_voice,
     get_hf_session_url,
     get_available_voices,
     get_hf_direct_ws_url,
-    build_hf_direct_ws_url,
     has_hf_realtime_target,
     parse_hf_direct_target,
     get_hf_connection_selection,
@@ -161,8 +157,6 @@ LOCAL_PLAYER_BACKEND = (
     or getattr(MediaBackend, "GSTREAMER", None)
     or getattr(MediaBackend, "DEFAULT", None)
 )
-
-HandlerFactory = Callable[[Optional[str]], ConversationHandler]
 
 BACKEND_RETRY_DELAY_SECONDS = 5.0
 # At most this many seconds of recent mic frames are kept while no realtime
@@ -303,7 +297,6 @@ class LocalStream:
         *,
         settings_app: Optional[FastAPI] = None,
         instance_path: Optional[str] = None,
-        handler_factory: HandlerFactory | None = None,
         startup_voice: Optional[str] = None,
         preroll_clock: Callable[[], float] = time.monotonic,
     ):
@@ -311,13 +304,11 @@ class LocalStream:
 
         - ``settings_app``: the Reachy Mini Apps FastAPI to attach settings endpoints.
         - ``instance_path``: directory where per-instance ``.env`` should be stored.
-        - ``handler_factory``: builds a fresh handler for the currently selected backend.
         - ``preroll_clock``: monotonic clock used to timestamp the pre-roll buffer's frames
           (see ``_append_preroll``); injectable so tests can advance time without a real sleep.
         """
         self._robot = robot
         self._stop_event = asyncio.Event()
-        self._restart_requested = asyncio.Event()
         # Session control. The gate decides whether the supervising loop below may
         # open a realtime session at all. It starts set, so an untouched start is
         # upstream's behaviour exactly.
@@ -399,7 +390,6 @@ class LocalStream:
         # an asyncio.Event cannot be waited on for the cleared state.
         self._session_gate_changed = asyncio.Event()
         self._tasks: List[asyncio.Task[None]] = []
-        self._handler_factory = handler_factory
         self._voice_override = startup_voice
         self._settings_app: Optional[FastAPI] = settings_app
         self._instance_path: Optional[str] = instance_path
@@ -610,40 +600,6 @@ class LocalStream:
         """Seconds since the live handler last saw conversation activity."""
         return time.monotonic() - self.handler.last_activity_time
 
-    def _read_env_lines(self, env_path: Path) -> list[str]:
-        """Load env file contents or a template as a list of lines."""
-        inst = env_path.parent
-        try:
-            if env_path.exists():
-                try:
-                    return env_path.read_text(encoding="utf-8").splitlines()
-                except Exception:
-                    return []
-            template_text = None
-            ex = inst / ".env.example"
-            if ex.exists():
-                try:
-                    template_text = ex.read_text(encoding="utf-8")
-                except Exception:
-                    template_text = None
-            if template_text is None:
-                try:
-                    cwd_example = Path.cwd() / ".env.example"
-                    if cwd_example.exists():
-                        template_text = cwd_example.read_text(encoding="utf-8")
-                except Exception:
-                    template_text = None
-            if template_text is None:
-                packaged = Path(__file__).parent / ".env.example"
-                if packaged.exists():
-                    try:
-                        template_text = packaged.read_text(encoding="utf-8")
-                    except Exception:
-                        template_text = None
-            return template_text.splitlines() if template_text else []
-        except Exception:
-            return []
-
     def _backend_connected(self) -> bool:
         """Return whether the active handler currently has a realtime connection."""
         try:
@@ -748,75 +704,23 @@ class LocalStream:
         """Return the active handler's movement manager, if any."""
         return getattr(getattr(self.handler, "deps", None), "movement_manager", None)
 
-    def _can_rebuild_handler(self) -> bool:
-        """Return whether LocalStream can construct handlers for backend changes."""
-        return self._handler_factory is not None
-
-    def _build_handler_for_current_backend(self) -> ConversationHandler:
-        """Create and install a fresh handler for the current runtime backend config."""
-        if self._handler_factory is None:
-            return self.handler
-        handler = self._handler_factory(self._voice_override)
-        self._install_handler(handler)
-        return handler
-
-    async def _shutdown_active_handler(self) -> None:
-        """Best-effort shutdown for the currently active handler."""
-        try:
-            await self.handler.shutdown()
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.debug("Active handler shutdown ignored during restart: %s", e)
-
-    def _mark_restart_requested(self, reason: str) -> None:
-        """Request a backend restart from a synchronous route handler."""
-        logger.info("Backend restart requested: %s", reason)
-        self._set_backend_connection_state("connecting")
-        loop = self._asyncio_loop
-        if loop is not None and loop.is_running():
-            asyncio.run_coroutine_threadsafe(self.request_backend_restart(reason), loop)
-            return
-        self._restart_requested.set()
-
-    async def request_backend_restart(self, reason: str) -> None:
-        """Ask the startup loop to rebuild the backend and stop the current handler."""
-        self._set_backend_connection_state("connecting")
-        self._restart_requested.set()
-        await self._shutdown_active_handler()
-
-    async def _sleep_or_restart_requested(self, delay: float) -> None:
-        """Sleep for a retry interval, waking early on a restart or a session close.
+    async def _sleep_until_gate_changes(self, delay: float) -> None:
+        """Sleep for a retry interval, waking early on a session close.
 
         Waking on the session gate cuts a deliberate close from about 5.3 s to
         about the 0.65 s the connection actually takes, which is what a
-        voice-operated microphone switch needs. It deliberately does NOT set
-        _restart_requested to get there: that path rebuilds the handler, which
-        drops the handler's session state (a rebuilt handler once greeted again).
+        voice-operated microphone switch needs.
         """
-        if self._restart_requested.is_set() or not self._session_wanted.is_set():
+        if not self._session_wanted.is_set():
             return
         self._session_gate_changed.clear()
-        waiters = [
-            asyncio.ensure_future(self._restart_requested.wait()),
-            asyncio.ensure_future(self._session_gate_changed.wait()),
-        ]
         try:
-            done, pending = await asyncio.wait(
-                waiters, timeout=delay, return_when=asyncio.FIRST_COMPLETED
-            )
-        finally:
-            for waiter in waiters:
-                if not waiter.done():
-                    waiter.cancel()
+            await asyncio.wait_for(self._session_gate_changed.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
 
     async def _await_session_wanted(self) -> None:
-        """Park the startup loop while the realtime session is closed on request.
-
-        Deliberately does not touch _restart_requested. That path rebuilds the
-        handler, which session control exists to avoid (a rebuilt handler once
-        greeted again: the plan 3 defect).
-        """
+        """Park the startup loop while the realtime session is closed on request."""
         if self._session_wanted.is_set():
             return
         self._set_backend_connection_state("session_closed")
@@ -1132,106 +1036,6 @@ class LocalStream:
             "session_wanted": wanted,
         }
 
-    def _persist_env_values(self, updates: dict[str, str]) -> None:
-        """Persist non-empty environment values in memory and in the instance `.env`."""
-        normalized_updates = {
-            name: (value or "").strip() for name, value in updates.items()
-        }
-        normalized_updates = {
-            name: value for name, value in normalized_updates.items() if value
-        }
-        if not normalized_updates:
-            return
-
-        for env_name, value in normalized_updates.items():
-            try:
-                os.environ[env_name] = value
-            except Exception:
-                pass
-        refresh_runtime_config_from_env()
-
-        if not self._instance_path:
-            return
-        try:
-            inst = Path(self._instance_path)
-            env_path = inst / ".env"
-            lines = self._read_env_lines(env_path)
-            for env_name, value in normalized_updates.items():
-                replaced = False
-                for i, ln in enumerate(lines):
-                    if ln.strip().startswith(f"{env_name}="):
-                        lines[i] = f"{env_name}={value}"
-                        replaced = True
-                        break
-                if not replaced:
-                    lines.append(f"{env_name}={value}")
-            final_text = "\n".join(lines) + "\n"
-            write_text_atomic(env_path, final_text)
-            logger.info(
-                "Persisted %s to %s", ", ".join(sorted(normalized_updates)), env_path
-            )
-
-            try:
-                from dotenv import load_dotenv
-
-                load_dotenv(dotenv_path=str(env_path))
-            except Exception:
-                pass
-            refresh_runtime_config_from_env()
-        except Exception as e:
-            logger.warning(
-                "Failed to persist %s: %s", ", ".join(sorted(normalized_updates)), e
-            )
-
-    def _remove_persisted_env_values(self, env_names: tuple[str, ...]) -> None:
-        """Remove keys from the instance `.env` without mutating the current runtime."""
-        normalized_names = tuple(
-            sorted({name.strip() for name in env_names if name and name.strip()})
-        )
-        if not normalized_names or not self._instance_path:
-            return
-
-        env_path = Path(self._instance_path) / ".env"
-        if not env_path.exists():
-            return
-
-        try:
-            lines = env_path.read_text(encoding="utf-8").splitlines()
-            filtered_lines = [
-                line
-                for line in lines
-                if not any(
-                    line.strip().startswith(f"{env_name}=")
-                    for env_name in normalized_names
-                )
-            ]
-            if filtered_lines == lines:
-                return
-
-            final_text = "\n".join(filtered_lines)
-            if final_text:
-                final_text += "\n"
-            write_text_atomic(env_path, final_text)
-            logger.info("Removed %s from %s", ", ".join(normalized_names), env_path)
-        except Exception as e:
-            logger.warning("Failed to remove %s: %s", ", ".join(normalized_names), e)
-
-    def _persist_hf_direct_connection(self, host: str, port: int) -> None:
-        """Persist a direct Hugging Face websocket target."""
-        self._persist_env_values(
-            {
-                HF_REALTIME_CONNECTION_MODE_ENV: HF_LOCAL_CONNECTION_MODE,
-                HF_REALTIME_WS_URL_ENV: build_hf_direct_ws_url(host, port),
-            }
-        )
-
-    def _persist_hf_allocator_connection(self) -> None:
-        """Persist the deployed Hugging Face allocator mode."""
-        self._persist_env_values(
-            {HF_REALTIME_CONNECTION_MODE_ENV: HF_DEPLOYED_CONNECTION_MODE}
-        )
-        self._remove_persisted_env_values(("HF_REALTIME_SESSION_URL",))
-
     async def get_available_voices(self) -> list[str]:
         """Return the voices available for the Hugging Face backend."""
         return get_available_voices()
@@ -1454,7 +1258,6 @@ class LocalStream:
                 "hf_direct_port": hf_direct_port,
                 "can_proceed": has_hf_connection,
                 "can_proceed_with_hf": has_hf_connection,
-                "requires_restart": not self._can_rebuild_handler(),
                 "capture": self._capture_on,
                 **backend_connection,
             }
@@ -1983,60 +1786,6 @@ class LocalStream:
             return await self._queue_dance(params)
 
 
-        @rpc.method("backend.config")  # type: ignore[untyped-decorator]
-        def _rpc_backend_config(params: dict[str, object]) -> dict[str, object]:
-            hf_selection = get_hf_connection_selection()
-            hf_mode = str(params.get("hf_mode") or hf_selection.mode).strip().lower()
-            if hf_mode == HF_LOCAL_CONNECTION_MODE:
-                existing_host, existing_port = parse_hf_direct_target(
-                    hf_selection.direct_ws_url
-                )
-                host = str(params.get("hf_host") or "").strip() or existing_host or ""
-                if not host:
-                    raise JsonRpcError(
-                        "Hugging Face host required",
-                        reason="empty_hf_host",
-                        code=-32602,
-                    )
-                if "://" in host or "/" in host or "?" in host or "#" in host:
-                    raise JsonRpcError(
-                        "invalid Hugging Face host",
-                        reason="invalid_hf_host",
-                        code=-32602,
-                    )
-                raw_port = params.get("hf_port")
-                port = (
-                    int(raw_port)
-                    if isinstance(raw_port, (int, float, str))
-                    else (existing_port or 8765)
-                )
-                if port < 1 or port > 65535:
-                    raise JsonRpcError(
-                        "invalid Hugging Face port",
-                        reason="invalid_hf_port",
-                        code=-32602,
-                    )
-                self._persist_hf_direct_connection(host, port)
-            elif hf_mode == HF_DEPLOYED_CONNECTION_MODE:
-                if not bool(get_hf_session_url()):
-                    raise JsonRpcError(
-                        "missing Hugging Face session url",
-                        reason="missing_hf_session_url",
-                        code=-32602,
-                    )
-                self._persist_hf_allocator_connection()
-            else:
-                raise JsonRpcError(
-                    "invalid Hugging Face mode", reason="invalid_hf_mode", code=-32602
-                )
-
-            if self._can_rebuild_handler():
-                self._mark_restart_requested("backend_config_changed")
-                message = "Connection saved. Reconnecting backend."
-            else:
-                message = "Connection saved. Restart Reachy Mini Conversation from the desktop app to apply it."
-            return {"ok": True, "message": message, **_status_payload()}
-
         rpc.mount(settings_app)
         self._rpc = rpc
 
@@ -2147,33 +1896,11 @@ class LocalStream:
             await self._await_session_wanted()
             if self._stop_event.is_set():
                 return
-            if self._restart_requested.is_set():
-                await self._shutdown_active_handler()
-                if not self._can_rebuild_handler():
-                    self._restart_requested.clear()
-                    self._set_backend_connection_state("restart_required")
-                    await self._sleep_or_restart_requested(0.5)
-                    continue
-                self._restart_requested.clear()
-                try:
-                    self._build_handler_for_current_backend()
-                except Exception as e:
-                    self._set_backend_connection_state("disconnected", e)
-                    logger.warning(
-                        "Backend handler failed to initialize: %s. Retrying in %.1f seconds.",
-                        e,
-                        self._backend_retry_delay,
-                        exc_info=logger.isEnabledFor(logging.DEBUG),
-                    )
-                    await self._sleep_or_restart_requested(self._backend_retry_delay)
-                    continue
-                continue  # the gate again: a close may have landed during the rebuild
-
             if not has_hf_realtime_target():
                 self._set_backend_connection_state(
                     "waiting_for_config", f"{HF_REALTIME_WS_URL_ENV} is not configured."
                 )
-                await self._sleep_or_restart_requested(0.5)
+                await self._sleep_until_gate_changes(0.5)
                 continue
 
             self._set_backend_connection_state("connecting")
@@ -2194,9 +1921,6 @@ class LocalStream:
                 if self._stop_event.is_set():
                     return
                 self._set_backend_connection_state("disconnected")
-                if self._restart_requested.is_set():
-                    logger.info("Backend stopped for requested restart.")
-                    continue
                 logger.info(
                     "Backend session ended. Settings UI remains available; retrying in %.1f seconds.",
                     self._backend_retry_delay,
@@ -2217,14 +1941,13 @@ class LocalStream:
                     # by then); the fix only when it did not.
                     self._preroll_flush_pending = False
 
-            await self._sleep_or_restart_requested(self._backend_retry_delay)
+            await self._sleep_until_gate_changes(self._backend_retry_delay)
 
     def launch(self) -> None:
         """Start the recorder/player and run the async processing loops.
 
-        If the selected backend is missing its required key, expose a tiny
-        settings UI via the Reachy Mini settings server to collect it before
-        starting streams.
+        Without a Hugging Face target in the environment (the instance .env included) it logs
+        the missing setting and returns.
         """
         self._stop_event.clear()
 
@@ -2240,35 +1963,18 @@ class LocalStream:
             except Exception:
                 pass  # Instance .env loading is optional; continue with defaults
 
-        # Always expose settings UI if a settings app is available
-        # (do this AFTER loading the instance .env so status endpoint sees the right value)
+        # The /rpc control surface mounts on the settings app, after the instance .env is loaded.
         self._init_settings_ui_if_needed()
 
-        # If the Hugging Face target is still missing -> wait until provided via the settings UI
         if not has_hf_realtime_target():
             self._set_backend_connection_state(
                 "waiting_for_config", f"{HF_REALTIME_WS_URL_ENV} is not configured."
             )
-            if self._settings_app is None:
-                logger.error(
-                    "%s not found. Set it in the app .env before starting the Hugging Face backend.",
-                    HF_REALTIME_WS_URL_ENV,
-                )
-                return
-            logger.warning(
-                "%s not found. Open the app settings page to configure it.",
+            logger.error(
+                "%s not found. Set it in the app .env before starting the Hugging Face backend.",
                 HF_REALTIME_WS_URL_ENV,
             )
-            # Poll until a target becomes available (set via the settings UI)
-            try:
-                while not self._stop_event.is_set() and not has_hf_realtime_target():
-                    time.sleep(0.2)
-            except KeyboardInterrupt:
-                logger.info("Interrupted while waiting for Hugging Face configuration.")
-                return
-            if self._stop_event.is_set():
-                return
-            self._set_backend_connection_state("not_started")
+            return
 
         # Start media after key is set/available
         self._start_media_if_wanted()

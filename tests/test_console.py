@@ -5,7 +5,6 @@ import base64
 import asyncio
 import logging
 import threading
-import contextlib
 from types import SimpleNamespace
 from typing import Any
 from pathlib import Path
@@ -123,10 +122,6 @@ def test_mic_reports_and_toggles_mute_state_over_rpc() -> None:
     assert LocalStream(MagicMock(), robot)._mic_muted is False
 
 
-def _must_not_be_called(*_args: Any, **_kwargs: Any) -> Any:
-    raise AssertionError("the session gate must not rebuild the handler")
-
-
 def _gate_stream(last_activity: float | None = None) -> LocalStream:
     """A headless LocalStream whose handler has a real activity clock.
 
@@ -167,11 +162,10 @@ async def test_session_gate_parks_the_startup_loop_when_the_session_is_closed(
 
 
 @pytest.mark.asyncio
-async def test_closing_the_session_does_not_request_a_restart() -> None:
-    """The open path must not touch _restart_requested: that rebuilds the handler,
-    and a fresh handler greets again — the defect this whole change closes.
-    """
+async def test_closing_and_opening_the_session_keeps_the_handler() -> None:
+    """The open path builds no new handler: a fresh handler greets again."""
     stream = _gate_stream()
+    handler = stream.handler
     stream.handler.shutdown = AsyncMock()
     # No startup loop is running here, so nothing will ever mark the gate parked;
     # mark it directly so close_session's retry-until-parked wait resolves at once.
@@ -179,11 +173,10 @@ async def test_closing_the_session_does_not_request_a_restart() -> None:
 
     await stream.close_session()
     assert stream._session_wanted.is_set() is False
-    assert stream._restart_requested.is_set() is False
 
     await stream.open_session()
     assert stream._session_wanted.is_set() is True
-    assert stream._restart_requested.is_set() is False
+    assert stream.handler is handler
 
 
 @pytest.mark.asyncio
@@ -269,7 +262,6 @@ def test_conversation_session_opens_closes_and_reads_back() -> None:
         "connected": False,
     }
     assert stream._session_wanted.is_set() is False
-    assert stream._restart_requested.is_set() is False
 
     assert _rpc_call(app, "conversation.session", {"open": True})["result"] == {
         "wanted": True,
@@ -591,7 +583,6 @@ async def test_close_session_keeps_closing_until_the_loop_actually_parks(
     stream = _gate_stream()
     stream.handler.connection = None  # unset until the fake start_up "connects"
     stream._backend_retry_delay = 0.05  # keep the loop's own retry sleep short
-    monkeypatch.setattr(type(stream), "_build_handler_for_current_backend", _must_not_be_called)
     monkeypatch.setattr(console_mod, "has_hf_realtime_target", lambda: True)
 
     close_live_calls: list[str] = []
@@ -645,51 +636,6 @@ async def test_close_session_keeps_closing_until_the_loop_actually_parks(
 
 
 @pytest.mark.asyncio
-async def test_a_close_during_a_handler_rebuild_is_honoured_before_start_up(
-    monkeypatch: Any,
-) -> None:
-    """The restart path checks the gate again after the rebuild.
-
-    A close that landed while the old handler shut down opens no session on the new one.
-    """
-    stream = _gate_stream()
-    started = asyncio.Event()
-    rebuilt = MagicMock()
-    rebuilt.last_activity_time = time.monotonic()
-
-    async def _start_up() -> None:
-        started.set()
-        await asyncio.Event().wait()
-
-    rebuilt.start_up = _start_up
-
-    async def _shutdown_old() -> None:
-        stream._session_wanted.clear()  # the close lands during the shutdown
-
-    monkeypatch.setattr(stream, "_shutdown_active_handler", _shutdown_old)
-    monkeypatch.setattr(stream, "_can_rebuild_handler", lambda: True)
-    monkeypatch.setattr(stream, "_build_handler_for_current_backend", lambda: setattr(stream, "handler", rebuilt))
-    monkeypatch.setattr(console_mod, "has_hf_realtime_target", lambda: True)
-    stream._session_wanted.set()
-    stream._restart_requested.set()
-
-    loop_task = asyncio.create_task(stream._run_handler_startup_loop())
-    parked = asyncio.ensure_future(stream._session_parked.wait())
-    began = asyncio.ensure_future(started.wait())
-    await asyncio.wait({parked, began}, timeout=2.0, return_when=asyncio.FIRST_COMPLETED)
-    stopped_at_gate = parked.done() and not began.done()
-    for waiter in (parked, began):
-        waiter.cancel()
-    stream._stop_event.set()
-    stream._session_wanted.set()
-    loop_task.cancel()
-    with contextlib.suppress(asyncio.CancelledError):
-        await loop_task
-
-    assert stopped_at_gate
-
-
-@pytest.mark.asyncio
 async def test_close_session_returns_false_when_it_cannot_settle() -> None:
     """A close that cannot get the connection down and the loop parked within its
     budget reports failure rather than claiming success it did not achieve.
@@ -710,24 +656,11 @@ async def test_the_retry_sleep_wakes_when_the_session_gate_is_cleared() -> None:
     stream = _bare_stream()
     stream._session_wanted.set()
 
-    task = asyncio.ensure_future(stream._sleep_or_restart_requested(5.0))
+    task = asyncio.ensure_future(stream._sleep_until_gate_changes(5.0))
     await _loop_turns(1)  # the sleep is parked on its waiters
     assert not task.done()
     stream._session_wanted.clear()
     stream._session_gate_changed.set()
-    await _loop_turns(20)  # a few turns of the loop, not seconds: the 5 s delay is not waited out
-    assert task.done()
-
-
-@pytest.mark.asyncio
-async def test_the_retry_sleep_still_wakes_on_a_restart_request() -> None:
-    """Waking on the session gate must not cost the existing wake on a restart."""
-    stream = _bare_stream()
-
-    task = asyncio.ensure_future(stream._sleep_or_restart_requested(5.0))
-    await _loop_turns(1)  # the sleep is parked on its waiters
-    assert not task.done()
-    stream._restart_requested.set()
     await _loop_turns(20)  # a few turns of the loop, not seconds: the 5 s delay is not waited out
     assert task.done()
 
@@ -805,193 +738,6 @@ def test_settings_ui_detaches_framework_catch_all_before_own_routes() -> None:
     assert client.get("/").status_code == 200
     assert client.get("/static/js/api.js").status_code == 200
     assert _rpc_call(app, "conversation.status")["result"]["backend"]
-
-
-@pytest.mark.asyncio
-async def test_activity_from_rebuilt_handler_reaches_rpc_clients() -> None:
-    """Activity from a rebuilt handler must still reach /rpc subscribers."""
-
-    class FakeHandler:
-        def __init__(self) -> None:
-            self.observer: Any = None
-
-        def set_activity_observer(self, observer: Any) -> None:
-            self.observer = observer
-
-    rebuilt = FakeHandler()
-    app = FastAPI()
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(FakeHandler(), robot, settings_app=app, handler_factory=lambda voice: rebuilt)
-    stream._init_settings_ui_if_needed()
-    stream._build_handler_for_current_backend()  # rebuild re-wires the observer
-
-    with TestClient(app).websocket_connect("/rpc") as ws:
-        rebuilt.observer("assistant_audio_delta")
-        # First frame is conversation.activity (raw reason).
-        msg = ws.receive_json()
-    assert msg["method"] == "conversation.activity"
-    assert msg["params"] == {"reason": "assistant_audio_delta"}
-
-
-def test_backend_config_requests_in_process_restart_with_handler_factory(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A rebuild-capable LocalStream should reconnect in process after a connection change."""
-    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "deployed")
-    monkeypatch.setattr(config, "HF_REALTIME_WS_URL", None)
-    monkeypatch.delenv("HF_REALTIME_CONNECTION_MODE", raising=False)
-    monkeypatch.delenv("HF_REALTIME_WS_URL", raising=False)
-
-    app = FastAPI()
-    handler = MagicMock()
-    handler.shutdown = AsyncMock()
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(
-        handler,
-        robot,
-        settings_app=app,
-        instance_path=str(tmp_path),
-        handler_factory=lambda _voice: handler,
-    )
-    stream._init_settings_ui_if_needed()
-
-    data = _rpc_call(app, "backend.config", {"hf_mode": "local", "hf_host": "localhost", "hf_port": 8765})["result"]
-
-    assert data["ok"] is True
-    assert data["message"] == "Connection saved. Reconnecting backend."
-    assert data["backend"] == "huggingface"
-    assert data["requires_restart"] is False
-    assert data["can_proceed"] is True
-    assert data["backend_connection_state"] == "connecting"
-    assert stream._restart_requested.is_set()
-
-
-def test_backend_config_persists_local_hf_selection_and_status(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Settings API should persist a direct Hugging Face websocket target."""
-    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "deployed")
-    monkeypatch.setattr(config, "HF_REALTIME_SESSION_URL", None)
-    monkeypatch.setattr(config, "HF_REALTIME_WS_URL", None)
-    monkeypatch.delenv("HF_REALTIME_CONNECTION_MODE", raising=False)
-    monkeypatch.delenv("HF_REALTIME_SESSION_URL", raising=False)
-    monkeypatch.delenv("HF_REALTIME_WS_URL", raising=False)
-
-    app = FastAPI()
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(MagicMock(), robot, settings_app=app, instance_path=str(tmp_path))
-    stream._init_settings_ui_if_needed()
-
-    data = _rpc_call(app, "backend.config", {"hf_mode": "local", "hf_host": "localhost", "hf_port": 8765})["result"]
-
-    assert data["ok"] is True
-    assert data["backend"] == "huggingface"
-    assert data["has_hf_ws_url"] is True
-    assert data["has_hf_connection"] is True
-    assert data["hf_connection_mode"] == "local"
-    assert data["hf_direct_host"] == "localhost"
-    assert data["hf_direct_port"] == 8765
-
-    env_text = (tmp_path / ".env").read_text(encoding="utf-8")
-    assert "HF_REALTIME_CONNECTION_MODE=local" in env_text
-    assert "HF_REALTIME_WS_URL=ws://localhost:8765/v1/realtime" in env_text
-
-
-def test_backend_config_persists_deployed_mode_without_clearing_local_hf_ws_url(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Saving deployed mode should make env selection explicit and remove stale allocator URLs."""
-    env_path = tmp_path / ".env"
-    env_path.write_text(
-        "HF_REALTIME_SESSION_URL=https://lb.example.test/session\n"
-        "HF_REALTIME_WS_URL=ws://localhost:8765/v1/realtime\n",
-        encoding="utf-8",
-    )
-
-    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "deployed")
-    monkeypatch.setattr(config, "HF_REALTIME_SESSION_URL", "https://lb.example.test/session")
-    monkeypatch.setattr(config, "HF_REALTIME_WS_URL", "ws://localhost:8765/v1/realtime")
-    monkeypatch.delenv("HF_REALTIME_CONNECTION_MODE", raising=False)
-    monkeypatch.setenv("HF_REALTIME_SESSION_URL", "https://lb.example.test/session")
-    monkeypatch.setenv("HF_REALTIME_WS_URL", "ws://localhost:8765/v1/realtime")
-
-    app = FastAPI()
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(MagicMock(), robot, settings_app=app, instance_path=str(tmp_path))
-    stream._init_settings_ui_if_needed()
-
-    data = _rpc_call(app, "backend.config", {"hf_mode": "deployed"})["result"]
-
-    assert data["ok"] is True
-    assert data["has_hf_session_url"] is True
-    assert data["has_hf_ws_url"] is True
-    assert data["hf_connection_mode"] == "deployed"
-
-    env_text = env_path.read_text(encoding="utf-8")
-    assert "HF_REALTIME_CONNECTION_MODE=deployed" in env_text
-    assert "HF_REALTIME_SESSION_URL=" not in env_text
-    assert "HF_REALTIME_WS_URL=ws://localhost:8765/v1/realtime" in env_text
-
-
-def test_backend_config_switches_to_saved_local_hf_connection_without_payload_target(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Switching back to a saved local Hugging Face backend should reuse the persisted target."""
-    env_path = tmp_path / ".env"
-    env_path.write_text(
-        "HF_REALTIME_CONNECTION_MODE=local\nHF_REALTIME_WS_URL=ws://192.168.1.42:8766/v1/realtime\n",
-        encoding="utf-8",
-    )
-
-    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "local")
-    monkeypatch.setattr(config, "HF_REALTIME_SESSION_URL", None)
-    monkeypatch.setattr(config, "HF_REALTIME_WS_URL", "ws://192.168.1.42:8766/v1/realtime")
-    monkeypatch.setenv("HF_REALTIME_CONNECTION_MODE", "local")
-    monkeypatch.setenv("HF_REALTIME_WS_URL", "ws://192.168.1.42:8766/v1/realtime")
-
-    app = FastAPI()
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(MagicMock(), robot, settings_app=app, instance_path=str(tmp_path))
-    stream._init_settings_ui_if_needed()
-
-    data = _rpc_call(app, "backend.config", {})["result"]
-
-    assert data["ok"] is True
-    assert data["backend"] == "huggingface"
-    assert data["hf_connection_mode"] == "local"
-    assert data["hf_direct_host"] == "192.168.1.42"
-    assert data["hf_direct_port"] == 8766
-
-    env_text = env_path.read_text(encoding="utf-8")
-    assert "HF_REALTIME_CONNECTION_MODE=local" in env_text
-    assert "HF_REALTIME_WS_URL=ws://192.168.1.42:8766/v1/realtime" in env_text
-
-
-def test_backend_config_rejects_invalid_hf_port_zero(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Settings API should reject invalid local Hugging Face ports from direct callers."""
-    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "deployed")
-    monkeypatch.setattr(config, "HF_REALTIME_SESSION_URL", None)
-    monkeypatch.setattr(config, "HF_REALTIME_WS_URL", None)
-
-    app = FastAPI()
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(MagicMock(), robot, settings_app=app, instance_path=str(tmp_path))
-    stream._init_settings_ui_if_needed()
-
-    resp = _rpc_call(
-        app,
-        "backend.config",
-        {"backend": "huggingface", "hf_mode": "local", "hf_host": "localhost", "hf_port": 0},
-    )
-
-    assert resp["error"]["data"]["reason"] == "invalid_hf_port"
 
 
 def test_status_reports_direct_hf_ws_url_as_ready(
@@ -1127,70 +873,6 @@ def test_media_warmup_overlaps_audio_startup_config(monkeypatch: pytest.MonkeyPa
 
 
 @pytest.mark.asyncio
-async def test_startup_loop_rebuilds_handler_on_restart_request(monkeypatch: pytest.MonkeyPatch) -> None:
-    """LocalStream should shut down and rebuild the handler when a restart is requested."""
-    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "local")
-    monkeypatch.setattr(config, "HF_REALTIME_SESSION_URL", None)
-    monkeypatch.setattr(config, "HF_REALTIME_WS_URL", "ws://127.0.0.1:8765/v1/realtime")
-
-    class FakeHandler:
-        def __init__(self) -> None:
-            self.connection = None
-            self.output_queue = asyncio.Queue()
-            self.started = asyncio.Event()
-            self.stopped = asyncio.Event()
-            self.shutdown_calls = 0
-
-        async def start_up(self) -> None:
-            self.connection = object()
-            self.started.set()
-            await self.stopped.wait()
-            self.connection = None
-
-        async def shutdown(self) -> None:
-            self.shutdown_calls += 1
-            self.stopped.set()
-
-        async def receive(self, _frame: Any) -> None:
-            return None
-
-        async def emit(self) -> None:
-            return None
-
-    handlers: list[FakeHandler] = []
-
-    def handler_factory(_voice: str | None) -> FakeHandler:
-        handler = FakeHandler()
-        handlers.append(handler)
-        return handler
-
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    initial_handler = handler_factory(None)
-    stream = LocalStream(initial_handler, robot, handler_factory=handler_factory)
-    stream._backend_retry_delay = 0.01
-
-    startup_task = asyncio.create_task(stream._run_handler_startup_loop())
-    try:
-        await _wait_until(lambda: initial_handler.started.is_set())
-
-        await stream.request_backend_restart("backend_config_changed")
-
-        await _wait_until(lambda: len(handlers) == 2 and handlers[1].started.is_set())
-
-        assert initial_handler.shutdown_calls >= 1
-        assert stream.handler is handlers[1]
-        assert stream._backend_connected() is True
-    finally:
-        stream._stop_event.set()
-        await stream._shutdown_active_handler()
-        startup_task.cancel()
-        try:
-            await startup_task
-        except asyncio.CancelledError:
-            pass
-
-
-@pytest.mark.asyncio
 async def test_voice_ops_return_hf_voices() -> None:
     """With no running loop, voices() falls back to the Hugging Face catalog."""
     ops = build_voice_ops(MagicMock(), lambda: None)
@@ -1223,7 +905,6 @@ async def test_local_stream_change_voice_delegates_without_backend_restart() -> 
     assert status == "Voice changed to Serena."
     handler.change_voice.assert_awaited_once_with("Serena")
     assert stream._voice_override == "Serena"
-    assert not stream._restart_requested.is_set()
 
 
 def test_local_stream_launch_waits_for_missing_hf_target_without_starting_media(
@@ -1257,21 +938,6 @@ def _bare_stream() -> LocalStream:
     """Return a LocalStream with a no-audio robot, enough for helper-method tests."""
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
     return LocalStream(MagicMock(), robot)
-
-
-def test_read_env_lines_prefers_existing_file(tmp_path: Path) -> None:
-    """An existing .env is read verbatim, ignoring the template."""
-    env_path = tmp_path / ".env"
-    env_path.write_text("A=1\nB=2\n", encoding="utf-8")
-
-    assert _bare_stream()._read_env_lines(env_path) == ["A=1", "B=2"]
-
-
-def test_read_env_lines_falls_back_to_example_template(tmp_path: Path) -> None:
-    """When no .env exists, the sibling .env.example is used as the template."""
-    (tmp_path / ".env.example").write_text("OPENAI_API_KEY=\n", encoding="utf-8")
-
-    assert _bare_stream()._read_env_lines(tmp_path / ".env") == ["OPENAI_API_KEY="]
 
 
 def test_seconds_since_activity_reads_handler() -> None:

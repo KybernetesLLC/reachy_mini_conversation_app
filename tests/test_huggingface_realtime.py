@@ -1478,8 +1478,7 @@ async def test_handler_reopens_a_session_after_shutdown(monkeypatch: Any) -> Non
 
     Session control closes the realtime session and later reopens it without
     rebuilding the handler (a rebuild once meant a second greeting). Nothing
-    upstream exercises shutdown() followed by start_up() on one instance:
-    _shutdown_active_handler's callers always rebuild. This pins it down.
+    upstream exercises shutdown() followed by start_up() on one instance. This pins it down.
     """
     monkeypatch.setattr(
         hf_mod, "get_profile_instructions", lambda: "test"

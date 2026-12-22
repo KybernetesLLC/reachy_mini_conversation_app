@@ -125,8 +125,7 @@ def run(
 
     from reachy_mini_conversation_app.console import LocalStream
     from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
-    from reachy_mini_conversation_app.conversation_handler import ConversationHandler
-
+    
     if robot is None:
         try:
             robot_kwargs = {}
@@ -170,24 +169,20 @@ def run(
         camera_enabled=not args.no_camera,
     )
 
-    def build_handler(startup_voice: Optional[str] = None) -> ConversationHandler:
-        """Build a Hugging Face realtime handler for the current runtime config."""
-        from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
+    from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
 
-        hf_connection_selection = get_hf_connection_selection()
-        transport_label = (
-            "Hugging Face direct websocket"
-            if hf_connection_selection.mode == HF_LOCAL_CONNECTION_MODE and hf_connection_selection.has_target
-            else "Hugging Face session proxy"
-        )
-        logger.info("Using Hugging Face realtime handler (%s)", transport_label)
-        return HuggingFaceRealtimeHandler(
-            deps,
-            instance_path=instance_path,
-            startup_voice=startup_voice,
-        )
-
-    handler = build_handler(startup_settings.voice)
+    hf_connection_selection = get_hf_connection_selection()
+    transport_label = (
+        "Hugging Face direct websocket"
+        if hf_connection_selection.mode == HF_LOCAL_CONNECTION_MODE and hf_connection_selection.has_target
+        else "Hugging Face session proxy"
+    )
+    logger.info("Using Hugging Face realtime handler (%s)", transport_label)
+    handler = HuggingFaceRealtimeHandler(
+        deps,
+        instance_path=instance_path,
+        startup_voice=startup_settings.voice,
+    )
 
     stream_manager: LocalStream | None = None
     own_ui_server = None
@@ -208,7 +203,6 @@ def run(
         robot,
         settings_app=effective_settings_app,
         instance_path=instance_path,
-        handler_factory=build_handler,
         startup_voice=startup_settings.voice,
     )
 
