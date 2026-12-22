@@ -3929,36 +3929,18 @@ def test_a_barge_in_marks_the_reply_flushed_never_unheard() -> None:
 
 
 @pytest.mark.asyncio
-async def test_pushes_reach_the_phantom_watch_and_the_tracker_keeps_the_playout_end() -> None:
-    """The detector hears of the push; the one playout end is the tracker's, and a barge-in cuts it."""
+async def test_the_tracker_keeps_the_playout_end_and_a_barge_in_cuts_it() -> None:
+    """The one playout end is the tracker's."""
     robot = _audio_robot(push_audio_sample=MagicMock())
     handler = MagicMock()
     stream = LocalStream(handler, robot)
     stream._now = lambda: 42.0
-    seen: list[float] = []
-    stream._phantom = SimpleNamespace(pushed=seen.append)
     frame = np.full(2400, 9830, dtype=np.int16)  # 0.1 s at 24 kHz
     handler.emit = AsyncMock(side_effect=_stop_after(stream, (24000, frame)))
     await stream.play_loop()
-    assert seen == [42.0]
     assert stream._replies.play_end(42.0) == pytest.approx(42.1)
     stream.clear_audio_queue()
     assert stream._replies.play_end(42.0) == 42.0
-
-
-@pytest.mark.asyncio
-async def test_the_phantom_watch_hears_of_a_push_before_the_audio_is_pushed() -> None:
-    """The speech-sink probe comes off before the reply's buffers can reach the sink."""
-    order: list[str] = []
-    push = MagicMock(side_effect=lambda frame: order.append("push"))
-    robot = _audio_robot(push_audio_sample=push)
-    handler = MagicMock()
-    stream = LocalStream(handler, robot)
-    stream._phantom = SimpleNamespace(pushed=lambda now: order.append("phantom"))
-    frame = np.full(2400, 9830, dtype=np.int16)
-    handler.emit = AsyncMock(side_effect=_stop_after(stream, (24000, frame)))
-    await stream.play_loop()
-    assert order == ["phantom", "push"]
 
 
 def test_the_sound_wrapper_is_installed_at_startup() -> None:
@@ -3989,10 +3971,10 @@ def test_each_tick_wraps_play_sound_on_the_current_sdk_audio(
     assert playback_health.install_sound_wrap(fresh) is False  # the hop wrapped it
 
 
-def test_one_speaker_sink_lookup_serves_the_monitor_and_the_phantom_watch(
+def test_one_speaker_sink_lookup_serves_the_monitor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """One lookup (one MEDIA_LOCK) per hop, handed to both."""
+    """One lookup (one MEDIA_LOCK) per hop."""
     from reachy_mini_conversation_app import playback_health
 
     robot = _audio_robot()
@@ -4011,82 +3993,19 @@ def test_one_speaker_sink_lookup_serves_the_monitor_and_the_phantom_watch(
         "keep_monitor",
         lambda monitor, audio, now, found=None: seen.append(("monitor", found)) or "running",
     )
-    stream._phantom = SimpleNamespace(
-        keep=lambda audio, now, found=None: seen.append(("phantom", found)),
-        monitor_stopped=lambda now: seen.append(("stopped", now)),
-    )
     stream._keep_speaker_watches("audio", 5.0)
     assert lookups == ["audio"]
-    assert seen == [("monitor", found), ("phantom", found)]
+    assert seen == [("monitor", found)]
 
 
-def test_the_phantom_watch_reads_the_reply_trackers_pending_replies() -> None:
-    """A reply pushed and not yet heard keeps the app from counting as quiet."""
-    stream = LocalStream(MagicMock(), _audio_robot())
-    stream._replies.pushed(10.0, 2.0, 2.0)
-    assert not stream._phantom.detector.app_quiet(50.0)
-
-
-@pytest.mark.parametrize(("kept", "closed"), [("stopped", True), ("unavailable", False)])
-def test_only_a_stopped_monitor_closes_an_open_phantom_episode(
-    monkeypatch: pytest.MonkeyPatch, kept: str, closed: bool
-) -> None:
-    """"unavailable" can be a rebuild in progress; only "stopped" means the monitor went away."""
-    from reachy_mini_conversation_app import playback_health
-
-    stream = LocalStream(MagicMock(), _audio_robot())
-    monkeypatch.setattr(playback_health, "current_speaker_sink", lambda a, c=None: (True, None))
-    monkeypatch.setattr(playback_health, "keep_monitor", lambda m, a, n, found=None: kept)
-    calls: list[float] = []
-    stream._phantom = SimpleNamespace(
-        monitor_stopped=calls.append, keep=lambda audio, now, found=None: None
-    )
-    stream._keep_speaker_watches("audio", 5.0)
-    assert calls == ([5.0] if closed else [])
-
-
-def test_a_monitor_buffer_reaches_the_reply_tracker_and_the_phantom_watch() -> None:
-    """Each monitor buffer feeds the reply tracker and the phantom watch."""
+def test_a_monitor_buffer_reaches_the_reply_tracker() -> None:
+    """Each monitor buffer feeds the reply tracker."""
     robot = _audio_robot()
     stream = LocalStream(MagicMock(), robot)
     seen: list[tuple[str, float, float, float]] = []
     stream._replies = SimpleNamespace(monitored=lambda *a: seen.append(("replies", *a)))
-    stream._phantom = SimpleNamespace(monitored=lambda *a: seen.append(("phantom", *a)))
     stream._speaker_monitor._on_buffer(5.0, 0.05, 0.05)
-    assert seen == [("replies", 5.0, 0.05, 0.05), ("phantom", 5.0, 0.05, 0.05)]
-
-
-@pytest.mark.asyncio
-async def test_the_playback_guard_keeps_the_phantom_probes_and_reports_off_the_event_loop(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Phantom events are acted on in a worker thread, never on the event loop."""
-    from reachy_mini_conversation_app import playback_health
-
-    robot = _audio_robot()
-    robot.media.audio = SimpleNamespace(_pipeline=None)
-    stream = LocalStream(MagicMock(), robot)
-    stream._replies = SimpleNamespace(tick=lambda now: [], unheard_in_a_row=0, armed=True)
-    monkeypatch.setattr(playback_health, "keep_monitor", _monitor_unavailable)
-    events = [["an event"]]
-    acted: list[tuple[Any, Any, bool]] = []
-    kept: list[bool] = []
-    loop = asyncio.get_running_loop()
-
-    def act(event: Any, audio: Any) -> None:
-        acted.append((event, audio, threading.current_thread() is threading.main_thread()))
-        loop.call_soon_threadsafe(stream._stop_event.set)
-
-    stream._phantom = SimpleNamespace(
-        take=lambda: events.pop() if events else [],
-        act=act,
-        keep=lambda audio, now, found=None: kept.append(_on_main_thread()),
-        monitor_stopped=lambda now: None,
-    )
-    await asyncio.wait_for(stream.playback_guard_loop(interval_s=0.01), timeout=2.0)
-    await asyncio.gather(*stream._background)
-    assert acted == [("an event", robot.media.audio, False)]
-    assert all(not on_main for on_main in kept)
+    assert seen == [("replies", 5.0, 0.05, 0.05)]
 
 
 @pytest.mark.asyncio

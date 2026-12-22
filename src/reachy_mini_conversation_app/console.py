@@ -28,7 +28,7 @@ from reachy_mini.io.jsonrpc import JsonRpcError
 from reachy_mini.apps.jsonrpc_server import JsonRpcServer
 from reachy_mini.media.media_manager import MediaBackend
 from reachy_mini_conversation_app import parts as parts_record
-from reachy_mini_conversation_app import startup, companion, phantom_speech, playback_health
+from reachy_mini_conversation_app import startup, companion, playback_health
 from reachy_mini_conversation_app.moves import BODY_YAW_LOW, BODY_YAW_HIGH
 from reachy_mini_conversation_app.utils import clamp, finite_number, write_text_atomic
 from reachy_mini_conversation_app.config import (
@@ -372,12 +372,6 @@ class LocalStream:
         self._dance_waiter: threading.Thread | None = None
         # The unheard-reply trigger: replies pushed, judged against the speaker's monitor.
         self._replies = playback_health.ReplyTracker()
-        # The phantom-speech detector (2026-10-26): speaker sound the app did not push.
-        # A reply pushed but not yet heard may still play late: the app's own sound.
-        self._phantom = phantom_speech.PhantomWatch(
-            pending=lambda now: self._replies.pending(now),
-            play_end=lambda now: self._replies.play_end(now),
-        )
         self._speaker_sink_cache: dict[str, Any] = {}
         # Every play_sound caller is seen from the start (the app tools use it directly),
         # and each sound's playbin is closed at its end: the SDK leaves its stream open.
@@ -1344,14 +1338,12 @@ class LocalStream:
             if tick % 2 == 0 and audio is not None:
                 await asyncio.to_thread(self._keep_speaker_watches, audio, self._now())
             self._judge_replies(audio)
-            for event in self._phantom.take():
-                self._run_off_loop(self._phantom.act, event, audio)
 
     def _keep_speaker_watches(self, audio: Any, now: float) -> None:
-        """Keep the speaker monitor and the phantom watch's probes on, in one worker hop.
+        """Keep the speaker monitor on, in one worker hop.
 
-        The speaker sink is looked up once (one MEDIA_LOCK) and handed to both. play_sound
-        is wrapped again if the SDK made its audio object anew.
+        The speaker sink is looked up once (one MEDIA_LOCK). play_sound is wrapped again if
+        the SDK made its audio object anew.
         """
         try:
             playback_health.install_sound_wrap(audio)
@@ -1365,24 +1357,13 @@ class LocalStream:
             logger.warning("Speaker sink lookup failed", exc_info=True)
             return
         try:
-            kept = playback_health.keep_monitor(
-                self._speaker_monitor, audio, now, found=found
-            )
-            # Only "stopped" means the monitor went away; "unavailable" can be a rebuild in
-            # progress (the sink has no device while it is NULL), which must not close an episode.
-            if kept == "stopped":
-                self._phantom.monitor_stopped(now)
+            playback_health.keep_monitor(self._speaker_monitor, audio, now, found=found)
         except Exception:
             logger.warning("Speaker monitor check failed", exc_info=True)
-        try:
-            self._phantom.keep(audio, now, found=found)
-        except Exception:
-            logger.warning("Phantom speech probe check failed", exc_info=True)
 
     def _on_monitor_buffer(self, now: float, seconds: float, speech_s: float) -> None:
-        """Pass a speaker-monitor buffer to the reply tracker and the phantom watch."""
+        """Pass a speaker-monitor buffer to the reply tracker."""
         self._replies.monitored(now, seconds, speech_s)
-        self._phantom.monitored(now, seconds, speech_s)
 
     def _judge_replies(self, audio: Any) -> None:
         """Log the replies judged since the last tick; a rebuild verdict is carried out off the event loop."""
@@ -2697,9 +2678,7 @@ class LocalStream:
                 seconds, speech = playback_health.loud_seconds(
                     audio_frame, int(handler_output[0] or 0)
                 )
-                # First: the speech-sink probe comes off before the reply can reach the sink.
                 now = self._now()
-                self._phantom.pushed(now)
                 self._robot.media.push_audio_sample(audio_frame)
                 self._replies.pushed(now, seconds, speech)
                 self._emit_level("assistant", audio_frame)

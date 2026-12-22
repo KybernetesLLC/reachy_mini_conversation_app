@@ -775,8 +775,7 @@ class ReplyTracker:
         """Return whether a pushed reply may still be playing: unheard yet, or heard and not over.
 
         A reply may play up to LAG_WINDOW_S late (the robot's 65 s lag), and once heard it
-        plays for as long as was pushed. The phantom-speech detector counts both as the
-        app's own sound: a late reply is never a phantom, its start or its tail.
+        plays for as long as was pushed. Both count as the app's own sound.
         """
         with self._lock:
             self._expire(now)  # first, so a rebuild has cut the heard reply short
@@ -792,10 +791,7 @@ class ReplyTracker:
         """Return when the audio pushed so far plays out, or None with nothing pushed.
 
         The later of the zero-lag end of the pushes and the heard reply's end, which carries the
-        measured lag. The detector's quiet test already covers a late reply through pending(),
-        which holds not-quiet until REPLY_TAIL_S past the heard end; this term is the same
-        decision because REPLY_TAIL_S and PHANTOM_QUIET_S are both 3.0, so the two are coupled:
-        change one and the other must follow. The phantom detector reads it under its lock.
+        measured lag.
         """
         with self._lock:
             self._expire(now)  # first, so a rebuild has cut the heard reply short
@@ -1074,7 +1070,7 @@ class _Sound:
 class SoundActivity:
     """Which play_sound sounds are open, and when the last one closed.
 
-    The phantom-speech detector and the idle rebuild read it: a sound is the app's own.
+    The idle rebuild reads it: a sound is the app's own.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:
