@@ -1,10 +1,7 @@
-"""Load and write declarative personality profiles."""
+"""Load declarative personality profiles."""
 
-import os
-import json
 import logging
 import tomllib
-import threading
 from pathlib import Path
 from dataclasses import dataclass
 from collections.abc import Iterable
@@ -18,14 +15,8 @@ PROFILE_FILENAME = "profile.md"
 PROFILE_SCHEMA_VERSION = 1
 DEFAULT_PROFILE_NAME = "default"
 
-# Sidecar-file layout used before profile.md; converted by migrate_legacy_profiles.
-LEGACY_INSTRUCTIONS_FILENAME = "instructions.txt"
-LEGACY_TOOLS_FILENAME = "tools.txt"
-LEGACY_VOICE_FILENAME = "voice.txt"
-LEGACY_GREETING_FILENAME = "greeting.txt"
 _FRONT_MATTER_DELIMITER = "+++"
 _PROFILE_METADATA_FIELDS = {"schema_version", "default_tools", "voice", "greeting", "hidden"}
-_STORE_LOCK = threading.Lock()
 
 
 class ProfileFormatError(ValueError):
@@ -129,71 +120,6 @@ def _parse_profile_document(source_path: Path) -> ProfileDefinition:
     )
 
 
-def _read_optional_legacy_text(source_path: Path) -> str | None:
-    """Read one optional legacy sidecar file, or None when it is absent."""
-    if not source_path.is_file():
-        return None
-    try:
-        return source_path.read_text(encoding="utf-8").strip() or None
-    except (OSError, UnicodeError) as exc:
-        raise ProfileFormatError(f"Failed to read profile from {source_path}: {exc}") from exc
-
-
-def _read_legacy_profile(profile_name: str, profile_directory: Path) -> ProfileDefinition:
-    """Read a profile authored in the pre-profile.md sidecar-file layout."""
-    instructions = _read_optional_legacy_text(profile_directory / LEGACY_INSTRUCTIONS_FILENAME)
-    if not instructions:
-        raise ProfileFormatError(f"Profile {profile_name!r} has an empty {LEGACY_INSTRUCTIONS_FILENAME}.")
-    tools_text = _read_optional_legacy_text(profile_directory / LEGACY_TOOLS_FILENAME)
-    if tools_text is not None:
-        default_tools = tuple(normalize_tool_names(tools_text.splitlines()))
-    else:
-        # Builds of that era fell back to the bundled default's tool list, so
-        # profiles without a tools.txt were authored relying on it.
-        default_tools = read_packaged_default_profile().default_tools
-    return ProfileDefinition(
-        instructions=instructions,
-        default_tools=default_tools,
-        voice=_read_optional_legacy_text(profile_directory / LEGACY_VOICE_FILENAME),
-        greeting=_read_optional_legacy_text(profile_directory / LEGACY_GREETING_FILENAME),
-        hidden=False,
-    )
-
-
-def migrate_legacy_profiles(profiles_root: Path) -> list[str]:
-    """Write a profile.md for each sidecar-file profile under a root; sidecars stay in place."""
-    if not profiles_root.is_dir():
-        return []
-    migrated: list[str] = []
-    for profile_directory in sorted(profiles_root.iterdir()):
-        if (
-            not profile_directory.is_dir()
-            or (profile_directory / PROFILE_FILENAME).is_file()
-            or not (profile_directory / LEGACY_INSTRUCTIONS_FILENAME).is_file()
-        ):
-            continue
-        profile_name = profile_directory.name
-        try:
-            legacy = _read_legacy_profile(profile_name, profile_directory)
-            # overwrite=False: the settings UI is already up, so a profile.md
-            # saved mid-migration must win over the converted sidecars.
-            write_profile(
-                profile_name,
-                profile_directory,
-                legacy.instructions,
-                legacy.default_tools,
-                voice=legacy.voice,
-                greeting=legacy.greeting,
-                overwrite=False,
-            )
-        except Exception as exc:
-            logger.warning("Could not migrate legacy profile %r: %s", profile_name, exc)
-            continue
-        logger.info("Migrated legacy profile %r to %s.", profile_name, PROFILE_FILENAME)
-        migrated.append(profile_name)
-    return migrated
-
-
 def read_profile_from_directory(profile_name: str, profile_directory: Path) -> ProfileDefinition:
     """Read a profile document from its directory."""
     profile_path = profile_directory / PROFILE_FILENAME
@@ -221,62 +147,3 @@ def read_packaged_default_profile() -> ProfileDefinition:
 def profile_directory_has_definition(profile_directory: Path) -> bool:
     """Return whether a directory contains a profile definition."""
     return (profile_directory / PROFILE_FILENAME).is_file()
-
-
-def list_profile_names(profiles_root: Path) -> list[str]:
-    """List profile directory names containing a supported definition."""
-    if not profiles_root.is_dir():
-        return []
-    return sorted(
-        profile_directory.name
-        for profile_directory in profiles_root.iterdir()
-        if profile_directory.is_dir() and profile_directory_has_definition(profile_directory)
-    )
-
-
-def write_profile(
-    profile_name: str,
-    profile_directory: Path,
-    instructions: str,
-    default_tools: Iterable[str],
-    *,
-    voice: str | None = None,
-    greeting: str | None = None,
-    hidden: bool = False,
-    overwrite: bool = True,
-) -> Path:
-    """Atomically write one declarative profile document."""
-    if not instructions.strip():
-        raise ValueError(f"Profile {profile_name!r} must have non-empty instructions.")
-    lines = [
-        _FRONT_MATTER_DELIMITER,
-        f"schema_version = {PROFILE_SCHEMA_VERSION}",
-    ]
-    if hidden:
-        lines.append("hidden = true")
-    if voice and voice.strip():
-        lines.append(f"voice = {json.dumps(voice.strip(), ensure_ascii=False)}")
-    if greeting and greeting.strip():
-        lines.append(f"greeting = {json.dumps(greeting.strip(), ensure_ascii=False)}")
-    lines.extend(
-        ["default_tools = [", *[f"  {json.dumps(name)}," for name in normalize_tool_names(default_tools)], "]"]
-    )
-    lines.extend([_FRONT_MATTER_DELIMITER, "", instructions.strip(), ""])
-    with _STORE_LOCK:
-        profile_directory.mkdir(parents=True, exist_ok=True)
-        profile_path = profile_directory / PROFILE_FILENAME
-        if profile_path.exists() and not overwrite:
-            raise FileExistsError(f"Profile {profile_name!r} already exists.")
-        temporary_path = profile_path.with_name(f".{profile_path.name}.{os.getpid()}.tmp")
-        try:
-            temporary_path.write_text(
-                "\n".join(lines),
-                encoding="utf-8",
-            )
-            temporary_path.replace(profile_path)
-        finally:
-            try:
-                temporary_path.unlink(missing_ok=True)
-            except OSError as exc:
-                logger.warning("Failed to remove temporary profile file %s: %s", temporary_path, exc)
-        return profile_path

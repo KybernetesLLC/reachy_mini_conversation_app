@@ -340,7 +340,7 @@ async def test_per_turn_changes_never_write_the_front() -> None:
 
 
 def test_nothing_else_sends_his_session_instructions() -> None:
-    """Only the writer sends session instructions; the voice change's session.update carries none."""
+    """Only the writer sends session instructions."""
     src = Path(iw.__file__).parent
     others = []
     for path in sorted(src.rglob("*.py")):
@@ -362,7 +362,7 @@ def test_nothing_else_sends_his_session_instructions() -> None:
                 ):
                     segment = ast.get_source_segment(text, node) or ""
                     others.append((path.name, fn.name, "instructions" in segment))
-    assert others == [("huggingface_realtime.py", "change_voice", False)]
+    assert others == []
 
 
 # --- the tail's text -----------------------------------------------------------------------------

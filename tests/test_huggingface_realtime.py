@@ -6,7 +6,7 @@ import logging
 import contextlib
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, call
+from unittest.mock import AsyncMock, MagicMock
 from collections.abc import Callable, Awaitable
 
 import numpy as np
@@ -324,16 +324,6 @@ async def test_a_result_whose_handling_raises_leaves_the_batch(monkeypatch: Any)
     assert handler._in_flight_tool_calls == set()
 
 
-def test_handler_uses_hf_startup_voice_at_startup(monkeypatch: Any) -> None:
-    """Hugging Face startup should restore persisted HF voices."""
-    handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
-        startup_voice="Aiden",
-    )
-
-    assert handler.get_current_voice() == "Aiden"
-
-
 def test_handler_ignores_unsupported_hf_profile_voice(monkeypatch: Any) -> None:
     """Unsupported profile voices should not be sent to the Hugging Face backend."""
     monkeypatch.setattr(
@@ -610,33 +600,6 @@ async def test_build_realtime_client_deployed_resolves_hf_token(
     assert client_kwargs["base_url"] == "https://hf.example.test/v1"
     assert client_kwargs["websocket_base_url"] == "wss://hf.example.test/v1"
     assert handler._realtime_connect_query == {"session_token": "allocated"}
-
-
-@pytest.mark.asyncio
-async def test_change_voice_updates_live_hf_session_without_restart(
-    monkeypatch: Any,
-) -> None:
-    """Changing Hugging Face voice should update the active session in place."""
-    captured_update: dict[str, Any] = {}
-
-    class FakeSession:
-        async def update(self, **kwargs: Any) -> None:
-            captured_update.update(kwargs)
-
-    class FakeConnection:
-        session = FakeSession()
-
-    handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
-    )
-    handler.connection = FakeConnection()
-
-    result = await handler.change_voice("Serena")
-
-    assert result == "Voice changed to Serena."
-    assert handler.get_current_voice() == "Serena"
-    session = captured_update["session"]
-    assert session["audio"]["output"]["voice"] == "Serena"
 
 
 @pytest.mark.asyncio
@@ -1468,8 +1431,6 @@ async def test_run_session_response_lifecycle_toggles_done_event(
     await handler._run_realtime_session()
 
     assert handler._response_done_event.is_set()
-    handler.deps.movement_manager.set_speaking.assert_any_call(True)
-    handler.deps.movement_manager.set_speaking.assert_any_call(False)
 
 
 @pytest.mark.asyncio
@@ -1478,8 +1439,7 @@ async def test_handler_reopens_a_session_after_shutdown(monkeypatch: Any) -> Non
 
     Session control closes the realtime session and later reopens it without
     rebuilding the handler (a rebuild once meant a second greeting). Nothing
-    upstream exercises shutdown() followed by start_up() on one instance:
-    _shutdown_active_handler's callers always rebuild. This pins it down.
+    upstream exercises shutdown() followed by start_up() on one instance. This pins it down.
     """
     monkeypatch.setattr(
         hf_mod, "get_profile_instructions", lambda: "test"
@@ -3673,7 +3633,7 @@ async def test_the_session_size_line_is_the_one_the_companions_senses_page_parse
     handler._clear_queue = lambda: None
     with caplog.at_level(logging.INFO, logger=hf_mod.logger.name):
         await handler._run_realtime_session()
-    from reachy_companion import context_size
+    from reachy_companion.talk import context_size
 
     line = next(
         r.getMessage()
@@ -6340,7 +6300,6 @@ async def test_a_thoughts_reply_is_reported_noted_and_never_spoken(monkeypatch: 
         ("assistant", "Yes, a big one!", True, None, {"thought": "discord:1"}),
     ]
     assert "thought_done" in reasons and "response_done_silent" not in reasons
-    assert call(True) not in handler.deps.movement_manager.set_speaking.call_args_list
     assert handler._thoughts == {}
 
 

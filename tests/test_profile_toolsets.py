@@ -1,22 +1,18 @@
-"""Tests for instance-local personality tool selections."""
+"""Tests for reading instance-local personality tool selections."""
 
-import threading
+import json
 from pathlib import Path
-from concurrent.futures import ThreadPoolExecutor
 
 import pytest
 
 import reachy_mini_conversation_app.profile_store as profile_store_mod
 from reachy_mini_conversation_app.config import config
-from reachy_mini_conversation_app.profile_store import write_profile
+from profile_files import write_profile
 from reachy_mini_conversation_app.profile_toolsets import (
-    enable_profile_tools,
     read_profile_toolsets,
     read_profile_tool_names,
     get_profile_toolsets_path,
     read_profile_tool_override,
-    write_profile_tool_override,
-    disable_profile_tools_by_prefix,
 )
 
 
@@ -42,101 +38,37 @@ def configured_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
     return instance_path
 
 
-def test_profile_tool_override_round_trip(configured_profiles: Path) -> None:
-    """An explicit override should replace authored defaults."""
+def _write_overrides(instance_path: Path, profiles: dict[str, list[str]]) -> Path:
+    path = get_profile_toolsets_path(instance_path)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"version": 1, "profiles": profiles}), encoding="utf-8")
+    return path
+
+
+def test_a_profile_without_an_override_has_its_authored_tools(configured_profiles: Path) -> None:
+    """With no override file, the authored defaults apply."""
     instance_path = configured_profiles
     assert read_profile_tool_names("guide", instance_path) == ["camera", TOOL_NAME, "other_space__lookup"]
     assert read_profile_tool_override("guide", instance_path) is None
+    assert not get_profile_toolsets_path(instance_path).exists()
 
-    settings_path = write_profile_tool_override(
-        "guide",
-        [" camera ", "# disabled", "", "camera", "other_space__lookup"],
-        instance_path,
-    )
 
-    assert settings_path == get_profile_toolsets_path(instance_path)
+def test_an_override_replaces_the_authored_defaults_and_may_be_empty(configured_profiles: Path) -> None:
+    """An explicit override is normalised; an empty one means no tools."""
+    instance_path = configured_profiles
+    _write_overrides(instance_path, {"guide": [" camera ", "# disabled", "", "camera", "other_space__lookup"]})
     assert read_profile_tool_override("guide", instance_path) == ["camera", "other_space__lookup"]
     assert read_profile_tool_names("guide", instance_path) == ["camera", "other_space__lookup"]
 
-    write_profile_tool_override("guide", [], instance_path)
-
+    _write_overrides(instance_path, {"guide": []})
     assert read_profile_tool_override("guide", instance_path) == []
     assert read_profile_tool_names("guide", instance_path) == []
 
 
 def test_default_profile_uses_canonical_storage_key(configured_profiles: Path) -> None:
-    """An empty runtime selection should use the canonical default override."""
+    """An empty runtime selection reads the canonical default override."""
     instance_path = configured_profiles
+    _write_overrides(instance_path, {"default": ["dance"]})
 
-    write_profile_tool_override(None, ["dance"], instance_path)
-
-    assert read_profile_tool_override("default", instance_path) == ["dance"]
+    assert read_profile_tool_override(None, instance_path) == ["dance"]
     assert read_profile_toolsets(instance_path).profiles == {"default": ["dance"]}
-
-
-def test_enabling_an_authored_default_does_not_create_an_override(configured_profiles: Path) -> None:
-    """Re-enabling an existing default should leave the profile in default mode."""
-    instance_path = configured_profiles
-
-    assert enable_profile_tools("default", ["dance"], instance_path) == []
-    assert read_profile_tool_override("default", instance_path) is None
-    assert not get_profile_toolsets_path(instance_path).exists()
-
-
-def test_enabling_tools_does_not_overwrite_a_concurrent_profile_save(
-    configured_profiles: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A profile save that starts after an enable operation should be applied last."""
-    instance_path = configured_profiles
-    enable_read = threading.Event()
-    release_enable = threading.Event()
-    profile_save_started = threading.Event()
-    original_read = read_profile_tool_names
-
-    def paused_read(profile: str | None, path: str | Path | None) -> list[str]:
-        tool_names = original_read(profile, path)
-        enable_read.set()
-        if not release_enable.wait(timeout=1.0):
-            raise TimeoutError("Timed out waiting to continue tool enable")
-        return tool_names
-
-    def save_profile_tools() -> None:
-        profile_save_started.set()
-        write_profile_tool_override("guide", ["camera"], instance_path)
-
-    monkeypatch.setattr("reachy_mini_conversation_app.profile_toolsets.read_profile_tool_names", paused_read)
-    with ThreadPoolExecutor(max_workers=2) as executor:
-        enable_future = executor.submit(enable_profile_tools, "guide", ["new_space__search"], instance_path)
-        assert enable_read.wait(timeout=1.0)
-        profile_save_future = executor.submit(save_profile_tools)
-        try:
-            assert profile_save_started.wait(timeout=1.0)
-            with pytest.raises(TimeoutError):
-                profile_save_future.result(timeout=0.1)
-        finally:
-            release_enable.set()
-        assert enable_future.result(timeout=1.0) == ["new_space__search"]
-        profile_save_future.result(timeout=1.0)
-
-    assert read_profile_tool_override("guide", instance_path) == ["camera"]
-
-
-def test_disabling_space_tools_preserves_other_tools_for_every_profile(configured_profiles: Path) -> None:
-    """Space removal should create tombstones for matching authored defaults in all profiles."""
-    instance_path = configured_profiles
-
-    disabled = disable_profile_tools_by_prefix(
-        ["default", "guide", "default"],
-        f"{SPACE_ALIAS}__",
-        instance_path,
-    )
-
-    assert disabled == [
-        ("default", [TOOL_NAME]),
-        ("guide", [TOOL_NAME]),
-    ]
-    assert read_profile_tool_names("default", instance_path) == ["dance"]
-    assert read_profile_tool_names("guide", instance_path) == ["camera", "other_space__lookup"]
-    assert read_profile_tool_override("default", instance_path) == ["dance"]
-    assert read_profile_tool_override("guide", instance_path) == ["camera", "other_space__lookup"]

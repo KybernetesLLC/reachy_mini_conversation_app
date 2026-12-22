@@ -1,8 +1,4 @@
-"""Bidirectional local audio stream with optional web settings UI.
-
-If the selected backend is missing its required API key, a settings page is
-served via the Reachy Mini Apps settings server so users can configure it.
-"""
+"""Bidirectional local audio stream."""
 
 import os
 import re
@@ -28,35 +24,15 @@ from reachy_mini.io.jsonrpc import JsonRpcError
 from reachy_mini.apps.jsonrpc_server import JsonRpcServer
 from reachy_mini.media.media_manager import MediaBackend
 from reachy_mini_conversation_app import parts as parts_record
-from reachy_mini_conversation_app import startup, companion, phantom_speech, playback_health
+from reachy_mini_conversation_app import startup, companion, playback_health
 from reachy_mini_conversation_app.moves import BODY_YAW_LOW, BODY_YAW_HIGH
-from reachy_mini_conversation_app.utils import clamp, finite_number, write_text_atomic
+from reachy_mini_conversation_app.utils import clamp, finite_number
 from reachy_mini_conversation_app.config import (
-    HF_BACKEND,
     HF_REALTIME_WS_URL_ENV,
-    HF_LOCAL_CONNECTION_MODE,
-    HF_DEPLOYED_CONNECTION_MODE,
-    HF_REALTIME_CONNECTION_MODE_ENV,
-    get_default_voice,
-    get_hf_session_url,
-    get_available_voices,
-    get_hf_direct_ws_url,
-    build_hf_direct_ws_url,
     has_hf_realtime_target,
-    parse_hf_direct_target,
-    get_hf_connection_selection,
     refresh_runtime_config_from_env,
 )
-from reachy_mini_conversation_app.prompts import get_session_voice
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, frame_rms, audio_to_float32
-from reachy_mini_conversation_app.voice_routes import (
-    build_voice_ops,
-    register_voice_methods,
-)
-from reachy_mini_conversation_app.startup_settings import (
-    read_startup_settings,
-    write_startup_settings,
-)
 from reachy_mini_conversation_app.audio.startup_config import apply_audio_startup_config
 from reachy_mini_conversation_app.conversation_handler import (
     ConversationHandler,
@@ -70,40 +46,15 @@ from gi.repository import Gst  # noqa: E402
 
 try:
     # FastAPI is provided by the Reachy Mini Apps runtime
-    from fastapi import FastAPI, Response
+    from fastapi import FastAPI
     from pydantic import BaseModel
-    from fastapi.responses import FileResponse
-    from starlette.staticfiles import StaticFiles
 except Exception:  # pragma: no cover - only loaded when settings_app is used
     FastAPI = object  # type: ignore
-    FileResponse = object  # type: ignore
-    StaticFiles = object  # type: ignore
     BaseModel = object  # type: ignore
 
 logger = logging.getLogger(__name__)
 
 NOTE_ID = re.compile(r"[A-Za-z0-9_-]{1,32}")  # a companion note id the app uses as an item id
-
-
-def _detach_framework_root_routes(app: "FastAPI") -> None:
-    """Strip framework routes that would shadow the settings UI."""
-    routes = getattr(app, "router", None)
-    routes = getattr(routes, "routes", None) if routes else getattr(app, "routes", None)
-    if routes is None:
-        return
-    survivors = []
-    for route in routes:
-        path = getattr(route, "path", None)
-        is_catch_all = (
-            isinstance(path, str) and path.startswith("/{") and path.endswith(":path}")
-        )
-        if path in ("/", "/static") or is_catch_all:
-            logger.debug(
-                "detaching framework-provided route %r (%s)", path, type(route).__name__
-            )
-            continue
-        survivors.append(route)
-    routes[:] = survivors
 
 
 def _finite_float(value: object, message: str) -> float:
@@ -122,8 +73,8 @@ DANCE_MAX_S = 60.0  # the companion's dances are at most 40 s with a beat's wait
 
 
 # conversation.breathing's limits (the companion's idle.py), with this app's own as the fallback.
-BREATHING_SCALE_RANGE = tuple(companion.value("idle", "BREATHING_SCALE_RANGE", (0.7, 1.3)))
-BREATHING_PITCH_MAX = float(companion.value("idle", "BREATHING_PITCH_MAX", 0.05))
+BREATHING_SCALE_RANGE = tuple(companion.value("mood.idle", "BREATHING_SCALE_RANGE", (0.7, 1.3)))
+BREATHING_PITCH_MAX = float(companion.value("mood.idle", "BREATHING_PITCH_MAX", 0.05))
 
 
 # reachy_mini 1.10.0: yaw_body is capped at 160 degrees (URDF, max_body_yaw).
@@ -161,8 +112,6 @@ LOCAL_PLAYER_BACKEND = (
     or getattr(MediaBackend, "GSTREAMER", None)
     or getattr(MediaBackend, "DEFAULT", None)
 )
-
-HandlerFactory = Callable[[Optional[str]], ConversationHandler]
 
 BACKEND_RETRY_DELAY_SECONDS = 5.0
 # At most this many seconds of recent mic frames are kept while no realtime
@@ -303,21 +252,17 @@ class LocalStream:
         *,
         settings_app: Optional[FastAPI] = None,
         instance_path: Optional[str] = None,
-        handler_factory: HandlerFactory | None = None,
-        startup_voice: Optional[str] = None,
         preroll_clock: Callable[[], float] = time.monotonic,
     ):
         """Initialize the stream with a realtime handler and pipelines.
 
         - ``settings_app``: the Reachy Mini Apps FastAPI to attach settings endpoints.
         - ``instance_path``: directory where per-instance ``.env`` should be stored.
-        - ``handler_factory``: builds a fresh handler for the currently selected backend.
         - ``preroll_clock``: monotonic clock used to timestamp the pre-roll buffer's frames
           (see ``_append_preroll``); injectable so tests can advance time without a real sleep.
         """
         self._robot = robot
         self._stop_event = asyncio.Event()
-        self._restart_requested = asyncio.Event()
         # Session control. The gate decides whether the supervising loop below may
         # open a realtime session at all. It starts set, so an untouched start is
         # upstream's behaviour exactly.
@@ -327,10 +272,9 @@ class LocalStream:
         # parked, so it opens no session and says nothing until asked.
         if not startup.session_on_start():
             self._session_wanted.clear()
-        # While the session is closed on purpose, bump the activity clock this often
-        # so the inactivity timeout does not read a deliberate close as idleness and
-        # stop the app. seconds_since_activity() is session-scoped.
-        self._session_closed_keepalive = 60.0
+        # How often the startup loop, parked with the session closed on purpose, wakes to
+        # look at the stop event.
+        self._parked_wake_seconds = 60.0
         # Set while the startup loop is parked at the gate with no session open.
         # close_session waits for it, because clearing the gate alone does not
         # close a session that is still being established.
@@ -372,12 +316,6 @@ class LocalStream:
         self._dance_waiter: threading.Thread | None = None
         # The unheard-reply trigger: replies pushed, judged against the speaker's monitor.
         self._replies = playback_health.ReplyTracker()
-        # The phantom-speech detector (2026-10-26): speaker sound the app did not push.
-        # A reply pushed but not yet heard may still play late: the app's own sound.
-        self._phantom = phantom_speech.PhantomWatch(
-            pending=lambda now: self._replies.pending(now),
-            play_end=lambda now: self._replies.play_end(now),
-        )
         self._speaker_sink_cache: dict[str, Any] = {}
         # Every play_sound caller is seen from the start (the app tools use it directly),
         # and each sound's playbin is closed at its end: the SDK leaves its stream open.
@@ -405,8 +343,6 @@ class LocalStream:
         # an asyncio.Event cannot be waited on for the cleared state.
         self._session_gate_changed = asyncio.Event()
         self._tasks: List[asyncio.Task[None]] = []
-        self._handler_factory = handler_factory
-        self._voice_override = startup_voice
         self._settings_app: Optional[FastAPI] = settings_app
         self._instance_path: Optional[str] = instance_path
         self._settings_initialized = False
@@ -612,44 +548,6 @@ class LocalStream:
                 "conversation.phase", {"phase": phase, "reason": reason}
             )
 
-    def seconds_since_activity(self) -> float:
-        """Seconds since the live handler last saw conversation activity."""
-        return time.monotonic() - self.handler.last_activity_time
-
-    def _read_env_lines(self, env_path: Path) -> list[str]:
-        """Load env file contents or a template as a list of lines."""
-        inst = env_path.parent
-        try:
-            if env_path.exists():
-                try:
-                    return env_path.read_text(encoding="utf-8").splitlines()
-                except Exception:
-                    return []
-            template_text = None
-            ex = inst / ".env.example"
-            if ex.exists():
-                try:
-                    template_text = ex.read_text(encoding="utf-8")
-                except Exception:
-                    template_text = None
-            if template_text is None:
-                try:
-                    cwd_example = Path.cwd() / ".env.example"
-                    if cwd_example.exists():
-                        template_text = cwd_example.read_text(encoding="utf-8")
-                except Exception:
-                    template_text = None
-            if template_text is None:
-                packaged = Path(__file__).parent / ".env.example"
-                if packaged.exists():
-                    try:
-                        template_text = packaged.read_text(encoding="utf-8")
-                    except Exception:
-                        template_text = None
-            return template_text.splitlines() if template_text else []
-        except Exception:
-            return []
-
     def _backend_connected(self) -> bool:
         """Return whether the active handler currently has a realtime connection."""
         try:
@@ -754,75 +652,23 @@ class LocalStream:
         """Return the active handler's movement manager, if any."""
         return getattr(getattr(self.handler, "deps", None), "movement_manager", None)
 
-    def _can_rebuild_handler(self) -> bool:
-        """Return whether LocalStream can construct handlers for backend changes."""
-        return self._handler_factory is not None
-
-    def _build_handler_for_current_backend(self) -> ConversationHandler:
-        """Create and install a fresh handler for the current runtime backend config."""
-        if self._handler_factory is None:
-            return self.handler
-        handler = self._handler_factory(self._voice_override)
-        self._install_handler(handler)
-        return handler
-
-    async def _shutdown_active_handler(self) -> None:
-        """Best-effort shutdown for the currently active handler."""
-        try:
-            await self.handler.shutdown()
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.debug("Active handler shutdown ignored during restart: %s", e)
-
-    def _mark_restart_requested(self, reason: str) -> None:
-        """Request a backend restart from a synchronous route handler."""
-        logger.info("Backend restart requested: %s", reason)
-        self._set_backend_connection_state("connecting")
-        loop = self._asyncio_loop
-        if loop is not None and loop.is_running():
-            asyncio.run_coroutine_threadsafe(self.request_backend_restart(reason), loop)
-            return
-        self._restart_requested.set()
-
-    async def request_backend_restart(self, reason: str) -> None:
-        """Ask the startup loop to rebuild the backend and stop the current handler."""
-        self._set_backend_connection_state("connecting")
-        self._restart_requested.set()
-        await self._shutdown_active_handler()
-
-    async def _sleep_or_restart_requested(self, delay: float) -> None:
-        """Sleep for a retry interval, waking early on a restart or a session close.
+    async def _sleep_until_gate_changes(self, delay: float) -> None:
+        """Sleep for a retry interval, waking early on a session close.
 
         Waking on the session gate cuts a deliberate close from about 5.3 s to
         about the 0.65 s the connection actually takes, which is what a
-        voice-operated microphone switch needs. It deliberately does NOT set
-        _restart_requested to get there: that path rebuilds the handler, which
-        drops the handler's session state (a rebuilt handler once greeted again).
+        voice-operated microphone switch needs.
         """
-        if self._restart_requested.is_set() or not self._session_wanted.is_set():
+        if not self._session_wanted.is_set():
             return
         self._session_gate_changed.clear()
-        waiters = [
-            asyncio.ensure_future(self._restart_requested.wait()),
-            asyncio.ensure_future(self._session_gate_changed.wait()),
-        ]
         try:
-            done, pending = await asyncio.wait(
-                waiters, timeout=delay, return_when=asyncio.FIRST_COMPLETED
-            )
-        finally:
-            for waiter in waiters:
-                if not waiter.done():
-                    waiter.cancel()
+            await asyncio.wait_for(self._session_gate_changed.wait(), timeout=delay)
+        except asyncio.TimeoutError:
+            pass
 
     async def _await_session_wanted(self) -> None:
-        """Park the startup loop while the realtime session is closed on request.
-
-        Deliberately does not touch _restart_requested. That path rebuilds the
-        handler, which session control exists to avoid (a rebuilt handler once
-        greeted again: the plan 3 defect).
-        """
+        """Park the startup loop while the realtime session is closed on request."""
         if self._session_wanted.is_set():
             return
         self._set_backend_connection_state("session_closed")
@@ -835,13 +681,10 @@ class LocalStream:
                 try:
                     await asyncio.wait_for(
                         self._session_wanted.wait(),
-                        timeout=self._session_closed_keepalive,
+                        timeout=self._parked_wake_seconds,
                     )
                 except asyncio.TimeoutError:
                     pass
-                # Not _mark_activity: that notifies the activity observer, and a keepalive
-                # arriving as conversation.activity would read as the app being busy.
-                self.handler.last_activity_time = time.monotonic()
         finally:
             self._session_parked.clear()
 
@@ -1138,154 +981,6 @@ class LocalStream:
             "session_wanted": wanted,
         }
 
-    def _persist_env_values(self, updates: dict[str, str]) -> None:
-        """Persist non-empty environment values in memory and in the instance `.env`."""
-        normalized_updates = {
-            name: (value or "").strip() for name, value in updates.items()
-        }
-        normalized_updates = {
-            name: value for name, value in normalized_updates.items() if value
-        }
-        if not normalized_updates:
-            return
-
-        for env_name, value in normalized_updates.items():
-            try:
-                os.environ[env_name] = value
-            except Exception:
-                pass
-        refresh_runtime_config_from_env()
-
-        if not self._instance_path:
-            return
-        try:
-            inst = Path(self._instance_path)
-            env_path = inst / ".env"
-            lines = self._read_env_lines(env_path)
-            for env_name, value in normalized_updates.items():
-                replaced = False
-                for i, ln in enumerate(lines):
-                    if ln.strip().startswith(f"{env_name}="):
-                        lines[i] = f"{env_name}={value}"
-                        replaced = True
-                        break
-                if not replaced:
-                    lines.append(f"{env_name}={value}")
-            final_text = "\n".join(lines) + "\n"
-            write_text_atomic(env_path, final_text)
-            logger.info(
-                "Persisted %s to %s", ", ".join(sorted(normalized_updates)), env_path
-            )
-
-            try:
-                from dotenv import load_dotenv
-
-                load_dotenv(dotenv_path=str(env_path))
-            except Exception:
-                pass
-            refresh_runtime_config_from_env()
-        except Exception as e:
-            logger.warning(
-                "Failed to persist %s: %s", ", ".join(sorted(normalized_updates)), e
-            )
-
-    def _remove_persisted_env_values(self, env_names: tuple[str, ...]) -> None:
-        """Remove keys from the instance `.env` without mutating the current runtime."""
-        normalized_names = tuple(
-            sorted({name.strip() for name in env_names if name and name.strip()})
-        )
-        if not normalized_names or not self._instance_path:
-            return
-
-        env_path = Path(self._instance_path) / ".env"
-        if not env_path.exists():
-            return
-
-        try:
-            lines = env_path.read_text(encoding="utf-8").splitlines()
-            filtered_lines = [
-                line
-                for line in lines
-                if not any(
-                    line.strip().startswith(f"{env_name}=")
-                    for env_name in normalized_names
-                )
-            ]
-            if filtered_lines == lines:
-                return
-
-            final_text = "\n".join(filtered_lines)
-            if final_text:
-                final_text += "\n"
-            write_text_atomic(env_path, final_text)
-            logger.info("Removed %s from %s", ", ".join(normalized_names), env_path)
-        except Exception as e:
-            logger.warning("Failed to remove %s: %s", ", ".join(normalized_names), e)
-
-    def _persist_hf_direct_connection(self, host: str, port: int) -> None:
-        """Persist a direct Hugging Face websocket target."""
-        self._persist_env_values(
-            {
-                HF_REALTIME_CONNECTION_MODE_ENV: HF_LOCAL_CONNECTION_MODE,
-                HF_REALTIME_WS_URL_ENV: build_hf_direct_ws_url(host, port),
-            }
-        )
-
-    def _persist_hf_allocator_connection(self) -> None:
-        """Persist the deployed Hugging Face allocator mode."""
-        self._persist_env_values(
-            {HF_REALTIME_CONNECTION_MODE_ENV: HF_DEPLOYED_CONNECTION_MODE}
-        )
-        self._remove_persisted_env_values(("HF_REALTIME_SESSION_URL",))
-
-    async def get_available_voices(self) -> list[str]:
-        """Return the voices available for the Hugging Face backend."""
-        return get_available_voices()
-
-    def get_current_voice(self) -> str:
-        """Return the currently selected voice override or profile voice."""
-        if self._voice_override:
-            return self._voice_override
-        try:
-            return get_session_voice(default=get_default_voice())
-        except Exception as exc:
-            logger.warning("Failed to resolve the current profile voice: %s", exc)
-            return get_default_voice()
-
-    async def change_voice(self, voice: str) -> str:
-        """Change the voice through the active handler without rebuilding the backend."""
-        try:
-            status = await self.handler.change_voice(voice)
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.error("Error changing voice to %r: %s", voice, e)
-            return f"Failed to change voice: {e}"
-
-        try:
-            current_voice = self.handler.get_current_voice()
-            if isinstance(current_voice, str) and current_voice.strip():
-                self._voice_override = current_voice
-        except Exception as e:
-            logger.debug(
-                "Could not sync LocalStream voice override after voice change: %s", e
-            )
-        if self._voice_override:
-            self._persist_voice_override(self._voice_override)
-        return status
-
-    def _persist_voice_override(self, voice: str) -> None:
-        """Persist the chosen voice as the startup voice, keeping the startup profile."""
-        if not self._instance_path:
-            return
-        try:
-            existing = read_startup_settings(self._instance_path)
-            write_startup_settings(
-                self._instance_path, profile=existing.profile, voice=voice
-            )
-        except Exception as e:
-            logger.warning("Failed to persist startup voice: %s", e)
-
     def _start_media_if_wanted(self) -> None:
         """Start the pipelines, unless the app was started deaf.
 
@@ -1344,14 +1039,12 @@ class LocalStream:
             if tick % 2 == 0 and audio is not None:
                 await asyncio.to_thread(self._keep_speaker_watches, audio, self._now())
             self._judge_replies(audio)
-            for event in self._phantom.take():
-                self._run_off_loop(self._phantom.act, event, audio)
 
     def _keep_speaker_watches(self, audio: Any, now: float) -> None:
-        """Keep the speaker monitor and the phantom watch's probes on, in one worker hop.
+        """Keep the speaker monitor on, in one worker hop.
 
-        The speaker sink is looked up once (one MEDIA_LOCK) and handed to both. play_sound
-        is wrapped again if the SDK made its audio object anew.
+        The speaker sink is looked up once (one MEDIA_LOCK). play_sound is wrapped again if
+        the SDK made its audio object anew.
         """
         try:
             playback_health.install_sound_wrap(audio)
@@ -1365,24 +1058,13 @@ class LocalStream:
             logger.warning("Speaker sink lookup failed", exc_info=True)
             return
         try:
-            kept = playback_health.keep_monitor(
-                self._speaker_monitor, audio, now, found=found
-            )
-            # Only "stopped" means the monitor went away; "unavailable" can be a rebuild in
-            # progress (the sink has no device while it is NULL), which must not close an episode.
-            if kept == "stopped":
-                self._phantom.monitor_stopped(now)
+            playback_health.keep_monitor(self._speaker_monitor, audio, now, found=found)
         except Exception:
             logger.warning("Speaker monitor check failed", exc_info=True)
-        try:
-            self._phantom.keep(audio, now, found=found)
-        except Exception:
-            logger.warning("Phantom speech probe check failed", exc_info=True)
 
     def _on_monitor_buffer(self, now: float, seconds: float, speech_s: float) -> None:
-        """Pass a speaker-monitor buffer to the reply tracker and the phantom watch."""
+        """Pass a speaker-monitor buffer to the reply tracker."""
         self._replies.monitored(now, seconds, speech_s)
-        self._phantom.monitored(now, seconds, speech_s)
 
     def _judge_replies(self, audio: Any) -> None:
         """Log the replies judged since the last tick; a rebuild verdict is carried out off the event loop."""
@@ -1428,65 +1110,12 @@ class LocalStream:
         mark(heard_at - push_to_sound_seconds, heard_at)
 
     def _init_settings_ui_if_needed(self) -> None:
-        """Attach minimal settings UI to the settings app.
-
-        Always mounts the UI when a settings_app is provided so that users
-        see a confirmation message even if the API key is already configured.
-        """
+        """Mount the /rpc control surface on the settings app, once."""
         if self._settings_initialized:
             return
         if self._settings_app is None:
             return
         settings_app = self._settings_app
-
-        static_dir = Path(__file__).parent / "static"
-        index_file = static_dir / "index.html"
-        logger.info("Serving settings UI from %s", static_dir)
-
-        # Framework pre-registers GET / and /static; strip them so our routes aren't shadowed.
-        _detach_framework_root_routes(settings_app)
-
-        if hasattr(settings_app, "mount"):
-            try:
-                settings_app.mount(
-                    "/static", StaticFiles(directory=str(static_dir)), name="static"
-                )
-            except Exception:
-                logger.exception("Failed to mount settings UI static assets")
-                raise
-
-        def _status_payload() -> dict[str, object]:
-            hf_session_url = get_hf_session_url()
-            hf_ws_url = get_hf_direct_ws_url()
-            hf_direct_host, hf_direct_port = parse_hf_direct_target(hf_ws_url)
-            hf_connection_selection = get_hf_connection_selection()
-            has_hf_connection = hf_connection_selection.has_target
-            backend_connection = self._backend_connection_status()
-            return {
-                "backend": HF_BACKEND,
-                "has_key": has_hf_connection,
-                "has_hf_session_url": bool(hf_session_url),
-                "has_hf_ws_url": bool(hf_ws_url),
-                "has_hf_connection": has_hf_connection,
-                "hf_connection_mode": hf_connection_selection.mode,
-                "hf_direct_host": hf_direct_host,
-                "hf_direct_port": hf_direct_port,
-                "can_proceed": has_hf_connection,
-                "can_proceed_with_hf": has_hf_connection,
-                "requires_restart": not self._can_rebuild_handler(),
-                "capture": self._capture_on,
-                **backend_connection,
-            }
-
-        # GET / -> index.html
-        @settings_app.get("/")
-        def _root() -> FileResponse:
-            return FileResponse(str(index_file))
-
-        # GET /favicon.ico -> optional, avoid noisy 404s on some browsers
-        @settings_app.get("/favicon.ico")
-        def _favicon() -> Response:
-            return Response(status_code=204)
 
         # ── JSON-RPC control surface (/rpc) ──────────────────────────────
         # The single wire format both the local browser UI and remote WebRTC
@@ -1497,7 +1126,7 @@ class LocalStream:
         # SDK isn't marked py.typed, so mypy sees rpc.method as untyped; safe here.
         @rpc.method("conversation.status")  # type: ignore[untyped-decorator]
         def _rpc_status(_params: dict[str, object]) -> dict[str, object]:
-            return _status_payload()
+            return {"capture": self._capture_on, **self._backend_connection_status()}
 
         @rpc.method("conversation.say")  # type: ignore[untyped-decorator]
         async def _rpc_say(params: dict[str, object]) -> dict[str, object]:
@@ -2002,77 +1631,8 @@ class LocalStream:
             return await self._queue_dance(params)
 
 
-        @rpc.method("backend.config")  # type: ignore[untyped-decorator]
-        def _rpc_backend_config(params: dict[str, object]) -> dict[str, object]:
-            hf_selection = get_hf_connection_selection()
-            hf_mode = str(params.get("hf_mode") or hf_selection.mode).strip().lower()
-            if hf_mode == HF_LOCAL_CONNECTION_MODE:
-                existing_host, existing_port = parse_hf_direct_target(
-                    hf_selection.direct_ws_url
-                )
-                host = str(params.get("hf_host") or "").strip() or existing_host or ""
-                if not host:
-                    raise JsonRpcError(
-                        "Hugging Face host required",
-                        reason="empty_hf_host",
-                        code=-32602,
-                    )
-                if "://" in host or "/" in host or "?" in host or "#" in host:
-                    raise JsonRpcError(
-                        "invalid Hugging Face host",
-                        reason="invalid_hf_host",
-                        code=-32602,
-                    )
-                raw_port = params.get("hf_port")
-                port = (
-                    int(raw_port)
-                    if isinstance(raw_port, (int, float, str))
-                    else (existing_port or 8765)
-                )
-                if port < 1 or port > 65535:
-                    raise JsonRpcError(
-                        "invalid Hugging Face port",
-                        reason="invalid_hf_port",
-                        code=-32602,
-                    )
-                self._persist_hf_direct_connection(host, port)
-            elif hf_mode == HF_DEPLOYED_CONNECTION_MODE:
-                if not bool(get_hf_session_url()):
-                    raise JsonRpcError(
-                        "missing Hugging Face session url",
-                        reason="missing_hf_session_url",
-                        code=-32602,
-                    )
-                self._persist_hf_allocator_connection()
-            else:
-                raise JsonRpcError(
-                    "invalid Hugging Face mode", reason="invalid_hf_mode", code=-32602
-                )
-
-            if self._can_rebuild_handler():
-                self._mark_restart_requested("backend_config_changed")
-                message = "Connection saved. Reconnecting backend."
-            else:
-                message = "Connection saved. Restart Reachy Mini Conversation from the desktop app to apply it."
-            return {"ok": True, "message": message, **_status_payload()}
-
         rpc.mount(settings_app)
         self._rpc = rpc
-
-        try:
-            voice_ops = build_voice_ops(
-                self.handler,
-                lambda: self._asyncio_loop,
-                get_voices=self.get_available_voices,
-                get_current_voice=self.get_current_voice,
-                change_voice=self.change_voice,
-            )
-            # voices.* over JSON-RPC.
-            register_voice_methods(rpc, voice_ops)
-        except Exception:
-            logger.exception(
-                "Failed to register voice methods; the voice picker will be unavailable"
-            )
 
         self._settings_initialized = True
 
@@ -2166,33 +1726,11 @@ class LocalStream:
             await self._await_session_wanted()
             if self._stop_event.is_set():
                 return
-            if self._restart_requested.is_set():
-                await self._shutdown_active_handler()
-                if not self._can_rebuild_handler():
-                    self._restart_requested.clear()
-                    self._set_backend_connection_state("restart_required")
-                    await self._sleep_or_restart_requested(0.5)
-                    continue
-                self._restart_requested.clear()
-                try:
-                    self._build_handler_for_current_backend()
-                except Exception as e:
-                    self._set_backend_connection_state("disconnected", e)
-                    logger.warning(
-                        "Backend handler failed to initialize: %s. Retrying in %.1f seconds.",
-                        e,
-                        self._backend_retry_delay,
-                        exc_info=logger.isEnabledFor(logging.DEBUG),
-                    )
-                    await self._sleep_or_restart_requested(self._backend_retry_delay)
-                    continue
-                continue  # the gate again: a close may have landed during the rebuild
-
             if not has_hf_realtime_target():
                 self._set_backend_connection_state(
                     "waiting_for_config", f"{HF_REALTIME_WS_URL_ENV} is not configured."
                 )
-                await self._sleep_or_restart_requested(0.5)
+                await self._sleep_until_gate_changes(0.5)
                 continue
 
             self._set_backend_connection_state("connecting")
@@ -2204,7 +1742,7 @@ class LocalStream:
             except Exception as e:
                 self._set_backend_connection_state("disconnected", e)
                 logger.warning(
-                    "Backend failed to start: %s. Settings UI remains available; retrying in %.1f seconds.",
+                    "Backend failed to start: %s. retrying in %.1f seconds.",
                     e,
                     self._backend_retry_delay,
                     exc_info=logger.isEnabledFor(logging.DEBUG),
@@ -2213,11 +1751,8 @@ class LocalStream:
                 if self._stop_event.is_set():
                     return
                 self._set_backend_connection_state("disconnected")
-                if self._restart_requested.is_set():
-                    logger.info("Backend stopped for requested restart.")
-                    continue
                 logger.info(
-                    "Backend session ended. Settings UI remains available; retrying in %.1f seconds.",
+                    "Backend session ended. retrying in %.1f seconds.",
                     self._backend_retry_delay,
                 )
             finally:
@@ -2236,14 +1771,13 @@ class LocalStream:
                     # by then); the fix only when it did not.
                     self._preroll_flush_pending = False
 
-            await self._sleep_or_restart_requested(self._backend_retry_delay)
+            await self._sleep_until_gate_changes(self._backend_retry_delay)
 
     def launch(self) -> None:
         """Start the recorder/player and run the async processing loops.
 
-        If the selected backend is missing its required key, expose a tiny
-        settings UI via the Reachy Mini settings server to collect it before
-        starting streams.
+        Without a Hugging Face target in the environment (the instance .env included) it logs
+        the missing setting and returns.
         """
         self._stop_event.clear()
 
@@ -2259,35 +1793,18 @@ class LocalStream:
             except Exception:
                 pass  # Instance .env loading is optional; continue with defaults
 
-        # Always expose settings UI if a settings app is available
-        # (do this AFTER loading the instance .env so status endpoint sees the right value)
+        # The /rpc control surface mounts on the settings app, after the instance .env is loaded.
         self._init_settings_ui_if_needed()
 
-        # If the Hugging Face target is still missing -> wait until provided via the settings UI
         if not has_hf_realtime_target():
             self._set_backend_connection_state(
                 "waiting_for_config", f"{HF_REALTIME_WS_URL_ENV} is not configured."
             )
-            if self._settings_app is None:
-                logger.error(
-                    "%s not found. Set it in the app .env before starting the Hugging Face backend.",
-                    HF_REALTIME_WS_URL_ENV,
-                )
-                return
-            logger.warning(
-                "%s not found. Open the app settings page to configure it.",
+            logger.error(
+                "%s not found. Set it in the app .env before starting the Hugging Face backend.",
                 HF_REALTIME_WS_URL_ENV,
             )
-            # Poll until a target becomes available (set via the settings UI)
-            try:
-                while not self._stop_event.is_set() and not has_hf_realtime_target():
-                    time.sleep(0.2)
-            except KeyboardInterrupt:
-                logger.info("Interrupted while waiting for Hugging Face configuration.")
-                return
-            if self._stop_event.is_set():
-                return
-            self._set_backend_connection_state("not_started")
+            return
 
         # Start media after key is set/available
         self._start_media_if_wanted()
@@ -2697,9 +2214,7 @@ class LocalStream:
                 seconds, speech = playback_health.loud_seconds(
                     audio_frame, int(handler_output[0] or 0)
                 )
-                # First: the speech-sink probe comes off before the reply can reach the sink.
                 now = self._now()
-                self._phantom.pushed(now)
                 self._robot.media.push_audio_sample(audio_frame)
                 self._replies.pushed(now, seconds, speech)
                 self._emit_level("assistant", audio_frame)

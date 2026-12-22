@@ -217,11 +217,6 @@ def _playing(pipeline: Any) -> bool:
         return False
 
 
-def restart_speaker_clock(audio: Any) -> bool:
-    """Restart the speaker's clock after its sink went through NULL; nothing to do on the microphone's clock."""
-    return False
-
-
 # Settings in seconds, as (environment variable, default); 0 turns each off.
 Setting = tuple[str, float]
 # The idle refresh (2026-10-18, 18:40): after 75 minutes with nothing played, the first
@@ -345,20 +340,7 @@ class RebuildGovernor:
                 REBUILD_WINDOW_S,
             )
             ok = rebuild_sink(sink)
-            try:
-                restarted = restart_speaker_clock(audio)
-            except Exception:
-                logger.warning(
-                    "Could not restart the speaker's clock after the rebuild",
-                    exc_info=True,
-                )
-                restarted = False
-            logger.info(
-                "Speaker stream rebuilt (trigger: %s): sink back=%s%s",
-                trigger,
-                ok,
-                ", primed" if restarted else "",
-            )
+            logger.info("Speaker stream rebuilt (trigger: %s): sink back=%s", trigger, ok)
             return bool(ok)
 
 
@@ -475,13 +457,9 @@ def act_on_capture(
     """Carry out a CaptureWatch verdict, off the event loop: report a stall, or rebuild after a gap."""
     if verdict.action == "stalled":
         logger.warning(
-            "Capture stalled: %s; restarting the speaker's clock in case it stopped",
+            "Capture stalled: %s",
             verdict.cause,
         )
-        try:
-            restart_speaker_clock(audio)
-        except Exception:
-            logger.warning("Could not restart the speaker's clock", exc_info=True)
     elif verdict.action == "rebuild":
         (governor or GOVERNOR).rebuild(audio, "capture gap", verdict.cause)
 
@@ -622,8 +600,6 @@ class ReplyTracker:
             None  # when the last heard reply has played out
         )
         self._heard_at: float | None = None  # when the last heard reply was first heard
-        # when the audio pushed so far plays out if it starts at its push: no lag (burst pushes chain)
-        self._pushed_end: float | None = None
         self.unheard_in_a_row = 0
         self.armed = False
         self.last_pushed_at: float | None = None
@@ -632,7 +608,6 @@ class ReplyTracker:
         """Note audio pushed to the speaker at ``now``."""
         with self._lock:
             self.last_pushed_at = now
-            self._pushed_end = max(self._pushed_end or now, now) + seconds
             current = self._replies[-1] if self._replies else None
             if (
                 current is None
@@ -693,8 +668,6 @@ class ReplyTracker:
                 if reply["lag"] == "pending":
                     reply["lag"] = "none"
             self._before = None
-            if self._pushed_end is not None:
-                self._pushed_end = min(self._pushed_end, now)
             if (
                 self._heard_until is not None
             ):  # the heard reply's queued rest was dropped too
@@ -775,8 +748,7 @@ class ReplyTracker:
         """Return whether a pushed reply may still be playing: unheard yet, or heard and not over.
 
         A reply may play up to LAG_WINDOW_S late (the robot's 65 s lag), and once heard it
-        plays for as long as was pushed. The phantom-speech detector counts both as the
-        app's own sound: a late reply is never a phantom, its start or its tail.
+        plays for as long as was pushed. Both count as the app's own sound.
         """
         with self._lock:
             self._expire(now)  # first, so a rebuild has cut the heard reply short
@@ -787,20 +759,6 @@ class ReplyTracker:
                     if reply["speech"] >= MIN_SPEECH_S:
                         return True
             return False
-
-    def play_end(self, now: float) -> float | None:
-        """Return when the audio pushed so far plays out, or None with nothing pushed.
-
-        The later of the zero-lag end of the pushes and the heard reply's end, which carries the
-        measured lag. The detector's quiet test already covers a late reply through pending(),
-        which holds not-quiet until REPLY_TAIL_S past the heard end; this term is the same
-        decision because REPLY_TAIL_S and PHANTOM_QUIET_S are both 3.0, so the two are coupled:
-        change one and the other must follow. The phantom detector reads it under its lock.
-        """
-        with self._lock:
-            self._expire(now)  # first, so a rebuild has cut the heard reply short
-            ends = [t for t in (self._pushed_end, self._heard_until) if t is not None]
-            return max(ends) if ends else None
 
     def last_lag(self) -> tuple[float, float] | None:
         """Return (seconds, measured at) of the last measured reply lag, or None."""
@@ -1032,9 +990,7 @@ SOUND_END_SLACK_S = 0.25
 # A caller may wait on it: every caller runs off the asyncio loop. conversation.sound uses
 # asyncio.to_thread, the app tools use asyncio.to_thread (companion_express and
 # companion_music), and the SDK's play_move runs its own loop in its caller's thread; the
-# app does not call play_move. The SDK's goto_sleep plays a sound from the go_to_sleep
-# tool's asyncio.to_thread and from main's inactivity-timeout thread, and its wake_up
-# from main's startup, before the wrap. Closing never waits for this lock: the reaper
+# app does not call play_move. The SDK's wake_up plays from main's startup, before the wrap. Closing never waits for this lock: the reaper
 # sets each sound's own playbin to NULL, and the sweep only tries the lock, skipping a
 # round while a play_sound holds it, so the SDK's NULL of a replaced sound is never taken
 # for a close outside the wrap.
@@ -1074,7 +1030,7 @@ class _Sound:
 class SoundActivity:
     """Which play_sound sounds are open, and when the last one closed.
 
-    The phantom-speech detector and the idle rebuild read it: a sound is the app's own.
+    The idle rebuild reads it: a sound is the app's own.
     """
 
     def __init__(self, clock: Callable[[], float] = time.monotonic) -> None:

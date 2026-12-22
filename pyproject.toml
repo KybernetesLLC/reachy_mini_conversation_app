@@ -61,7 +61,6 @@ where = ["src"]
 
 [tool.setuptools.package-data]
 reachy_mini_conversation_app = [
-  "static/**/*",
   ".env.example",
 ]
 reachy_talk_data = [

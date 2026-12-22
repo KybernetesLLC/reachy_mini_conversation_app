@@ -59,7 +59,7 @@ def frame_rms(samples: NDArray[np.generic]) -> float | None:
     """Return the RMS of an array of samples (any shape: every element counts), or None for none. Pure.
 
     Floats are taken as they are; int16 samples count as full scale 32768. The one RMS of the app:
-    the speaker monitor, the phantom detector's pad probe and the console's level and health
+    the speaker monitor and the console's level and health
     readings all use it.
     """
     if samples.size == 0:

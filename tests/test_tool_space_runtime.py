@@ -10,13 +10,8 @@ import pytest
 import reachy_mini_conversation_app.config as config_mod
 import reachy_mini_conversation_app.tool_spaces as tool_spaces_mod
 from reachy_mini_conversation_app.mcp_client import McpToolTimeoutError, McpToolInvocationError
-from reachy_mini_conversation_app.tool_spaces import (
-    InstalledToolSpace,
-    InstalledToolSpaceTool,
-    InstalledToolSpacesManifest,
-    write_installed_tool_spaces,
-)
-from reachy_mini_conversation_app.profile_store import write_profile
+from reachy_mini_conversation_app.tool_spaces import InstalledToolSpace, InstalledToolSpaceTool
+from profile_files import write_profile
 
 
 SEARCH_SPACE_SLUG = "example/search-tool"
@@ -100,10 +95,7 @@ async def test_initialize_tools_loads_enabled_installed_remote_tools_and_dispatc
 
     monkeypatch.setattr(tool_spaces_mod, "build_remote_client", _build_remote_client)
 
-    write_installed_tool_spaces(
-        None,
-        InstalledToolSpacesManifest(spaces=[_installed_search_space()]),
-    )
+    monkeypatch.setattr(tool_spaces_mod, "bundled_tool_spaces", lambda: [_installed_search_space()])
 
     core_tools_mod = _reload_core_tools()
     core_tools_mod.initialize_tools()
@@ -127,12 +119,12 @@ async def test_initialize_tools_loads_enabled_installed_remote_tools_and_dispatc
     client.call_tool.assert_awaited_once_with(SEARCH_CLIENT_TOOL_ID, {"query": "hello"})
 
 
-def test_initialize_tools_warns_when_enabled_tool_missing_from_manifest(
+def test_initialize_tools_warns_when_enabled_tool_missing_from_the_bundled_tools(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
-    """A tool enabled in the profile but absent from the cached manifest is skipped with a warning."""
+    """A tool enabled in the profile but absent from the bundled tools is skipped with a warning."""
     monkeypatch.chdir(tmp_path)
     external_profiles_root = tmp_path / "external_profiles"
     profile_dir = external_profiles_root / "remote_profile"
@@ -143,18 +135,10 @@ def test_initialize_tools_warns_when_enabled_tool_missing_from_manifest(
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
 
-    write_installed_tool_spaces(
-        None,
-        InstalledToolSpacesManifest(
-            spaces=[
-                InstalledToolSpace(
-                    slug=SEARCH_SPACE_SLUG,
-                    alias=SEARCH_ALIAS,
-                    mcp_url=SEARCH_MCP_URL,
-                    private=False,
-                ),
-            ]
-        ),
+    monkeypatch.setattr(
+        tool_spaces_mod,
+        "bundled_tool_spaces",
+        lambda: [InstalledToolSpace(slug=SEARCH_SPACE_SLUG, alias=SEARCH_ALIAS, mcp_url=SEARCH_MCP_URL, private=False)],
     )
 
     core_tools_mod = _reload_core_tools()
@@ -218,7 +202,7 @@ async def test_remote_tool_retries_once_after_transport_failure(
         },
     ]
     monkeypatch.setattr(tool_spaces_mod, "build_remote_client", lambda *a, **k: client)
-    write_installed_tool_spaces(None, InstalledToolSpacesManifest(spaces=[_installed_search_space()]))
+    monkeypatch.setattr(tool_spaces_mod, "bundled_tool_spaces", lambda: [_installed_search_space()])
 
     core_tools_mod = _reload_core_tools()
     monkeypatch.setattr(core_tools_mod, "_REMOTE_TOOL_RETRY_DELAY_S", 0.0)
@@ -246,7 +230,7 @@ async def test_remote_tool_does_not_retry_timeout(
     client = AsyncMock()
     client.call_tool.side_effect = McpToolTimeoutError("slow tool")
     monkeypatch.setattr(tool_spaces_mod, "build_remote_client", lambda *a, **k: client)
-    write_installed_tool_spaces(None, InstalledToolSpacesManifest(spaces=[_installed_search_space()]))
+    monkeypatch.setattr(tool_spaces_mod, "bundled_tool_spaces", lambda: [_installed_search_space()])
 
     core_tools_mod = _reload_core_tools()
     core_tools_mod.initialize_tools()
@@ -259,3 +243,11 @@ async def test_remote_tool_does_not_retry_timeout(
 
     assert "error" in result
     assert client.call_tool.await_count == 1
+
+
+def test_the_bundled_pollen_spaces_carry_their_tools() -> None:
+    """The search, time and weather Spaces come with their tools, with no network call."""
+    spaces = {space.slug: space for space in tool_spaces_mod.bundled_tool_spaces()}
+    assert set(spaces) == set(tool_spaces_mod.PREINSTALLED_TOOL_SPACE_SPECS)
+    time_tools = spaces["pollen-robotics/reachy-mini-time-tool"].tools
+    assert [tool.local_name for tool in time_tools] == ["pollen_robotics_reachy_mini_time_tool__get_time"]

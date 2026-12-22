@@ -1,6 +1,6 @@
 """Tests for the camera tool: since the companion's unit 62b, a grab request to the companion.
 
-The companion's request writer (reachy_companion.grab_request) is replaced by a fake here: these
+The companion's request writer (reachy_companion.body.grab_request) is replaced by a fake here: these
 are the tool's side of the seam. The companion's own tests run the request's lifecycle.
 """
 
@@ -49,7 +49,7 @@ class FakeCompanion:
 
     def function(self, module: str, name: str) -> Any:
         """Return the fake's function by name."""
-        assert module == "grab_request"
+        assert module == "body.grab_request"
         return getattr(self, name)
 
 

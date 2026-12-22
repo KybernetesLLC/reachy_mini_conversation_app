@@ -10,7 +10,6 @@ import numpy as np
 import pytest
 
 from reachy_mini.utils import create_head_pose
-from reachy_mini.utils.interpolation import compose_world_offset
 from reachy_mini_conversation_app import companion
 from reachy_mini_conversation_app.moves import (
     HoldPoseMove,
@@ -20,7 +19,7 @@ from reachy_mini_conversation_app.moves import (
     LoopFrequencyStats,
     clone_full_body_pose,
 )
-from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove, EmotionQueueMove
+from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
 
 
 class _FakeMove:
@@ -63,35 +62,6 @@ def test_stop_can_skip_neutral_reset(monkeypatch: pytest.MonkeyPatch) -> None:
 
     assert manager._thread is None
     robot.goto_target.assert_not_called()
-
-
-def test_speaking_anchor_composes_emotions_and_holds_dances_from_neutral() -> None:
-    """While speaking: hold the anchor, compose emotions onto it, play dances from neutral."""
-    robot = MagicMock()
-    manager = MovementManager(robot)
-    anchor = create_head_pose(0, 0, 0, 0, 0, 20, degrees=True)
-    manager._track_anchor = anchor
-
-    # No move: the head holds the captured look-at anchor.
-    manager.state.current_move = None
-    head, _, _ = manager._get_primary_pose(manager._now())
-    assert np.allclose(head, anchor)
-
-    # Emotion: composed onto the anchor exactly like the daemon wobble.
-    emotion_head = create_head_pose(0, 0, 0, 0, 0, 15, degrees=True)
-    recorded = MagicMock()
-    recorded.get.return_value = _FakeMove(emotion_head)
-    manager.state.current_move = EmotionQueueMove("happy", recorded)
-    manager.state.move_start_time = manager._now()
-    head, _, _ = manager._get_primary_pose(manager._now())
-    assert np.allclose(head, compose_world_offset(anchor, emotion_head))
-
-    # Any other move (e.g. a dance) plays from its own neutral base, ignoring the anchor.
-    dance_head = create_head_pose(0, 0, 0, 0, 25, 0, degrees=True)
-    manager.state.current_move = _FakeMove(dance_head)
-    manager.state.move_start_time = manager._now()
-    head, _, _ = manager._get_primary_pose(manager._now())
-    assert np.allclose(head, dance_head)
 
 
 def test_clone_full_body_pose_is_a_deep_copy() -> None:
@@ -1174,8 +1144,9 @@ def test_the_body_limits_follow_the_companions_facing_settings(tmp_path: Path) -
 
     (tmp_path / "app_tools").mkdir()
     package = tmp_path / "src" / "reachy_companion"
-    package.mkdir(parents=True)
+    (package / "perception").mkdir(parents=True)
     (package / "__init__.py").write_text("")
+    (package / "perception" / "__init__.py").write_text("")
 
     def limits(left: float | None, right: float | None) -> tuple[float, float]:
         env = {k: v for k, v in os.environ.items() if k != companion.TOOLS_ENV} | {"PYTHONDONTWRITEBYTECODE": "1"}
@@ -1183,7 +1154,7 @@ def test_the_body_limits_follow_the_companions_facing_settings(tmp_path: Path) -
         src = str(Path(companion.__file__).resolve().parents[1])
         env["PYTHONPATH"] = os.pathsep.join([src, *([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])])
         if left is not None:
-            (package / "facing.py").write_text(f"TURN_LEFT_DEG = {left!r}\nTURN_RIGHT_DEG = {right!r}\n")
+            (package / "perception" / "facing.py").write_text(f"TURN_LEFT_DEG = {left!r}\nTURN_RIGHT_DEG = {right!r}\n")
             env[companion.TOOLS_ENV] = str(tmp_path / "app_tools")
         code = "from reachy_mini_conversation_app import moves; print(moves.BODY_YAW_LOW, moves.BODY_YAW_HIGH)"
         out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)

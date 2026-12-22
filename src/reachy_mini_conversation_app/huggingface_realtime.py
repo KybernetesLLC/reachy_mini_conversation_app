@@ -344,7 +344,7 @@ def session_size(session: Any) -> str:
     instructions = str(session.get("instructions") or "")
     tools = list(session.get("tools") or [])
     tools_chars = len(json.dumps(tools, default=str))
-    chars_per_token = companion.value("context_size", "CHARS_PER_TOKEN", 4)
+    chars_per_token = companion.value("talk.context_size", "CHARS_PER_TOKEN", 4)
     return (
         f"instructions {len(instructions)} chars, {len(tools)} tools {tools_chars} chars, "
         f"~{(len(instructions) + tools_chars) // chars_per_token} tokens"
@@ -493,7 +493,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self,
         deps: ToolDependencies,
         instance_path: Optional[str] = None,
-        startup_voice: Optional[str] = None,
     ):
         """Initialize the handler."""
         super().__init__()
@@ -507,7 +506,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         ) = asyncio.Queue()
 
         self.instance_path = instance_path
-        self._voice_override: str | None = self._normalize_startup_voice(startup_voice)
         self._realtime_connect_query: dict[str, str] = {}
         self._prune = talk_prune.TalkPrune()
         # The only sender of his instructions. The parts it composes are the console's record
@@ -666,10 +664,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             sanitized["image_attached"] = True
             return sanitized
         return tool_result
-
-    def _normalize_startup_voice(self, voice: str | None) -> str | None:
-        """Return a valid persisted startup voice, or None."""
-        return self._resolve_backend_voice(voice, source="persisted startup voice")
 
     async def _wait_for_response_done_before_tool_result(
         self, response_id: str | None = None
@@ -888,38 +882,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             except asyncio.CancelledError:
                 pass
 
-    async def change_voice(self, voice: str) -> str:
-        """Change only the voice, updating the active session when possible."""
-        default_voice = get_default_voice()
-        resolved_voice = (
-            self._resolve_backend_voice(
-                voice, source="requested voice", fallback=default_voice
-            )
-            or default_voice
-        )
-        self._voice_override = resolved_voice
-        if self.connection is not None:
-            try:
-                await self.connection.session.update(
-                    session=RealtimeSessionCreateRequestParam(
-                        type="realtime",
-                        audio=RealtimeAudioConfigParam(
-                            output=RealtimeAudioConfigOutputParam(
-                                voice=resolved_voice,
-                            ),
-                        ),
-                    ),
-                )
-                return f"Voice changed to {resolved_voice}."
-            except Exception as e:
-                logger.warning("Failed to update live session for voice change: %s", e)
-                return "Voice change failed. Will take effect on next connection."
-        return "Voice changed. Will take effect on next connection."
-
     def get_current_voice(self) -> str:
         """Return the voice currently selected for this handler."""
         default_voice = get_default_voice()
-        voice = self._voice_override or get_session_voice(default=default_voice)
+        voice = get_session_voice(default=default_voice)
         return (
             self._resolve_backend_voice(
                 voice, source="session voice", fallback=default_voice
@@ -2684,7 +2650,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         )
 
                     if event.type == "response.output_audio.done":
-                        self.deps.movement_manager.set_speaking(False)
                         logger.debug("response completed")
 
                     if event.type == "response.output_text.delta":
@@ -2716,8 +2681,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._out_text = ""
                         thought = _companion_tag(event) == THOUGHT_TAG
                         self._mark_activity("response_created")
-                        if not thought:  # written, never spoken: the head stays still
-                            self.deps.movement_manager.set_speaking(True)
                         if (
                             not thought
                             and self._turn_user_done_at is not None
@@ -2747,8 +2710,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         if thought:  # its note, too, goes before a sender can wake
                             await self._thought_done(event)
                         # Doesn't mean the audio is done playing
-                        # Resume tracking for responses that emit no audio (text-only / tool-only).
-                        self.deps.movement_manager.set_speaking(False)
                         if _band_tag(event) is None:
                             # Rule 2: the done write goes before the done event, so the next
                             # create cannot go ahead of it. The nudge's done is a reply's done.
@@ -3149,10 +3110,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self.output_queue.get_nowait()
             except asyncio.QueueEmpty:
                 break
-
-    async def get_available_voices(self) -> list[str]:
-        """Return the available Hugging Face voices."""
-        return get_available_voices()
 
     async def _build_realtime_client(self) -> AsyncOpenAI:
         """Build the Hugging Face OpenAI-compatible realtime client."""

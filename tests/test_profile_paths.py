@@ -7,28 +7,16 @@ import reachy_mini_conversation_app.config as config_mod
 import reachy_mini_conversation_app.prompts as prompts_mod
 import reachy_mini_conversation_app.profile_store as profile_store_mod
 from reachy_mini_conversation_app.config import DEFAULT_PROFILES_DIRECTORY, config
-from reachy_mini_conversation_app.profile_store import write_profile, read_profile_from_directory
+from profile_files import write_profile
+from reachy_mini_conversation_app.profile_store import read_profile_from_directory
 
 
 def test_profile_name_resolves_directly_to_storage_dir() -> None:
-    """Built-in profile names should map directly to their on-disk directory."""
-    profile_dir = config.resolve_profile_dir("mad_scientist_assistant")
+    """The built-in profile's name maps directly to its on-disk directory."""
+    profile_dir = config.resolve_profile_dir("default")
 
-    assert profile_dir.name == "mad_scientist_assistant"
+    assert profile_dir.name == "default"
     assert (profile_dir / "profile.md").is_file()
-
-
-def test_prompts_load_from_compact_builtin_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Prompt loading should read compact built-in profile instructions directly."""
-    monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", "mad_scientist_assistant")
-    monkeypatch.setattr(config, "PROFILES_DIRECTORY", DEFAULT_PROFILES_DIRECTORY)
-
-    expected = read_profile_from_directory(
-        "mad_scientist_assistant",
-        DEFAULT_PROFILES_DIRECTORY / "mad_scientist_assistant",
-    ).instructions
-
-    assert prompts_mod.get_profile_instructions() == expected
 
 
 def test_default_session_instructions_load_from_default_profile(
