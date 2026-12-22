@@ -13,7 +13,7 @@ logger = logging.getLogger(__name__)
 
 # Companion unit 62b (its ticket 62, the owner's ticket 48 Q5): the app no longer grabs. The camera
 # tool and the glance ask the companion's supervisor for a picture through its request queue
-# (reachy_companion.grab_request): it takes the camera under the same lock as its own moves and
+# (reachy_companion.body.grab_request): it takes the camera under the same lock as its own moves and
 # looks, reads his pose just before the pull, and its Eyes cuts the region, encodes the picture as
 # the model gets it (1056 px, quality 80: model_image.MODEL_IMAGE) and keeps it (the camera tool's,
 # 24 h) or writes a scratch file (a glance's). The app reads the file and fits it for the model.
@@ -79,11 +79,11 @@ async def fresh_jpeg(
     `purpose` is "camera" (the tool: canceled when its turn ends, its picture kept by the
     companion) or "glance". A dark frame in a lit room is asked for once more, then refused.
     """
-    ask = companion.function("grab_request", "ask")
+    ask = companion.function("body.grab_request", "ask")
     if ask is None:
         return None, None, "no camera", {}
     answer: Dict[str, Any] = {}
-    wait_s = companion.value("grab_request", "WAIT_SECONDS", 8.0)
+    wait_s = companion.value("body.grab_request", "WAIT_SECONDS", 8.0)
     deadline = time.monotonic() + wait_s  # one deadline for both asks: the retry fits inside it
     for _ in range(2):
         left = deadline - time.monotonic()
@@ -111,7 +111,7 @@ async def fresh_jpeg(
 
 def cancel_grabs(why: str) -> int:
     """Cancel the camera tool's grabs still waiting, as the turn ended (the glance's are not); return how many."""
-    cancel_all = companion.function("grab_request", "cancel_all")
+    cancel_all = companion.function("body.grab_request", "cancel_all")
     return 0 if cancel_all is None else cancel_all(why)
 
 

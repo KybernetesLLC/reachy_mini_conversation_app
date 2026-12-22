@@ -3673,7 +3673,7 @@ async def test_the_session_size_line_is_the_one_the_companions_senses_page_parse
     handler._clear_queue = lambda: None
     with caplog.at_level(logging.INFO, logger=hf_mod.logger.name):
         await handler._run_realtime_session()
-    from reachy_companion import context_size
+    from reachy_companion.talk import context_size
 
     line = next(
         r.getMessage()

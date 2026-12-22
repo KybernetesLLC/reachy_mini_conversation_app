@@ -344,7 +344,7 @@ def session_size(session: Any) -> str:
     instructions = str(session.get("instructions") or "")
     tools = list(session.get("tools") or [])
     tools_chars = len(json.dumps(tools, default=str))
-    chars_per_token = companion.value("context_size", "CHARS_PER_TOKEN", 4)
+    chars_per_token = companion.value("talk.context_size", "CHARS_PER_TOKEN", 4)
     return (
         f"instructions {len(instructions)} chars, {len(tools)} tools {tools_chars} chars, "
         f"~{(len(instructions) + tools_chars) // chars_per_token} tokens"

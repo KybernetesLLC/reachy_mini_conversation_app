@@ -64,16 +64,16 @@ FullBodyPose = Tuple[NDArray[np.float32], Tuple[float, float], float]  # (head_p
 
 # The body's turn limits, from the companion's facing.py (this app's own as the fallback): the
 # defaults of the two commanded limits, the range a setting may take, and the turn speed.
-TURN_LEFT_DEFAULT_DEG = float(companion.value("facing", "TURN_LEFT_DEFAULT_DEG", 106.0))
-TURN_RIGHT_DEFAULT_DEG = float(companion.value("facing", "TURN_RIGHT_DEFAULT_DEG", 115.0))
-TURN_RANGE_DEG = tuple(companion.value("facing", "TURN_RANGE_DEG", (10.0, 160.0)))
-TURN_SPEED = float(companion.value("facing", "TURN_SPEED", math.radians(20.0)))
+TURN_LEFT_DEFAULT_DEG = float(companion.value("perception.facing", "TURN_LEFT_DEFAULT_DEG", 106.0))
+TURN_RIGHT_DEFAULT_DEG = float(companion.value("perception.facing", "TURN_RIGHT_DEFAULT_DEG", 115.0))
+TURN_RANGE_DEG = tuple(companion.value("perception.facing", "TURN_RANGE_DEG", (10.0, 160.0)))
+TURN_SPEED = float(companion.value("perception.facing", "TURN_SPEED", math.radians(20.0)))
 
 
 def _body_limit(name: str, default: float) -> float:
     """A commanded body limit in degrees, from the companion's facing.py (its settings, ``[facing]``) or
     the default when the companion is not there; outside the range, the default (with one warning)."""
-    value = float(companion.value("facing", name, default))
+    value = float(companion.value("perception.facing", name, default))
     if not TURN_RANGE_DEG[0] <= value <= TURN_RANGE_DEG[1]:
         logger.warning("facing.%s=%s is not %.0f to %.0f degrees; using %s", name, value, *TURN_RANGE_DEG, default)
         return default

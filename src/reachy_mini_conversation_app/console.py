@@ -122,8 +122,8 @@ DANCE_MAX_S = 60.0  # the companion's dances are at most 40 s with a beat's wait
 
 
 # conversation.breathing's limits (the companion's idle.py), with this app's own as the fallback.
-BREATHING_SCALE_RANGE = tuple(companion.value("idle", "BREATHING_SCALE_RANGE", (0.7, 1.3)))
-BREATHING_PITCH_MAX = float(companion.value("idle", "BREATHING_PITCH_MAX", 0.05))
+BREATHING_SCALE_RANGE = tuple(companion.value("mood.idle", "BREATHING_SCALE_RANGE", (0.7, 1.3)))
+BREATHING_PITCH_MAX = float(companion.value("mood.idle", "BREATHING_PITCH_MAX", 0.05))
 
 
 # reachy_mini 1.10.0: yaw_body is capped at 160 degrees (URDF, max_body_yaw).

@@ -26,7 +26,7 @@ os.environ.pop("REACHY_COMPANION_WIRE_LOG", None)
 
 # The companion's read functions (companion ticket 33). The fork's .venv cannot import the
 # companion: a test that needs it names a companion checkout in REACHY_COMPANION_CHECKOUT, and is
-# skipped without one (or with one older than ticket 33). Every other test runs on the app's own reads.
+# skipped without one, and fails with one that lacks today's module names. Every other test runs on the app's own reads.
 COMPANION_ENV = "REACHY_COMPANION_CHECKOUT"
 
 
@@ -41,8 +41,10 @@ def companion_on(monkeypatch: pytest.MonkeyPatch):
     from reachy_mini_conversation_app import companion
 
     checkout = os.environ.get(COMPANION_ENV, "").strip()
-    if not checkout or not (Path(checkout) / "src" / "reachy_companion" / "luma.py").exists():
-        pytest.skip(f"{COMPANION_ENV} names no companion checkout with ticket 33's reads")
+    if not checkout:
+        pytest.skip(f"{COMPANION_ENV} names no companion checkout")
+    if not (Path(checkout) / "src" / "reachy_companion" / "base" / "data_paths.py").exists():
+        pytest.fail(f"{COMPANION_ENV} names a checkout that lacks reachy_companion/base/data_paths.py (today's names)")
     # The companion's own dependencies are this venv's dev dependencies (pyproject.toml): a missing one
     # fails here, loudly, not as the app's defaults under a read that caches None (companion ticket 218).
     import msgspec  # noqa: F401  (the settings module's)

@@ -24,7 +24,7 @@ def clamp(x: float, lo: float, hi: float) -> float:
     """
     global _clamp
     if _clamp is None:
-        _clamp = companion.value("numeric", "clamp", lambda v, low, high: max(low, min(high, v)))
+        _clamp = companion.value("base.numeric", "clamp", lambda v, low, high: max(low, min(high, v)))
     return _clamp(x, lo, hi)
 
 
@@ -76,7 +76,7 @@ def env_flag(name: str, off: str) -> bool:
 def write_text_atomic(path: Path, text: str) -> None:
     """Write ``text`` as UTF-8, whole or not at all, keeping the file's mode (the companion's
     jsonfile.write_bytes_atomic); a plain write when the companion has none."""
-    write = companion.value("jsonfile", "write_bytes_atomic", None)
+    write = companion.value("base.jsonfile", "write_bytes_atomic", None)
     if write is None:
         path.write_text(text, encoding="utf-8")
         return

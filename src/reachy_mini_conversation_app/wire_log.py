@@ -172,7 +172,7 @@ def retention_days() -> int:
     Through the companion's read, which raises ValueError for a value it refuses (it stops the
     supervisor); else 90 when unset or not a number.
     """
-    read = companion.function("turn_retention", "retention_days_from_env")
+    read = companion.function("memory.turn_retention", "retention_days_from_env")
     if read is not None:
         return read(os.environ)
     try:
@@ -195,7 +195,7 @@ def _app_commit() -> str | None:
 
 def _companion_commit() -> str | None:
     """Return the companion's commit, the first word of DEPLOYED_FROM (no .git on the robot)."""
-    read = companion.function("data_paths", "deployed_commit")
+    read = companion.function("base.data_paths", "deployed_commit")
     if read is not None:
         return read()
     try:
@@ -280,7 +280,7 @@ class WireLog:
     def _connect(self) -> sqlite3.Connection | None:
         try:
             new = not self.path.exists()
-            connect = companion.function("data_paths", "connect")
+            connect = companion.function("base.data_paths", "connect")
             if connect is not None:  # its folder made, WAL, synchronous NORMAL, a 5 s busy wait
                 db = connect(self.path)
                 if new:  # WAL is set first there, so the empty file is rebuilt to take it
@@ -528,7 +528,7 @@ _LOG: WireLog | None = None
 def from_env() -> WireLog | None:
     """Return the process's wire log, started on first use, or None when it is off."""
     global _LOG
-    named = companion.function("data_paths", "wire_log_path")
+    named = companion.function("base.data_paths", "wire_log_path")
     if named is not None:
         found = named()
         path = "" if found is None else str(found)

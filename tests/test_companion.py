@@ -18,28 +18,28 @@ from reachy_mini_conversation_app.tools import camera as camera_mod
 
 def test_without_the_companion_each_read_is_the_apps_own_and_logged_once(companion_off, caplog) -> None:
     caplog.set_level(logging.WARNING, logger=companion.__name__)
-    assert companion.function("data_paths", "deployed_commit") is None
-    assert companion.function("data_paths", "deployed_commit") is None
-    assert len([r for r in caplog.records if "data_paths.deployed_commit" in r.getMessage()]) == 1
+    assert companion.function("base.data_paths", "deployed_commit") is None
+    assert companion.function("base.data_paths", "deployed_commit") is None
+    assert len([r for r in caplog.records if "base.data_paths.deployed_commit" in r.getMessage()]) == 1
 
 
 def test_the_companion_is_found_beside_its_app_tools(companion_on) -> None:
-    read = companion.function("data_paths", "deployed_commit")
-    assert read is not None and read.__module__ == "reachy_companion.data_paths"
+    read = companion.function("base.data_paths", "deployed_commit")
+    assert read is not None and read.__module__ == "reachy_companion.base.data_paths"
     assert companion.src_dir() == (companion_on / "src").resolve()
 
 
 def test_an_older_companion_without_the_function_falls_back(companion_on, caplog) -> None:
     caplog.set_level(logging.WARNING, logger=companion.__name__)
-    assert companion.function("data_paths", "no_such_read") is None
-    assert "no data_paths.no_such_read" in caplog.text
+    assert companion.function("base.data_paths", "no_such_read") is None
+    assert "no base.data_paths.no_such_read" in caplog.text
 
 
 # --- the wire log ---------------------------------------------------------------------------
 
 
 def test_the_deployed_commit_is_the_companions(companion_on) -> None:
-    assert wire_log._companion_commit() == companion.function("data_paths", "deployed_commit")()
+    assert wire_log._companion_commit() == companion.function("base.data_paths", "deployed_commit")()
 
 
 @pytest.mark.parametrize("on", [False, True])
@@ -68,7 +68,8 @@ def test_the_wire_log_path_is_the_companions(tmp_path, monkeypatch, companion_on
 def _kept_days(monkeypatch, tmp_path, days) -> None:
     """Set the companion's turn_retention from a file of this test's own: it reads no environment variable now."""
     monkeypatch.syspath_prepend(str(companion.src_dir()))
-    from reachy_companion import settings, turn_retention
+    from reachy_companion.base import settings
+    from reachy_companion.memory import turn_retention
 
     monkeypatch.setattr(settings, "MACHINE_PATH", tmp_path / "machine.toml")
     monkeypatch.setattr(settings, "owner_path", lambda: tmp_path / "owner.toml")
@@ -104,8 +105,8 @@ async def test_the_grab_is_the_companions_request(tmp_path, companion_on) -> Non
 
     A `grab` row with the tool's goal, canceled by the tool at its deadline when nobody answers.
     """
-    ask = companion.function("grab_request", "ask")
-    assert ask is not None and companion.function("grab_request", "cancel_all") is not None
+    ask = companion.function("body.grab_request", "ask")
+    assert ask is not None and companion.function("body.grab_request", "cancel_all") is not None
     db = tmp_path / "companion.db"
     assert await ask("camera", "held", "what is it?", wait_s=0.05, db=db) == {"status": "timeout"}
     con = sqlite3.connect(db)
@@ -117,37 +118,37 @@ async def test_the_grab_is_the_companions_request(tmp_path, companion_on) -> Non
 
 def test_without_the_companion_the_tool_has_no_camera(companion_off) -> None:
     """Find no request writer and cancel nothing without the companion."""
-    assert companion.function("grab_request", "ask") is None and camera_mod.cancel_grabs("x") == 0
+    assert companion.function("body.grab_request", "ask") is None and camera_mod.cancel_grabs("x") == 0
 
 
 # --- shared constants and helpers (companion ticket 38) --------------------------------------
 
 
 def test_a_constant_comes_from_the_companion_or_the_default(companion_on) -> None:
-    assert companion.value("facing", "NO_SUCH_CONSTANT", 7) == 7
-    assert companion.value("facing", "TURN_LEFT_DEFAULT_DEG", 7) == 106.0
+    assert companion.value("perception.facing", "NO_SUCH_CONSTANT", 7) == 7
+    assert companion.value("perception.facing", "TURN_LEFT_DEFAULT_DEG", 7) == 106.0
 
 
 def test_the_fallback_literals_equal_the_companions_constants(companion_on) -> None:
     """The fork keeps its own figure for each constant it reads; a pin that the two agree today."""
     from reachy_mini_conversation_app import moves, console
 
-    assert companion.value("facing", "TURN_LEFT_DEFAULT_DEG", None) == moves.TURN_LEFT_DEFAULT_DEG == 106.0
-    assert companion.value("facing", "TURN_RIGHT_DEFAULT_DEG", None) == moves.TURN_RIGHT_DEFAULT_DEG == 115.0
-    assert tuple(companion.value("facing", "TURN_RANGE_DEG", None)) == moves.TURN_RANGE_DEG == (10.0, 160.0)
-    assert companion.value("facing", "TURN_SPEED", None) == moves.TURN_SPEED
-    assert tuple(companion.value("idle", "BREATHING_SCALE_RANGE", None)) == console.BREATHING_SCALE_RANGE
-    assert companion.value("idle", "BREATHING_PITCH_MAX", None) == console.BREATHING_PITCH_MAX
-    from reachy_companion import mood_expression as me  # re-exports the names it had
+    assert companion.value("perception.facing", "TURN_LEFT_DEFAULT_DEG", None) == moves.TURN_LEFT_DEFAULT_DEG == 106.0
+    assert companion.value("perception.facing", "TURN_RIGHT_DEFAULT_DEG", None) == moves.TURN_RIGHT_DEFAULT_DEG == 115.0
+    assert tuple(companion.value("perception.facing", "TURN_RANGE_DEG", None)) == moves.TURN_RANGE_DEG == (10.0, 160.0)
+    assert companion.value("perception.facing", "TURN_SPEED", None) == moves.TURN_SPEED
+    assert tuple(companion.value("mood.idle", "BREATHING_SCALE_RANGE", None)) == console.BREATHING_SCALE_RANGE
+    assert companion.value("mood.idle", "BREATHING_PITCH_MAX", None) == console.BREATHING_PITCH_MAX
+    from reachy_companion.mood import mood_expression as me  # re-exports the names it had
 
-    assert me.SCALE_RANGE == console.BREATHING_SCALE_RANGE and me.PITCH_MAX == console.BREATHING_PITCH_MAX
+    assert me.SCALE_RANGE == console.BREATHING_SCALE_RANGE and me.PITCH_MAX_RADIANS == console.BREATHING_PITCH_MAX
 
 
 def test_the_chars_per_token_is_the_companions(companion_on) -> None:
     from reachy_mini_conversation_app import huggingface_realtime as hf
 
     cfg = {"instructions": "x" * 100, "tools": []}
-    assert companion.value("context_size", "CHARS_PER_TOKEN", None) == 4
+    assert companion.value("talk.context_size", "CHARS_PER_TOKEN", None) == 4
     assert hf.session_size(cfg).endswith("~25 tokens")  # (100 + len("[]")) // 4
 
 
@@ -156,9 +157,9 @@ def test_the_model_image_is_sized_as_the_companions_glance(companion_on) -> None
     from reachy_mini_conversation_app import model_image
 
     pytest.importorskip("gi")
-    glance_size = companion.function("people", "glance_size")
+    glance_size = companion.function("presence.glance_images", "glance_size")
     long_side = model_image.MODEL_IMAGE.long_side
-    assert long_side == companion.value("people", "GLANCE_LONG_SIDE", None)
+    assert long_side == companion.value("presence.glance_images", "GLANCE_LONG_SIDE", None)
     for width, height in [(1920, 1080), (1080, 1920), (1056, 1056), (640, 480), (3, 1), (4000, 3001), (1057, 33)]:
         assert model_image._target_size(width, height, long_side) == glance_size(width, height)
 
@@ -174,3 +175,20 @@ def test_an_atomic_write_leaves_no_temp_file_and_falls_back_without_the_companio
         write_text_atomic(target, "twoé\n")
         assert target.read_text(encoding="utf-8") == "twoé\n"
         assert [p.name for p in target.parent.iterdir()] == ["settings.json"]
+
+
+def test_every_name_the_app_reads_from_the_companion_resolves(companion_on) -> None:
+    """The names come from the source, so a module moved in the companion fails here, not as a quiet default."""
+    import re
+    from pathlib import Path
+
+    source = Path(companion.__file__).parent
+    reads = {
+        (module, name)
+        for path in source.rglob("*.py")
+        for module, name in re.findall(r'companion\.(?:function|value)\(\s*"([\w.]+)",\s*(?:"(\w+)"|name\b)', path.read_text())
+        if name
+    }
+    assert len(reads) >= 15
+    missing = sorted(read for read in reads if companion.function(*read) is None)
+    assert not missing
