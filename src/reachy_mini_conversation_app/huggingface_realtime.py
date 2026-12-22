@@ -2650,7 +2650,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         )
 
                     if event.type == "response.output_audio.done":
-                        self.deps.movement_manager.set_speaking(False)
                         logger.debug("response completed")
 
                     if event.type == "response.output_text.delta":
@@ -2682,8 +2681,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._out_text = ""
                         thought = _companion_tag(event) == THOUGHT_TAG
                         self._mark_activity("response_created")
-                        if not thought:  # written, never spoken: the head stays still
-                            self.deps.movement_manager.set_speaking(True)
                         if (
                             not thought
                             and self._turn_user_done_at is not None
@@ -2713,8 +2710,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         if thought:  # its note, too, goes before a sender can wake
                             await self._thought_done(event)
                         # Doesn't mean the audio is done playing
-                        # Resume tracking for responses that emit no audio (text-only / tool-only).
-                        self.deps.movement_manager.set_speaking(False)
                         if _band_tag(event) is None:
                             # Rule 2: the done write goes before the done event, so the next
                             # create cannot go ahead of it. The nudge's done is a reply's done.

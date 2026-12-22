@@ -6,7 +6,7 @@ import logging
 import contextlib
 from types import SimpleNamespace
 from typing import Any
-from unittest.mock import AsyncMock, MagicMock, call
+from unittest.mock import AsyncMock, MagicMock
 from collections.abc import Callable, Awaitable
 
 import numpy as np
@@ -1431,8 +1431,6 @@ async def test_run_session_response_lifecycle_toggles_done_event(
     await handler._run_realtime_session()
 
     assert handler._response_done_event.is_set()
-    handler.deps.movement_manager.set_speaking.assert_any_call(True)
-    handler.deps.movement_manager.set_speaking.assert_any_call(False)
 
 
 @pytest.mark.asyncio
@@ -6302,7 +6300,6 @@ async def test_a_thoughts_reply_is_reported_noted_and_never_spoken(monkeypatch: 
         ("assistant", "Yes, a big one!", True, None, {"thought": "discord:1"}),
     ]
     assert "thought_done" in reasons and "response_done_silent" not in reasons
-    assert call(True) not in handler.deps.movement_manager.set_speaking.call_args_list
     assert handler._thoughts == {}
 
 

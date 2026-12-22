@@ -217,11 +217,6 @@ def _playing(pipeline: Any) -> bool:
         return False
 
 
-def restart_speaker_clock(audio: Any) -> bool:
-    """Restart the speaker's clock after its sink went through NULL; nothing to do on the microphone's clock."""
-    return False
-
-
 # Settings in seconds, as (environment variable, default); 0 turns each off.
 Setting = tuple[str, float]
 # The idle refresh (2026-10-18, 18:40): after 75 minutes with nothing played, the first
@@ -345,20 +340,7 @@ class RebuildGovernor:
                 REBUILD_WINDOW_S,
             )
             ok = rebuild_sink(sink)
-            try:
-                restarted = restart_speaker_clock(audio)
-            except Exception:
-                logger.warning(
-                    "Could not restart the speaker's clock after the rebuild",
-                    exc_info=True,
-                )
-                restarted = False
-            logger.info(
-                "Speaker stream rebuilt (trigger: %s): sink back=%s%s",
-                trigger,
-                ok,
-                ", primed" if restarted else "",
-            )
+            logger.info("Speaker stream rebuilt (trigger: %s): sink back=%s", trigger, ok)
             return bool(ok)
 
 
@@ -475,13 +457,9 @@ def act_on_capture(
     """Carry out a CaptureWatch verdict, off the event loop: report a stall, or rebuild after a gap."""
     if verdict.action == "stalled":
         logger.warning(
-            "Capture stalled: %s; restarting the speaker's clock in case it stopped",
+            "Capture stalled: %s",
             verdict.cause,
         )
-        try:
-            restart_speaker_clock(audio)
-        except Exception:
-            logger.warning("Could not restart the speaker's clock", exc_info=True)
     elif verdict.action == "rebuild":
         (governor or GOVERNOR).rebuild(audio, "capture gap", verdict.cause)
 
@@ -1028,9 +1006,7 @@ SOUND_END_SLACK_S = 0.25
 # A caller may wait on it: every caller runs off the asyncio loop. conversation.sound uses
 # asyncio.to_thread, the app tools use asyncio.to_thread (companion_express and
 # companion_music), and the SDK's play_move runs its own loop in its caller's thread; the
-# app does not call play_move. The SDK's goto_sleep plays a sound from the go_to_sleep
-# tool's asyncio.to_thread and from main's inactivity-timeout thread, and its wake_up
-# from main's startup, before the wrap. Closing never waits for this lock: the reaper
+# app does not call play_move. The SDK's wake_up plays from main's startup, before the wrap. Closing never waits for this lock: the reaper
 # sets each sound's own playbin to NULL, and the sweep only tries the lock, skipping a
 # round while a play_sound holds it, so the SDK's NULL of a replaced sound is never taken
 # for a close outside the wrap.

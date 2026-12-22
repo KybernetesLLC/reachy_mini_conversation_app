@@ -565,18 +565,15 @@ class _Pipeline:
         return (None, Gst.State.PLAYING if self.playing else Gst.State.NULL, None)
 
 
-def test_a_rebuild_is_logged_once_with_its_trigger_and_restarts_the_speaker_clock(
+def test_a_rebuild_is_logged_once_with_its_trigger(
     monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """Every rebuild logs one WARNING naming its trigger and cause; the speaker's clock is restarted after it."""
+    """Every rebuild logs one WARNING naming its trigger and cause"""
     order: list[str] = []
     audio = SimpleNamespace(_pipeline=_Pipeline())
     monkeypatch.setattr(ph, "speaker_sink", lambda pipeline: "sink")
     monkeypatch.setattr(
         ph, "rebuild_sink", lambda sink: order.append(f"rebuild:{sink}") or True
-    )
-    monkeypatch.setattr(
-        ph, "restart_speaker_clock", lambda a: order.append("restart") or True
     )
     governor = ph.RebuildGovernor(clock=lambda: 100.0)
     with caplog.at_level(logging.INFO, logger=ph.logger.name):
@@ -584,7 +581,7 @@ def test_a_rebuild_is_logged_once_with_its_trigger_and_restarts_the_speaker_cloc
             governor.rebuild(audio, "unheard replies", "3 replies in a row not heard")
             is True
         )
-    assert order == ["rebuild:sink", "restart"]
+    assert order == ["rebuild:sink"]
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
     assert (
@@ -773,19 +770,16 @@ def test_short_gaps_never_trigger() -> None:
 def test_acting_on_a_gap_rebuilds_through_the_governor(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """act_on_capture: a gap is a "capture gap" rebuild; a stall restarts the clock and rebuilds nothing."""
+    """act_on_capture: a gap is a "capture gap" rebuild; a stall rebuilds nothing."""
     calls: list[tuple[str, str]] = []
     governor = SimpleNamespace(
         rebuild=lambda audio, trigger, cause: calls.append((trigger, cause)) or True
     )
-    monkeypatch.setattr(
-        ph, "restart_speaker_clock", lambda audio: calls.append(("restart", "")) or True
-    )
     ph.act_on_capture(ph.capture_stall_decision(3.5, False), "audio", governor)
     ph.act_on_capture(ph.capture_gap_decision(7.2), "audio", governor)
     ph.act_on_capture(ph.Verdict("ok", ""), "audio", governor)
-    assert [c[0] for c in calls] == ["restart", "capture gap"]
-    assert "7.2" in calls[1][1]
+    assert [c[0] for c in calls] == ["capture gap"]
+    assert "7.2" in calls[0][1]
 
 
 def _drive_capture_watch(rig: Rig) -> list[ph.Verdict]:

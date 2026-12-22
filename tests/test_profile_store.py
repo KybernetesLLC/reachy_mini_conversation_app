@@ -1,10 +1,10 @@
 from pathlib import Path
 
 import pytest
+from profile_files import write_profile
 
 from reachy_mini_conversation_app.profile_store import (
     ProfileFormatError,
-    write_profile,
     list_profile_names,
     read_profile_from_directory,
 )

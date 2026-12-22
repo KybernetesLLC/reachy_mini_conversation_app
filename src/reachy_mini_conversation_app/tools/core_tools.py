@@ -15,7 +15,7 @@ from dataclasses import dataclass
 from reachy_mini import ReachyMini
 from reachy_mini_conversation_app.config import config, list_tool_module_names
 from reachy_mini_conversation_app.mcp_client import McpToolTimeoutError, McpToolInvocationError
-from reachy_mini_conversation_app.tool_spaces import build_remote_client, read_installed_tool_spaces
+from reachy_mini_conversation_app.tool_spaces import build_remote_client, bundled_tool_spaces
 from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME
 from reachy_mini_conversation_app.profile_toolsets import read_profile_tool_names
 
@@ -42,7 +42,6 @@ class ToolDependencies:
     instance_path: str | Path | None = None
     camera_enabled: bool = False
     motion_duration_s: float = 1.0
-    go_to_sleep: Callable[[], dict[str, Any]] | None = None
 
 
 class ToolSpec(TypedDict):
@@ -327,10 +326,10 @@ def _read_profile_tool_names(instance_path: str | Path | None) -> list[str]:
     return tool_names
 
 
-def _resolve_remote_tools(tool_names: list[str], instance_path: str | Path | None) -> list[RemoteMcpTool]:
-    """Build Space tools enabled by the active profile from the cached install manifest, without any network calls."""
+def _resolve_remote_tools(tool_names: list[str]) -> list[RemoteMcpTool]:
+    """Build the bundled Space tools the active profile enables, without any network calls."""
     remote_tools: list[RemoteMcpTool] = []
-    for installed_space in read_installed_tool_spaces(instance_path).spaces:
+    for installed_space in bundled_tool_spaces():
         enabled_tool_names = {name for name in tool_names if name.startswith(f"{installed_space.alias}__")}
         if not enabled_tool_names:
             continue
@@ -339,11 +338,9 @@ def _resolve_remote_tools(tool_names: list[str], instance_path: str | Path | Non
         missing_tool_names = sorted(enabled_tool_names - discovered_tool_names)
         if missing_tool_names:
             logger.warning(
-                "Tools enabled from '%s' are missing from the install manifest and will be skipped: %s. "
-                "Re-run 'tool-spaces add %s' to refresh.",
+                "Tools enabled from '%s' are not among its bundled tools and will be skipped: %s.",
                 installed_space.slug,
                 ", ".join(missing_tool_names),
-                installed_space.slug,
             )
 
         client = build_remote_client(
@@ -429,7 +426,7 @@ def initialize_tools(instance_path: str | Path | None = None, *, force: bool = F
             logger.info("Reloading tool registry for active profile/configuration change.")
 
         tool_names = _read_profile_tool_names(effective_instance_path)
-        remote_tools = _resolve_remote_tools(tool_names, effective_instance_path)
+        remote_tools = _resolve_remote_tools(tool_names)
         remote_tool_names = {tool.name for tool in remote_tools}
         loaded_tool_classes = _load_enabled_tools(tool_names, remote_tool_names)
         tools = _build_tool_registry(

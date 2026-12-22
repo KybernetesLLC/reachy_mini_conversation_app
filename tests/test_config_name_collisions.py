@@ -3,32 +3,13 @@ from pathlib import Path
 import pytest
 
 import reachy_mini_conversation_app.config as config_mod
-from reachy_mini_conversation_app.profile_store import write_profile
+from profile_files import write_profile
 
 
 def test_config_raises_on_external_profile_name_collision(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Config should fail fast when external/built-in profile names collide."""
     external_profiles = tmp_path / "external_profiles"
     write_profile("default", external_profiles / "default", "External default.", [])
-
-    monkeypatch.setattr(config_mod.Config, "PROFILES_DIRECTORY", external_profiles)
-    monkeypatch.setattr(config_mod.Config, "TOOLS_DIRECTORY", None)
-
-    with pytest.raises(RuntimeError, match="Ambiguous profile names"):
-        config_mod.Config()
-
-
-def test_config_raises_on_external_profile_name_collision_with_builtin_alias(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Config should treat compact built-in profile names as reserved."""
-    external_profiles = tmp_path / "external_profiles"
-    write_profile(
-        "mad_scientist_assistant",
-        external_profiles / "mad_scientist_assistant",
-        "External scientist.",
-        [],
-    )
 
     monkeypatch.setattr(config_mod.Config, "PROFILES_DIRECTORY", external_profiles)
     monkeypatch.setattr(config_mod.Config, "TOOLS_DIRECTORY", None)

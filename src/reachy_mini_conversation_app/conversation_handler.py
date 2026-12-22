@@ -1,5 +1,4 @@
 from __future__ import annotations
-import time
 import asyncio
 import logging
 from abc import ABC, abstractmethod
@@ -40,7 +39,6 @@ class ConversationHandler(AsyncStreamHandler, ABC):
     deps: ToolDependencies
     tool_manager: BackgroundToolManager
     output_queue: asyncio.Queue[QueueItem]
-    last_activity_time: float
     _activity_observer: Callable[[str], None] | None = None
     _transcript_observer: Callable[[str, str, bool], None] | None = None
     # The tool-call-log brief (2026-10-11): one report per finished (or refused)
@@ -53,7 +51,6 @@ class ConversationHandler(AsyncStreamHandler, ABC):
     def __init__(self) -> None:
         """Initialize the stream handler and its activity tracking."""
         super().__init__()
-        self.last_activity_time = time.monotonic()
 
     def set_activity_observer(self, observer: Callable[..., None] | None) -> None:
         """Attach or detach an activity observer, called (reason) or, for a user turn's realtime
@@ -113,10 +110,8 @@ class ConversationHandler(AsyncStreamHandler, ABC):
                 logger.debug("transcript observer raised (ignored)", exc_info=True)
 
     def _mark_activity(self, reason: str, item_id: str | None = None) -> None:
-        """Record non-idle conversation activity for the idle timer. `item_id` is the realtime
+        """Tell the activity observer of conversation activity. `item_id` is the realtime
         item of a user turn's speech or transcription, for the companion's turn pairing."""
-        self.last_activity_time = time.monotonic()
-        logger.debug("last activity time updated to %s (%s)", self.last_activity_time, reason)
         if self._activity_observer is not None:
             try:
                 if item_id is None:

@@ -276,10 +276,9 @@ class LocalStream:
         # parked, so it opens no session and says nothing until asked.
         if not startup.session_on_start():
             self._session_wanted.clear()
-        # While the session is closed on purpose, bump the activity clock this often
-        # so the inactivity timeout does not read a deliberate close as idleness and
-        # stop the app. seconds_since_activity() is session-scoped.
-        self._session_closed_keepalive = 60.0
+        # How often the startup loop, parked with the session closed on purpose, wakes to
+        # look at the stop event.
+        self._parked_wake_seconds = 60.0
         # Set while the startup loop is parked at the gate with no session open.
         # close_session waits for it, because clearing the gate alone does not
         # close a session that is still being established.
@@ -553,10 +552,6 @@ class LocalStream:
                 "conversation.phase", {"phase": phase, "reason": reason}
             )
 
-    def seconds_since_activity(self) -> float:
-        """Seconds since the live handler last saw conversation activity."""
-        return time.monotonic() - self.handler.last_activity_time
-
     def _backend_connected(self) -> bool:
         """Return whether the active handler currently has a realtime connection."""
         try:
@@ -690,13 +685,10 @@ class LocalStream:
                 try:
                     await asyncio.wait_for(
                         self._session_wanted.wait(),
-                        timeout=self._session_closed_keepalive,
+                        timeout=self._parked_wake_seconds,
                     )
                 except asyncio.TimeoutError:
                     pass
-                # Not _mark_activity: that notifies the activity observer, and a keepalive
-                # arriving as conversation.activity would read as the app being busy.
-                self.handler.last_activity_time = time.monotonic()
         finally:
             self._session_parked.clear()
 

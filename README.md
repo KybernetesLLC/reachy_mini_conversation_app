@@ -36,7 +36,7 @@ Conversational app for the Reachy Mini robot combining realtime voice, vision, p
 - Low-latency audio conversation through the Hugging Face realtime backend, using the built-in server or a local endpoint.
 - Vision is handled by the realtime backend when the `camera` tool is used.
 - Layered motion system queues primary moves (dances, emotions, goto poses, breathing) while blending speech-reactive wobble.
-- Async tools integrate motion, camera capture, and MCP Tool Spaces. The optional web UI (`--ui`) manages the conversation and settings.
+- Async tools integrate motion, camera capture, and MCP Tool Spaces.
 
 ## Architecture
 
@@ -147,8 +147,6 @@ HF_REALTIME_CONNECTION_MODE=local
 HF_REALTIME_WS_URL=ws://127.0.0.1:8765/v1/realtime
 ```
 
-In the web UI's Settings view, the Connection section lets you choose either the built-in server or a local `host:port` target. The UI writes `HF_REALTIME_CONNECTION_MODE` for you, and the local path writes `HF_REALTIME_WS_URL` with a default of `localhost:8765`.
-
 ## Running the app
 
 Activate your virtual environment, then launch:
@@ -160,14 +158,13 @@ reachy-mini-conversation-app
 > [!TIP]
 > Make sure the Reachy Mini daemon is running before launching the app. If you see a `TimeoutError`, it means the daemon isn't started. See [Reachy Mini's SDK](https://github.com/pollen-robotics/reachy_mini/) for setup instructions.
 
-The app runs in console mode. Add `--ui` to serve the web interface at http://127.0.0.1:7860/.
+The app runs in console mode.
 
 ### CLI options
 
 | Option | Default | Description |
 |--------|---------|-------------|
 | `--no-camera` | `False` | Run without camera capture. |
-| `--ui` | `False` | Serve the web UI at http://127.0.0.1:7860/, in addition to console mode. |
 | `--robot-name` | `None` | Optional. Connect to a specific robot by name when running multiple daemons on the same subnet. See [Multiple robots on the same subnet](#advanced-features). |
 | `--debug` | `False` | Enable verbose logging for troubleshooting. |
 
@@ -176,14 +173,11 @@ The app runs in console mode. Add `--ui` to serve the web interface at http://12
 ```bash
 # Audio-only conversation (no camera)
 reachy-mini-conversation-app --no-camera
-
-# Launch with the minimal web UI for mic/settings control
-reachy-mini-conversation-app --ui
 ```
 
 ## LLM tools exposed to the assistant
 
-The default profile exposes these tools. Change a profile's tools in its `default_tools` in `profile.md`. A `profile_toolsets.json` override for the profile, which installing a tool space writes, still wins over `default_tools`.
+The default profile exposes these tools. Change a profile's tools in its `default_tools` in `profile.md`. A `profile_toolsets.json` override for the profile, when present, still wins over `default_tools`.
 Every bundled profile enables `head_tracking` by default; a profile can still leave it out of its `default_tools`.
 
 | Tool | Action | Dependencies |
@@ -194,9 +188,6 @@ Every bundled profile enables `head_tracking` by default; a profile can still le
 | `stop_emotion` | Clear queued emotions. | Core install only. |
 | `camera` | Capture the latest camera frame and analyze it with the selected realtime backend. | Core install only. Requires the camera (disable with `--no-camera`). |
 | `move_head` | Queue a head pose change (left/right/up/down/front). | Core install only. |
-| `head_tracking` | Follow the user's face with the head, or stop following. | Core install only. Requires a daemon with the `vision` extra and a camera. |
-| `go_to_sleep` | Run Reachy's sleep movement and stop the current app after an explicit user request. | Core install only. |
-| `sweep_look` | Sweep Reachy's head left, right, and back to center. | Shared tool, enabled by default in the default profile. |
 | `pollen_robotics_reachy_mini_search_tool__search_web` | Search the web and return a short list of results. | Preinstalled MCP Space: `pollen-robotics/reachy-mini-search-tool`. |
 | `pollen_robotics_reachy_mini_weather_tool__get_weather` | Report today's weather for a place: current conditions, high and low temperature, and rain chance. | Preinstalled MCP Space: `pollen-robotics/reachy-mini-weather-tool`. |
 | `pollen_robotics_reachy_mini_time_tool__get_time` | Report the current time for a timezone or the user's local time, or the difference between two timezones. | Preinstalled MCP Space: `pollen-robotics/reachy-mini-time-tool`. |
@@ -245,7 +236,7 @@ hidden = false
 default_tools = [
   "dance",
   "camera",
-  "sweep_look",
+  "move_head",
 ]
 +++
 
@@ -271,7 +262,7 @@ To create a locked variant of the app that cannot switch profiles, edit `src/rea
 ```python
 LOCKED_PROFILE: str | None = "mars_rover"  # Lock to this profile
 ```
-When set, the app ignores saved startup settings and `REACHY_MINI_CUSTOM_PROFILE`.
+When set, the app ignores `REACHY_MINI_CUSTOM_PROFILE`.
 
 </details>
 
@@ -328,47 +319,9 @@ Loading rules:
 <a id="installing-hugging-face-space-tools"></a>
 
 <details>
-<summary>Installing Hugging Face Space tools</summary>
+<summary>Bundled Hugging Face Space tools</summary>
 
-You can install MCP-compatible Hugging Face Spaces as remote tool sources for this app. Private Spaces work too, as long as `HF_TOKEN` is set (or you have run `hf auth login`) for an account that can access them. To publish a new Space, follow [Creating and adding tools](#hugging-face-space-tools).
-
-Tools → Tool Spaces installs or refreshes a global source. Its tools then appear under Tools → Tool access for per-profile selection. Removing a Space removes its tools from every profile. Active-profile changes reconnect the conversation; other changes apply when selected.
-
-The app accepts Hugging Face Spaces exposing the standard `/gradio_api/mcp/` endpoint, not arbitrary MCP URLs. Installation discovers the Space's tools and assigns namespaced local IDs, so do not guess or hard-code those IDs beforehand.
-
-```bash
-# install + enable in active profile
-reachy-mini-conversation-app tool-spaces add <owner/space-name>
-
-# enable in a specific profile
-reachy-mini-conversation-app tool-spaces add <owner/space-name> --profile NAME
-
-# install without enabling
-reachy-mini-conversation-app tool-spaces add <owner/space-name> --install-only
-
-# list installed spaces
-reachy-mini-conversation-app tool-spaces list
-
-# remove an installed space
-reachy-mini-conversation-app tool-spaces remove owner/space-name
-```
-
-Bundled Pollen Spaces use static specs and are enabled by the default profile. Custom Spaces are validated through the Hugging Face Hub; HF tokens are sent only to private Spaces. Tool metadata is cached in:
-
-- `installed_tool_spaces.json` in the managed app instance directory
-- `external_content/installed_tool_spaces.json` in terminal mode
-
-Startup and profile switching read this cache without discovery or MCP probing. Network access occurs only during install, refresh, or remote tool calls. Per-profile access is stored in `profile_toolsets.json` beside the manifest, or under `external_content/` in terminal mode.
-
-Recommended tags for discoverability on Hugging Face:
-
-- `reachy-mini-tool`
-- `mcp`
-
-Tags are advisory; installation still requires successful MCP validation.
-
-> [!NOTE]
-> Preinstalled Pollen Spaces can be removed like any other (`tool-spaces remove pollen-robotics/reachy-mini-weather-tool`). To restore access, reinstall the Space and restore or update the relevant profile under "Tool access".
+The app bundles the Pollen search, weather and time Spaces as remote tool sources, with static specs and no discovery at startup. A profile enables one by listing its tool ID in `default_tools`. Installing other Spaces is not supported.
 
 </details>
 

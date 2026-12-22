@@ -42,12 +42,10 @@ from reachy_mini.motion.move import Move
 from reachy_mini.utils.interpolation import (
     InterpolationTechnique,
     time_trajectory,
-    compose_world_offset,
     linear_pose_interpolation,
 )
 from reachy_mini_conversation_app import companion
 from reachy_mini_conversation_app.utils import env_number, finite_number
-from reachy_mini_conversation_app.dance_emotion_moves import EmotionQueueMove
 
 
 logger = logging.getLogger(__name__)
@@ -521,7 +519,6 @@ class MovementManager:
     ):
         """Initialize movement manager."""
         self.current_robot = current_robot
-        self._head_tracking = False
 
         # Single timing source for durations
         self._now = time.monotonic
@@ -546,9 +543,6 @@ class MovementManager:
         self._stop_event = threading.Event()
         self._thread: threading.Thread | None = None
         self._is_listening = False
-        # Speaking pauses tracking; the captured look-at pose anchors queued moves.
-        self._is_speaking = False
-        self._track_anchor: NDArray[np.float64] | None = None
         self._last_commanded_pose: FullBodyPose = clone_full_body_pose(self.state.last_primary_pose)
         self._listening_antennas: Tuple[float, float] = self._last_commanded_pose[1]
         self._antenna_unfreeze_blend = 1.0
@@ -716,15 +710,6 @@ class MovementManager:
         """
         self._command_queue.put(("set_listening", listening))
 
-    def set_speaking(self, speaking: bool) -> None:
-        """Pause head tracking while the assistant speaks, resume it afterwards.
-
-        On speaking, the current look-at pose is captured as an anchor so queued
-        moves stay on the user; when speaking stops the head is handed back to
-        daemon tracking. Thread-safe: posted to the worker command queue.
-        """
-        self._command_queue.put(("set_speaking", speaking))
-
     def _poll_signals(self, current_time: float) -> None:
         """Apply queued commands."""
         while True:
@@ -816,7 +801,6 @@ class MovementManager:
             if len(rest) > 1 and rest[1] and not self._only_a_hold_plays():
                 logger.debug("A gaze hold was skipped: a move is playing")
                 return
-            self._end_tracking_for_the_posture()
             start_head_pose, start_antennas, start_body_yaw = self._last_commanded_pose
             hold_move = HoldPoseMove(
                 target_head_pose=target_head_pose,
@@ -837,7 +821,6 @@ class MovementManager:
             self.state.update_activity()
             logger.info("Holding pose, interpolating over %.2fs", duration)
         elif command == "release_hold":
-            self._end_tracking_for_the_posture()
             if self.is_holding():
                 self._held_aside = None
                 if self._is_listening:
@@ -907,43 +890,8 @@ class MovementManager:
                 return
             self._pending_listening = None
             self._apply_listening(desired_state, now)
-        elif command == "set_speaking":
-            if not self._head_tracking:
-                return
-            speaking = bool(payload)
-            if self._is_speaking == speaking:
-                return
-            self._is_speaking = speaking
-            try:
-                if speaking and self.current_robot.get_tracked_face(wait=False).detected:
-                    # Pause only once a face is locked, else speech blocks acquisition.
-                    self._track_anchor = self.current_robot.get_current_head_pose()
-                    self.current_robot.start_head_tracking(weight=0.0)
-                elif not speaking:
-                    self._track_anchor = None
-                    self.current_robot.start_head_tracking(weight=1.0)
-            except Exception as e:
-                logger.warning("Head-tracking speaking handoff failed: %s", e)
         else:
             logger.warning("Unknown command received by MovementManager: %s", command)
-
-    def _end_tracking_for_the_posture(self) -> None:
-        """End face tracking: a hold or release from the companion owns the head now.
-
-        The companion's ownership audit, 2026-10-10: the companion turns the daemon's
-        tracker off for a still pose, but this flag stayed on, and the end of the next
-        utterance turned tracking back on at full weight under the held pose.
-        """
-        if not self._head_tracking:
-            return
-        self._head_tracking = False
-        self._is_speaking = False
-        self._track_anchor = None
-        try:
-            self.current_robot.stop_head_tracking()
-        except Exception as e:
-            logger.warning("Head-tracking stop failed: %s", e)
-        logger.info("Face tracking ends: the companion's posture holds the head")
 
     def _publish_shared_state(self) -> None:
         """Expose idle-related state for external threads."""
@@ -1089,16 +1037,6 @@ class MovementManager:
             neutral_head_pose = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
             primary_full_body_pose = (neutral_head_pose, (0.0, 0.0), 0.0)
             self.state.last_primary_pose = clone_full_body_pose(primary_full_body_pose)
-
-        # Speaking pauses tracking: hold the look-at anchor, overlay emotions on it, dance from neutral.
-        if self._track_anchor is not None:
-            head_pose, antennas, body_yaw = primary_full_body_pose
-            move = self.state.current_move
-            if move is None:
-                head_pose = self._track_anchor.copy()
-            elif isinstance(move, EmotionQueueMove):
-                head_pose = compose_world_offset(self._track_anchor, head_pose)
-            primary_full_body_pose = (head_pose, antennas, body_yaw)
 
         return primary_full_body_pose
 
@@ -1315,12 +1253,6 @@ class MovementManager:
             self._thread.join()
             self._thread = None
         logger.debug("Move worker stopped")
-
-        if self._head_tracking:
-            try:
-                self.current_robot.stop_head_tracking()
-            except Exception as e:
-                logger.warning("Failed to stop head tracking: %s", e)
 
         if not reset_to_neutral:
             return

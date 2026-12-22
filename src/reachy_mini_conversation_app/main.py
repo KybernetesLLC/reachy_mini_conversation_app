@@ -7,11 +7,10 @@ import asyncio
 import logging
 import argparse
 import threading
-from typing import TYPE_CHECKING, Any, Optional
+from typing import Any, Optional
 from pathlib import Path
-from collections.abc import Callable, Awaitable
 
-from fastapi import FastAPI, Request, Response
+from fastapi import FastAPI
 
 from reachy_mini import ReachyMini, ReachyMiniApp
 from reachy_mini_conversation_app import startup, app_lifecycle
@@ -20,10 +19,6 @@ from reachy_mini_conversation_app.utils import (
     setup_logger,
     log_connection_troubleshooting,
 )
-
-
-if TYPE_CHECKING:
-    from reachy_mini_conversation_app.console import LocalStream
 
 
 _import_warmup_thread: threading.Thread | None = None
@@ -62,15 +57,6 @@ def start_import_warmup() -> threading.Thread:
 def main() -> None:
     """Entrypoint for the Reachy Mini conversation app."""
     args, _ = parse_args()
-    if args.command == "tool-spaces":
-        from reachy_mini_conversation_app.tool_spaces import handle_tool_spaces_command
-
-        logger = setup_logger(args.debug)
-        try:
-            raise SystemExit(handle_tool_spaces_command(args))
-        except Exception as exc:
-            logger.error("tool-spaces command failed: %s", exc)
-            raise SystemExit(1) from exc
     run(args)
 
 
@@ -173,94 +159,16 @@ def run(
         instance_path=instance_path,
     )
 
-    stream_manager: LocalStream | None = None
-    own_ui_server = None
-
-    effective_settings_app = settings_app
-    if args.ui and settings_app is None:
-        effective_settings_app = FastAPI()
-
-        @effective_settings_app.middleware("http")
-        async def _no_cache(request: Request, call_next: Callable[[Request], Awaitable[Response]]) -> Response:
-            """Serve everything no-store so browsers don't keep stale UI modules."""
-            response = await call_next(request)
-            response.headers["Cache-Control"] = "no-store"
-            return response
-
     stream_manager = LocalStream(
         handler,
         robot,
-        settings_app=effective_settings_app,
+        settings_app=settings_app,
         instance_path=instance_path,
     )
 
-    # The page is served immediately, so the API must be live before the slow startup work below.
-    if effective_settings_app is not None:
+    # The /rpc surface must be live before the slow startup work below.
+    if settings_app is not None:
         stream_manager._init_settings_ui_if_needed()
-
-    go_to_sleep_lock = threading.Lock()
-    go_to_sleep_requested = threading.Event()
-
-    def go_to_sleep_and_stop_app() -> dict[str, Any]:
-        """Put Reachy to sleep, then stop the current app."""
-        if not go_to_sleep_lock.acquire(blocking=False):
-            return {"status": "already_requested"}
-
-        try:
-            if go_to_sleep_requested.is_set():
-                return {"status": "already_requested"}
-            go_to_sleep_requested.set()
-
-            logger.info("Going to sleep before stopping conversation app.")
-            sleep_error: str | None = None
-
-            try:
-                robot.disable_wobbling()
-            except Exception as e:
-                logger.debug("Error disabling wobbling before sleep: %s", e)
-
-            movement_manager.stop(reset_to_neutral=False)
-
-            try:
-                robot.goto_sleep()
-            except Exception as e:
-                sleep_error = f"{type(e).__name__}: {e}"
-                logger.error("Failed to move Reachy Mini to sleep pose: %s", e)
-
-            stop_current_app_requested = False
-            if app_stop_event is None or not app_stop_event.is_set():
-                stop_current_app_requested = app_lifecycle.request_stop_current_app(robot, logger)
-            local_stop_requested = True
-            if app_stop_event is not None:
-                app_stop_event.set()
-            else:
-                try:
-                    stream_manager.close()
-                except Exception as e:
-                    local_stop_requested = False
-                    logger.error("Error while closing stream manager after go_to_sleep: %s", e)
-
-            result: dict[str, Any] = {
-                "status": "sleeping" if sleep_error is None else "stop_requested",
-                "stop_current_app_requested": stop_current_app_requested,
-                "local_stop_requested": local_stop_requested,
-            }
-            if sleep_error is not None:
-                result["error"] = f"go_to_sleep movement failed: {sleep_error}"
-            return result
-        finally:
-            go_to_sleep_lock.release()
-
-    deps.go_to_sleep = go_to_sleep_and_stop_app
-
-    if args.ui and settings_app is None and effective_settings_app is not None:
-        import uvicorn
-
-        own_ui_server = uvicorn.Server(
-            uvicorn.Config(effective_settings_app, host="0.0.0.0", port=7860, log_level="warning")
-        )
-        threading.Thread(target=own_ui_server.run, daemon=True, name="ui-server").start()
-        logger.info("Web UI available at http://localhost:7860")
 
     try:
         app_lifecycle.initialize_tools_with_default_fallback(instance_path, logger)
@@ -281,9 +189,7 @@ def run(
         Deliberately does NOT put the robot to sleep: an external stop
         (mobile app, dashboard, app switch) means "stop this app", not
         "power the robot down" — the daemon returns it to the neutral
-        pose afterwards, awake and ready for the next app. Sleeping is
-        reserved for the explicit paths (the voice go_to_sleep tool and
-        the inactivity timeout).
+        pose afterwards, awake and ready for the next app.
         """
         if app_stop_event is not None:
             app_stop_event.wait()
@@ -302,13 +208,8 @@ def run(
     except KeyboardInterrupt:
         logger.info("Keyboard interruption in main thread... closing server.")
     finally:
-        if own_ui_server is not None:
-            own_ui_server.should_exit = True
-
-        # Stop the motion writes without changing the robot's posture. If
-        # the shutdown came from the voice go_to_sleep tool the robot is
-        # already in the sleep pose; on a plain stop it stays awake and
-        # the daemon returns it to neutral once the process exits.
+        # Stop the motion writes without changing the robot's posture: it stays
+        # awake and the daemon returns it to neutral once the process exits.
         movement_manager.stop(reset_to_neutral=False)
         try:
             robot.disable_wobbling()

@@ -121,17 +121,10 @@ def test_mic_reports_and_toggles_mute_state_over_rpc() -> None:
     assert LocalStream(MagicMock(), robot)._mic_muted is False
 
 
-def _gate_stream(last_activity: float | None = None) -> LocalStream:
-    """A headless LocalStream whose handler has a real activity clock.
-
-    MagicMock's attributes are mocks, and seconds_since_activity() subtracts
-    last_activity_time from time.monotonic(), so a bare MagicMock errors on the
-    arithmetic instead of measuring anything.
-    """
+def _gate_stream() -> LocalStream:
+    """A headless LocalStream over a mock handler."""
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    handler = MagicMock()
-    handler.last_activity_time = time.monotonic() if last_activity is None else last_activity
-    return LocalStream(handler, robot)
+    return LocalStream(MagicMock(), robot)
 
 
 @pytest.mark.asyncio
@@ -176,25 +169,6 @@ async def test_closing_and_opening_the_session_keeps_the_handler() -> None:
     await stream.open_session()
     assert stream._session_wanted.is_set() is True
     assert stream.handler is handler
-
-
-@pytest.mark.asyncio
-async def test_a_closed_session_does_not_age_the_app_toward_sleep(monkeypatch: Any) -> None:
-    """seconds_since_activity is session-scoped; a deliberate close must not
-    look like idleness, or the inactivity timeout stops the app.
-    """
-    stream = _gate_stream(last_activity=time.monotonic() - 10_000.0)
-    monkeypatch.setattr(console_mod, "has_hf_realtime_target", lambda: True)
-    stream._session_closed_keepalive = 0.01
-    assert stream.seconds_since_activity() > 9_000.0
-
-    stream._session_wanted.clear()
-    loop_task = asyncio.create_task(stream._run_handler_startup_loop())
-    await _wait_until(lambda: stream.seconds_since_activity() < 5.0)
-
-    stream._stop_event.set()
-    stream._session_wanted.set()
-    loop_task.cancel()
 
 
 @pytest.mark.asyncio
@@ -244,7 +218,6 @@ def test_conversation_session_opens_closes_and_reads_back() -> None:
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
     handler = MagicMock()
     handler.connection = None
-    handler.last_activity_time = time.monotonic()
     handler.shutdown = AsyncMock()
     stream = LocalStream(handler, robot, settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -277,7 +250,6 @@ def test_status_over_rpc_carries_session_wanted() -> None:
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
     handler = MagicMock()
     handler.connection = None
-    handler.last_activity_time = time.monotonic()
     handler.shutdown = AsyncMock()
     stream = LocalStream(handler, robot, settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -859,14 +831,6 @@ def _bare_stream() -> LocalStream:
     return LocalStream(MagicMock(), robot)
 
 
-def test_seconds_since_activity_reads_handler() -> None:
-    """seconds_since_activity is measured from the handler's last activity time."""
-    stream = _bare_stream()
-    stream.handler.last_activity_time = time.monotonic() - 5.0
-
-    assert stream.seconds_since_activity() >= 5.0
-
-
 def _monitor_unavailable(monitor: Any, audio: Any, now: float, found: Any = None) -> str:
     """Stand in for keep_monitor: no speaker monitor."""
     return "unavailable"
@@ -993,7 +957,6 @@ class _FakeSessionHandler:
     def __init__(self) -> None:
         self.connection: object | None = None
         self.received: list[tuple[int, Any]] = []
-        self.last_activity_time = time.monotonic()
         self.started = asyncio.Event()
         self.stopped = asyncio.Event()
 
@@ -1630,7 +1593,6 @@ def test_conversation_session_open_without_preroll_is_unchanged() -> None:
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
     handler = MagicMock()
     handler.connection = None
-    handler.last_activity_time = time.monotonic()
     handler.shutdown = AsyncMock()
     stream = LocalStream(handler, robot, settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -3797,7 +3759,6 @@ async def test_pair_idle_refresh_and_a_usb_recovery_restart(monkeypatch: pytest.
     robot = _audio_robot(start_recording=MagicMock(), start_playing=MagicMock())
     robot.media.audio = SimpleNamespace(_pipeline="pipeline")
     handler = MagicMock()
-    handler.last_activity_time = time.monotonic()
     stream = LocalStream(handler, robot, settings_app=app)
     stream._init_settings_ui_if_needed()
     stream._session_wanted.clear()
