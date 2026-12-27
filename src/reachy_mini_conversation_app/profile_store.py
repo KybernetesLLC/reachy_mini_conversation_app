@@ -1,7 +1,6 @@
 """His profile, under the app's names; reachy_companion.speech.profile has the code."""
 
-from reachy_mini_conversation_app.config import config
-from reachy_mini_conversation_app.profile import (
+from reachy_companion.speech.profile import (
     DEFAULT_PROFILE_NAME,
     ProfileDefinition,
     ProfileFormatError,
@@ -10,6 +9,8 @@ from reachy_mini_conversation_app.profile import (
     normalize_tool_names,
     read_profile_from_directory,
 )
+
+from reachy_mini_conversation_app.config import config
 
 __all__ = [
     "DEFAULT_PROFILE_NAME",

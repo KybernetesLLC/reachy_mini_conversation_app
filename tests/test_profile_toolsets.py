@@ -31,7 +31,6 @@ def configured_profiles(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Path
         ["camera", TOOL_NAME, "other_space__lookup"],
     )
     monkeypatch.setattr(config, "PROFILES_DIRECTORY", profiles_root)
-    monkeypatch.setattr(config, "built_in_profiles_directory", profiles_root)
     return instance_path
 
 

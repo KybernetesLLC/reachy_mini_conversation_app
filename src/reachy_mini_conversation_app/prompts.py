@@ -1,12 +1,13 @@
 """His instructions' texts, under the app's names; reachy_companion.speech.profile has the code."""
 
-from reachy_mini_conversation_app.config import config
-from reachy_mini_conversation_app.profile import (
+from reachy_companion.speech.profile import (
     COMPANION_MEMORY_ENV,
     THOUGHT_MEMORY_ENV,
     ProfileReader,
     read_session_block,
 )
+
+from reachy_mini_conversation_app.config import config
 
 __all__ = [
     "COMPANION_MEMORY_ENV",

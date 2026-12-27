@@ -11,11 +11,12 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
+from reachy_companion.base.told_part import Part
+from reachy_companion.speech import told_parts, told_text
 from websockets.exceptions import ConnectionClosedError
 
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
 import reachy_mini_conversation_app.prompts as prompts_mod
-from reachy_mini_conversation_app import told_parts, told_text
 from reachy_mini_conversation_app.config import config, get_default_voice
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
 from reachy_mini_conversation_app.instructions_writer import is_tail_item
@@ -6833,7 +6834,7 @@ def _line_session(
     the tail is recorded as (moment, whether it holds the line, whether it holds the nudge's note).
     """
     handler = _session_handler(monkeypatch, ())
-    line = told_parts.Part("line", 1, {"item": "i1", "call": 1, "text": "ACT"}, None, None)
+    line = Part("line", 1, {"item": "i1", "call": 1, "text": "ACT"}, None, None)
     handler.parts_source = lambda: SimpleNamespace(held={"line": line})
     record: list[str] = []
     tails: list[tuple[str, bool, bool]] = []

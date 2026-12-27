@@ -10,8 +10,7 @@ import re
 from pathlib import Path
 
 from dotenv import find_dotenv, load_dotenv
-
-from reachy_mini_conversation_app.service_settings import (
+from reachy_companion.speech.service_settings import (
     HF_AVAILABLE_VOICES,
     HF_DEFAULTS,
     HF_DEPLOYED_CONNECTION_MODE,

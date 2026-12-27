@@ -22,7 +22,8 @@ from __future__ import annotations
 
 from typing import Any
 
-from reachy_mini_conversation_app.told_parts import Part, Parts
+from reachy_companion.base.told_part import Part
+from reachy_companion.speech.told_parts import Parts
 
 
 def _part(raw: Any) -> Part | None:
