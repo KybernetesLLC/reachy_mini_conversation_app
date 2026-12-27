@@ -10,6 +10,7 @@ import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
+from reachy_companion.base import numeric
 from reachy_mini.utils import create_head_pose
 
 from reachy_mini_conversation_app import companion, moves
@@ -1145,6 +1146,8 @@ def test_the_body_limits_follow_the_companions_facing_settings(tmp_path: Path) -
     (package / "perception").mkdir(parents=True)
     (package / "__init__.py").write_text("")
     (package / "perception" / "__init__.py").write_text("")
+    # The number helpers come from the real companion: only its facing settings are other ones.
+    (package / "base").symlink_to(Path(numeric.__file__).parent)
 
     def limits(left: float | None, right: float | None) -> tuple[float, float]:
         env = {k: v for k, v in os.environ.items() if k != companion.TOOLS_ENV} | {

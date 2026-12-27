@@ -4,46 +4,23 @@ import argparse
 import logging
 import math
 import os
-import stat
 import warnings
-from collections.abc import Callable, Mapping
-from pathlib import Path
+from collections.abc import Mapping
 
-from reachy_mini_conversation_app import companion
+from reachy_companion.base.numeric import b64_size, clamp, finite_number
+
+__all__ = [
+    "b64_size",
+    "clamp",
+    "env_flag",
+    "env_number",
+    "finite_number",
+    "log_connection_troubleshooting",
+    "parse_args",
+    "setup_logger",
+]
 
 logger = logging.getLogger(__name__)
-
-
-_clamp: Callable[[float, float, float], float] | None = None
-
-
-def clamp(x: float, lo: float, hi: float) -> float:
-    """Return ``x`` held within ``lo`` to ``hi``: the companion's numeric.clamp, else the same expression.
-
-    The companion's function is looked up once, at the first call.
-    """
-    global _clamp
-    if _clamp is None:
-        _clamp = companion.value(
-            "base.numeric", "clamp", lambda v, low, high: max(low, min(high, v))
-        )
-    return _clamp(x, lo, hi)
-
-
-def finite_number(value: object) -> float | None:
-    """Return a finite int or float as a float; None for a bool, a string, None, NaN or infinity.
-
-    The one number check for what arrives over JSON-RPC or a command: a bool or a string is no number.
-    """
-    if isinstance(value, bool) or not isinstance(value, (int, float)):
-        return None
-    number = float(value)
-    return number if math.isfinite(number) else None
-
-
-def b64_size(text: str) -> int:
-    """Return the exact decoded size in bytes of a base64 string (its padding is not data). Pure."""
-    return len(text) * 3 // 4 - text[-2:].count("=")
 
 
 def env_number(name: str, default: float, environ: Mapping[str, str] | None = None) -> float:
@@ -73,21 +50,6 @@ def env_flag(name: str, off: str) -> bool:
         return False
     logger.warning("%s=%r is not %r; keeping the default", name, raw, off)
     return True
-
-
-def write_text_atomic(path: Path, text: str) -> None:
-    """Write ``text`` as UTF-8, whole or not at all, keeping the file's mode (the companion's
-    jsonfile.write_bytes_atomic); a plain write when the companion has none.
-    """
-    write = companion.value("base.jsonfile", "write_bytes_atomic", None)
-    if write is None:
-        path.write_text(text, encoding="utf-8")
-        return
-    try:
-        mode: int | None = stat.S_IMODE(path.stat().st_mode)
-    except OSError:
-        mode = None
-    write(path, text.encode("utf-8"), mode=mode, mkdir=False)
 
 
 def parse_args() -> tuple[argparse.Namespace, list]:  # type: ignore

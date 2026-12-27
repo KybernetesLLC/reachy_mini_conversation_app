@@ -219,17 +219,6 @@ def test_the_model_image_is_sized_as_the_companions_glance(companion_on) -> None
         assert model_image._target_size(width, height, long_side) == glance_size(width, height)
 
 
-def test_an_atomic_write_leaves_no_temp_file(tmp_path, companion_on) -> None:
-    """Replace a file whole, and leave no temporary file beside it."""
-    from reachy_mini_conversation_app.utils import write_text_atomic
-
-    target = tmp_path / "settings.json"
-    write_text_atomic(target, "oneé\n")
-    write_text_atomic(target, "twoé\n")
-    assert target.read_text(encoding="utf-8") == "twoé\n"
-    assert [p.name for p in target.parent.iterdir()] == ["settings.json"]
-
-
 def test_every_name_the_app_reads_from_the_companion_resolves(companion_on) -> None:
     """The names come from the source, so a module moved in the companion fails here, not as a quiet default."""
     import re

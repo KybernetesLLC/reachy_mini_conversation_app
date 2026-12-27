@@ -6038,7 +6038,7 @@ async def test_a_thoughts_reply_is_asked_out_of_band_in_writing_with_the_room_in
 
     body = sent[0][1]["response"]
     assert body["conversation"] == "none"
-    profile = prompts_mod._profile_instructions()
+    profile = prompts_mod.get_profile_instructions()
     assert (
         body["instructions"]
         == f"## Your memory\n[10:01] (someone else talked with you here)\n\n{profile}"
