@@ -39,8 +39,17 @@ def _import_the_app(tmp_path, tools_folder: str | None) -> subprocess.CompletedP
 
 def test_importing_the_app_puts_the_companions_src_on_the_import_path(tmp_path) -> None:
     """Import the app's package, and find the companion's src on the path."""
+    package = tmp_path / "checkout" / "src" / "reachy_companion"
+    package.mkdir(parents=True)
+    (package / "__init__.py").write_text("")
     done = _import_the_app(tmp_path, str(tmp_path / "checkout" / "app_tools"))
     assert done.returncode == 0 and done.stdout.strip() == "True", done.stderr
+
+
+def test_the_app_does_not_start_when_the_named_folder_has_no_companion(tmp_path) -> None:
+    """Fail to import the app's package when the tools folder names a checkout without reachy_companion."""
+    done = _import_the_app(tmp_path, str(tmp_path / "nonexistent" / "app_tools"))
+    assert done.returncode != 0 and "names no companion" in done.stderr
 
 
 def test_the_app_does_not_start_without_a_companion(tmp_path) -> None:

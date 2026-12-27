@@ -1155,9 +1155,11 @@ def test_the_body_limits_follow_the_companions_facing_settings(tmp_path: Path) -
         # The child imports the same moves.py as this process, not the one a venv's editable path names.
         src = str(Path(companion.__file__).resolve().parents[1])
         env["PYTHONPATH"] = os.pathsep.join([src, *([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])])
+        facing = package / "perception" / "facing.py"
+        facing.unlink(missing_ok=True)
         if left is not None:
-            (package / "perception" / "facing.py").write_text(f"TURN_LEFT_DEG = {left!r}\nTURN_RIGHT_DEG = {right!r}\n")
-            env[companion.TOOLS_ENV] = str(tmp_path / "app_tools")
+            facing.write_text(f"TURN_LEFT_DEG = {left!r}\nTURN_RIGHT_DEG = {right!r}\n")
+        env[companion.TOOLS_ENV] = str(tmp_path / "app_tools")
         code = "from reachy_mini_conversation_app import moves; print(moves.BODY_YAW_LOW, moves.BODY_YAW_HIGH)"
         out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
         low, high = out.stdout.split()

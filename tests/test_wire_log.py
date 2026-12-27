@@ -220,7 +220,7 @@ def test_a_failed_batch_rolls_back_and_the_writer_goes_on(tmp_path: Path, caplog
 def test_rows_past_retention_are_pruned_and_live_blobs_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     """Daily, rows older than the retention go, with blobs nothing uses; a blob in use stays."""
     path = tmp_path / "wire.db"
-    log = WireLog(path, **FAST)
+    log = WireLog(path, retention=90, **FAST)
     old = time.time() - 91 * 86400
     monkeypatch.setattr(wire_log.time, "time", lambda: old)
     sid = log.open_session()
@@ -235,12 +235,12 @@ def test_rows_past_retention_are_pruned_and_live_blobs_kept(tmp_path: Path, monk
     assert db.execute("SELECT COUNT(*) FROM blobs").fetchone()[0] == 1
 
 
-def test_retention_follows_the_companions_turn_setting(monkeypatch: pytest.MonkeyPatch) -> None:
-    """One setting for how long talk is kept: the companion's turn retention."""
-    monkeypatch.setenv(wire_log.RETENTION_ENV, "30")
+def test_retention_follows_the_companions_turn_setting(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+    """One setting for how long talk is kept: the companion's turn retention, from its setting file."""
+    from test_companion import _kept_days
+
+    _kept_days(monkeypatch, tmp_path, 30)
     assert wire_log.retention_days() == 30
-    monkeypatch.setenv(wire_log.RETENTION_ENV, "x")
-    assert wire_log.retention_days() == 90
 
 
 def test_off_unless_its_path_is_set(monkeypatch: pytest.MonkeyPatch) -> None:
