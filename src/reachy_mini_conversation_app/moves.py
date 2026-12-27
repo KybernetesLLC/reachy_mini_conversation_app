@@ -173,7 +173,7 @@ def catch_up_share(start: FullBodyPose, target: FullBodyPose) -> float:
         turn / EASE_HEAD_TURN_SPEED,
         max(abs(end - begin) for begin, end in zip(start[1], target[1])) / EASE_ANTENNA_SPEED,
     )
-    return 1.0 / max(1.0, seconds * CONTROL_LOOP_FREQUENCY_HZ)
+    return 1.0 / max(1.0, float(seconds) * CONTROL_LOOP_FREQUENCY_HZ)
 
 
 # Natural rate of the resting-pitch ease (critically damped): 95% of the way in about 2 s.
