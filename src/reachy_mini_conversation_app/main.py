@@ -155,10 +155,7 @@ def run(
         else "Hugging Face session proxy"
     )
     logger.info("Using Hugging Face realtime handler (%s)", transport_label)
-    handler = HuggingFaceRealtimeHandler(
-        deps,
-        instance_path=instance_path,
-    )
+    handler = HuggingFaceRealtimeHandler(deps)
 
     stream_manager = LocalStream(
         handler,

@@ -164,6 +164,43 @@ def _fake_allocator(
     return FakeAsyncClient
 
 
+async def _wait_notes(handler: HuggingFaceRealtimeHandler) -> None:
+    """Wait for the pending companion notes to be queued or dropped."""
+    if handler._note_tasks:
+        await asyncio.gather(*list(handler._note_tasks), return_exceptions=True)
+
+
+def _watch_connected(handler: HuggingFaceRealtimeHandler) -> asyncio.Event:
+    """Return an event set when the handler tells its session observer "started"."""
+    connected = asyncio.Event()
+    tell_observer = handler._notify_session
+
+    def spy(state: str, **extra: Any) -> None:
+        tell_observer(state, **extra)
+        if state == "started":
+            connected.set()
+
+    handler._notify_session = spy  # type: ignore[method-assign]
+    return connected
+
+
+@pytest.fixture
+def declared_kinds(monkeypatch: pytest.MonkeyPatch) -> None:
+    """Register the tools these tests name, each with the kind the companion's tool declares."""
+    kinds = {
+        "pollen_robotics_reachy_mini_search_tool__search_web": "search",
+        "web_search": "search",
+        "test__web_search": "search",
+        "flights": "lookup",
+        "weather": "lookup",
+        "express": "gesture",
+    }
+    registry = {
+        name: SimpleNamespace(kind=kind, needs_response=True, leak_safe=False) for name, kind in kinds.items()
+    }
+    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: registry)
+
+
 def _plain_handler() -> HuggingFaceRealtimeHandler:
     return HuggingFaceRealtimeHandler(
         ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
@@ -213,43 +250,6 @@ def _capture_tool_reports(handler: HuggingFaceRealtimeHandler) -> list[dict[str,
 
 def _report_payload(name: str) -> dict[str, Any]:
     return {"name": name}
-
-
-@pytest.mark.asyncio
-async def test_partial_transcription_uses_latest_snapshot(monkeypatch: Any) -> None:
-    """Partial transcription snapshots should replace older snapshots for the same item."""
-    monkeypatch.setattr(
-        hf_mod, "get_profile_instructions", lambda: "test"
-    )
-    monkeypatch.setattr(
-        hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Aiden"
-    )
-    monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
-
-    handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
-    )
-    handler.client = _make_fake_realtime_client(
-        events=(
-            _FakeEvent(
-                "conversation.item.input_audio_transcription.delta",
-                item_id="item-1",
-                delta="Hey",
-            ),
-            _FakeEvent(
-                "conversation.item.input_audio_transcription.delta",
-                item_id="item-1",
-                delta="Hey, how are you?",
-            ),
-        )
-    )
-    monkeypatch.setattr(type(handler.tool_manager), "start_up", MagicMock())
-    monkeypatch.setattr(type(handler.tool_manager), "shutdown", AsyncMock())
-
-    await handler._run_realtime_session()
-
-    assert handler.input_transcript_chunks_by_item.item_id == "item-1"
-    assert handler.input_transcript_chunks_by_item.deltas == ["Hey, how are you?"]
 
 
 @pytest.mark.asyncio
@@ -1327,32 +1327,6 @@ async def test_wait_for_response_done_times_out(monkeypatch: Any) -> None:
     assert await handler._wait_for_response_done_before_tool_result() is False
 
 
-@pytest.mark.asyncio
-async def test_emit_debounced_partial_emits_current_snapshot() -> None:
-    """A partial transcript is emitted when it is still the latest snapshot."""
-    handler = _plain_handler()
-    handler.partial_debounce_delay = 0
-    handler.input_transcript_chunks_by_item.item_id = "item-1"
-    handler.input_transcript_chunks_by_item.deltas = ["hi"]
-
-    await handler._emit_debounced_partial("hi", "item-1", 0)
-
-    assert {"role": "user_partial", "content": "hi"} in _messages(_drain(handler))
-
-
-@pytest.mark.asyncio
-async def test_emit_debounced_partial_skips_stale_snapshot() -> None:
-    """A partial transcript is dropped once a newer delta has arrived."""
-    handler = _plain_handler()
-    handler.partial_debounce_delay = 0
-    handler.input_transcript_chunks_by_item.item_id = "item-1"
-    handler.input_transcript_chunks_by_item.deltas = ["hi", "hi there"]
-
-    await handler._emit_debounced_partial("hi", "item-1", 0)
-
-    assert handler.output_queue.empty()
-
-
 def test_mark_activity_swallows_observer_errors() -> None:
     """The activity observer is notified, and a raising observer is ignored."""
     handler = _plain_handler()
@@ -1559,8 +1533,9 @@ async def test_handler_reopens_a_session_after_closing_a_live_connection(
     monkeypatch.setattr(type(handler), "_build_realtime_client", _build)
 
     # First session: starts in the background and stays open (no queued events).
+    connected = _watch_connected(handler)
     task = asyncio.create_task(handler.start_up())
-    await asyncio.wait_for(handler._connected_event.wait(), timeout=1.0)
+    await asyncio.wait_for(connected.wait(), timeout=1.0)
     assert handler.connection is not None
 
     # Close it the way the close verb will, while the session is still live.
@@ -1883,7 +1858,7 @@ async def test_a_note_waits_for_quiet_and_asks_for_no_response(
     await asyncio.sleep(0.05)
     handler.connection.conversation.item.create.assert_not_awaited()
     handler._response_done_event.set()
-    await handler._wait_notes()
+    await _wait_notes(handler)
 
     item = handler.connection.conversation.item.create.await_args.kwargs["item"]
     assert item["role"] == "user"
@@ -1905,7 +1880,7 @@ async def test_note_now_sent_while_user_speaking() -> None:
     handler._last_speech_at = time.monotonic()
 
     handler.add_note("Alli (she/her) has joined.", now=True)
-    await handler._wait_notes()
+    await _wait_notes(handler)
 
     item = handler.connection.conversation.item.create.await_args.kwargs["item"]
     assert item["role"] == "user"
@@ -1913,7 +1888,7 @@ async def test_note_now_sent_while_user_speaking() -> None:
     assert "id" not in item  # no companion id: the server makes one
 
     handler.add_note("Sam has left.", now=True, item_id="note_people_1a2b")
-    await handler._wait_notes()
+    await _wait_notes(handler)
     item = handler.connection.conversation.item.create.await_args.kwargs["item"]
     assert item["id"] == "note_people_1a2b"  # W4: the wire log joins on it
 
@@ -1927,7 +1902,7 @@ async def test_note_now_refused_while_response_active(caplog: Any) -> None:
 
     with caplog.at_level(logging.INFO):
         handler.add_note("x", now=True)
-        await handler._wait_notes()
+        await _wait_notes(handler)
         handler._response_done_event.set()
         await asyncio.sleep(0.05)
 
@@ -1939,7 +1914,7 @@ async def test_note_now_refused_while_response_active(caplog: Any) -> None:
     # A queued response.create counts as pending too.
     handler._pending_responses.put_nowait({})
     handler.add_note("x", now=True)
-    await handler._wait_notes()
+    await _wait_notes(handler)
     handler.connection.conversation.item.create.assert_not_awaited()
 
 
@@ -1956,7 +1931,7 @@ async def test_note_default_still_waits_for_quiet(monkeypatch: Any) -> None:
     handler.connection.conversation.item.create.assert_not_awaited()
     handler._user_speaking = False
     handler._last_speech_at = time.monotonic() - hf_mod.NOTE_QUIET_SECONDS
-    await handler._wait_notes()
+    await _wait_notes(handler)
     handler.connection.conversation.item.create.assert_awaited_once()
 
 
@@ -2005,7 +1980,7 @@ async def test_a_note_held_too_long_is_dropped(monkeypatch: Any) -> None:
     handler._user_speaking = True
 
     handler.add_note("x")
-    await handler._wait_notes()
+    await _wait_notes(handler)
 
     handler.connection.conversation.item.create.assert_not_awaited()
     assert not handler._note_tasks
@@ -2022,7 +1997,7 @@ async def test_a_notes_text_never_reaches_the_transcript_observer() -> None:
     )
 
     handler.add_note("x")
-    await handler._wait_notes()
+    await _wait_notes(handler)
 
     assert seen == []
 
@@ -2036,7 +2011,7 @@ async def test_a_notes_failed_send_is_dropped_and_logged(caplog: Any) -> None:
 
     with caplog.at_level(logging.INFO):
         handler.add_note("x")
-        await handler._wait_notes()
+        await _wait_notes(handler)
 
     assert any(
         "Companion note dropped" in r.getMessage() and "boom" in r.getMessage()
@@ -2059,7 +2034,7 @@ async def test_a_note_whose_session_closed_before_quiet_is_dropped_and_logged(
         await asyncio.sleep(0.03)
         handler.connection = None
         handler._response_done_event.set()
-        await handler._wait_notes()
+        await _wait_notes(handler)
 
     assert any("session closed" in r.getMessage() for r in caplog.records)
 
@@ -2084,7 +2059,7 @@ async def test_a_note_dropped_when_the_session_is_replaced_before_quiet(
         new_session = AsyncMock()
         handler.connection = new_session
         handler._response_done_event.set()
-        await handler._wait_notes()
+        await _wait_notes(handler)
 
     original.conversation.item.create.assert_not_awaited()
     new_session.conversation.item.create.assert_not_awaited()
@@ -2501,6 +2476,7 @@ async def test_the_apps_own_filler_is_never_guarded(monkeypatch: Any) -> None:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("declared_kinds")
 async def test_a_search_call_gets_one_filler_never_over_speech(
     monkeypatch: Any,
 ) -> None:
@@ -2532,6 +2508,7 @@ async def test_a_search_call_gets_one_filler_never_over_speech(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("declared_kinds")
 async def test_a_slow_lookup_gets_a_filler_a_quick_one_and_a_song_do_not(
     monkeypatch: Any,
 ) -> None:
@@ -2552,6 +2529,7 @@ async def test_a_slow_lookup_gets_a_filler_a_quick_one_and_a_song_do_not(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("declared_kinds")
 async def test_the_companion_weather_tool_is_a_lookup(monkeypatch: Any) -> None:
     """The companion's own weather tool (2026-10-24) replaced Pollen's get_weather."""
     monkeypatch.setattr(hf_mod, "FILLER_AFTER_S", 0.05)
@@ -3460,6 +3438,7 @@ def _kinds(sent: list[tuple[str, Any]]) -> list[str]:
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("declared_kinds")
 async def test_an_announcement_during_a_search_is_its_own_reply_after_the_answer(
     monkeypatch: Any,
 ) -> None:
@@ -3474,6 +3453,7 @@ async def test_an_announcement_during_a_search_is_its_own_reply_after_the_answer
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("declared_kinds")
 async def test_a_typed_line_during_a_search_merges_with_the_answer(
     monkeypatch: Any,
 ) -> None:
@@ -4022,6 +4002,7 @@ async def _run_with_tools(
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("say", [None, "Greet Matt and Alli."])
+@pytest.mark.usefixtures("declared_kinds")
 async def test_express_in_a_response_that_already_spoke_gets_no_follow_up(
     monkeypatch: Any, caplog: pytest.LogCaptureFixture, say: str | None
 ) -> None:
@@ -4107,6 +4088,7 @@ async def test_a_gesture_with_a_lookup_in_one_batch_keeps_the_follow_up(
     ("first", "second", "expected"),
     [("", "Hi!", ["output", "create"]), ("Hi!", "", ["output"])],
 )
+@pytest.mark.usefixtures("declared_kinds")
 async def test_a_newer_response_starting_does_not_change_the_calling_responses_flag(
     monkeypatch: Any, first: str, second: str, expected: list[str]
 ) -> None:
@@ -4121,6 +4103,7 @@ async def test_a_newer_response_starting_does_not_change_the_calling_responses_f
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("declared_kinds")
 async def test_express_finishing_before_response_done_is_still_skipped(
     monkeypatch: Any, caplog: pytest.LogCaptureFixture
 ) -> None:
@@ -4171,6 +4154,7 @@ async def test_express_finishing_before_response_done_is_still_skipped(
 
 
 @pytest.mark.asyncio
+@pytest.mark.usefixtures("declared_kinds")
 async def test_a_closed_session_leaves_no_stale_batch_for_the_next(
     monkeypatch: Any,
 ) -> None:
@@ -5013,9 +4997,9 @@ def _reconnect_handler(
 
 async def _session(handler: HuggingFaceRealtimeHandler) -> asyncio.Task[None]:
     """Run one _run_realtime_session, as start_up does once per connect, until it is connected."""
-    handler._connected_event.clear()
+    connected = _watch_connected(handler)
     task = asyncio.create_task(handler._run_realtime_session())
-    await asyncio.wait_for(handler._connected_event.wait(), timeout=1.0)
+    await asyncio.wait_for(connected.wait(), timeout=1.0)
     return task
 
 
@@ -5064,8 +5048,9 @@ async def test_close_with_no_close_frame_opens_no_new_session(monkeypatch: Any) 
     started: list[str] = []
     handler.set_session_observer(started.append)
 
+    connected = _watch_connected(handler)
     task = asyncio.create_task(handler.start_up())
-    await asyncio.wait_for(handler._connected_event.wait(), timeout=1.0)
+    await asyncio.wait_for(connected.wait(), timeout=1.0)
     await handler.shutdown()
     with contextlib.suppress(ConnectionClosedError):
         await asyncio.wait_for(task, timeout=5.0)
@@ -5083,8 +5068,9 @@ async def test_a_close_with_no_close_frame_is_not_a_backend_failure(
     The companion's log scans count a warning or a raised error here as the backend failing.
     """
     handler, _conns = _reconnect_handler(monkeypatch, no_frame=True)
+    connected = _watch_connected(handler)
     task = asyncio.create_task(handler.start_up())
-    await asyncio.wait_for(handler._connected_event.wait(), timeout=1.0)
+    await asyncio.wait_for(connected.wait(), timeout=1.0)
     with caplog.at_level(logging.INFO, logger=hf_mod.__name__):
         await handler.shutdown()
         await asyncio.wait_for(task, timeout=5.0)  # returns, does not raise
@@ -6407,29 +6393,15 @@ def _kind_tool(kind: str | None) -> Any:
     return type("T", (), {"kind": kind})
 
 
-def test_tool_kind_reads_what_the_tool_declares_before_its_name() -> None:
+def test_tool_kind_reads_what_the_tool_declares() -> None:
     registry = {"lookup_thing": _kind_tool("lookup"), "web_search": _kind_tool("plain")}
     assert hf_mod.tool_kind("lookup_thing", registry) == "lookup"
-    assert hf_mod.tool_kind("web_search", registry) == "plain"  # a declaration wins over the name
+    assert hf_mod.tool_kind("web_search", registry) == "plain"  # a declaration, not the name, decides
+    assert hf_mod.tool_kind("flights", {"flights": _kind_tool(None)}) == "plain"
 
 
-def test_tool_kind_falls_back_to_the_name_for_a_tool_that_declares_none() -> None:
-    registry = {"flights": _kind_tool(None)}
-    expected = {
-        "flights": "lookup",
-        "pollen_robotics_weather__get_weather": "lookup",
-        "pollen_robotics_reachy_mini_search_tool__search_web": "search",
-        "web_search": "search",
-        "express": "gesture",
-        "get_express": "plain",
-        "music": "plain",
-    }
-    for name, kind in expected.items():
-        assert hf_mod.tool_kind(name, registry) == kind, name
-
-
-def test_with_the_companion_every_tool_keeps_the_kind_its_name_gave(companion_on: Any) -> None:
-    """The join: the companion's app tools declare the kind the old name lists gave them."""
+def test_with_the_companion_every_tool_declares_its_kind(companion_on: Any) -> None:
+    """The join: the companion's app tools declare the kind he treats them by."""
     import ast
 
     old_names = {"boats": "lookup", "flights": "lookup", "transit": "lookup", "events": "lookup",
@@ -6449,8 +6421,7 @@ def test_with_the_companion_every_tool_keeps_the_kind_its_name_gave(companion_on
                     declared[attrs["name"]] = attrs.get("kind")
     for name, kind in old_names.items():
         assert declared.get(name) == kind, name
-        assert hf_mod.tool_kind(name, {}) == kind  # and an old companion's tool, by name alone, agrees
-    assert all(hf_mod.tool_kind(n, {n: _kind_tool(k)}) == (k or hf_mod.tool_kind(n, {})) for n, k in declared.items())
+    assert all(hf_mod.tool_kind(n, {n: _kind_tool(k)}) == (k or "plain") for n, k in declared.items())
 
 
 @pytest.mark.asyncio
@@ -6774,80 +6745,6 @@ async def test_in_band_follows_the_band_tag(monkeypatch: Any) -> None:
     await asyncio.wait_for(task, timeout=1.0)
 
 
-def test_the_companions_partial_is_throttled_per_item() -> None:
-    """Send the item's words so far to the companion, throttled per item (Unit 8, rule 5).
-
-    The backend's deltas carry only the newly stable words (speech_to_speech ff4aec3,
-    openai_realtime/handlers/conversation.py:378-379), so the text sent is the item's deltas
-    appended: at most one per 0.5 s per item, the first at once; a new item starts again, and
-    the item's end forgets its text.
-    """
-    handler = _plain_handler()
-    sent: list[tuple[Any, ...]] = []
-    handler.set_transcript_observer(
-        lambda role, text, final, artifact, item_id=None: sent.append((role, text, final, item_id))
-    )
-    now = [100.0]
-    handler._partial_clock = lambda: now[0]
-    handler._send_partial("item-1", "Hey")
-    now[0] = 100.3
-    handler._send_partial("item-1", " how")
-    now[0] = 100.5
-    handler._send_partial("item-1", " are")
-    now[0] = 100.6
-    handler._send_partial("item-2", "So")
-    handler._send_partial("item-2", " then")
-    handler._end_partial("item-2")
-    now[0] = 101.0
-    handler._send_partial("item-2", "Later")
-    assert sent == [
-        ("user", "Hey", False, "item-1"),
-        ("user", "Hey how are", False, "item-1"),
-        ("user", "So", False, "item-2"),
-        ("user", "Later", False, "item-2"),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_fragment_deltas_reach_the_companion_whole_and_the_ui_partial_is_unchanged(
-    monkeypatch: Any,
-) -> None:
-    """Send the companion the whole text so far from fragment deltas.
-
-    The deltas of one item come as the backend sends them, each only its new words, with no
-    pause: the companion gets the first at once and, after 0.5 s, the words appended (the UI's
-    debounce would send it nothing). The UI's own partial is unchanged (it shows only the last
-    fragment, as before).
-    """
-    handler = _session_handler(
-        monkeypatch,
-        (
-            _FakeEvent(
-                "conversation.item.input_audio_transcription.delta",
-                item_id="item-1",
-                delta="Hey",
-            ),
-            _FakeEvent(
-                "conversation.item.input_audio_transcription.delta",
-                item_id="item-1",
-                delta=" how are you?",
-            ),
-        ),
-    )
-    sent: list[tuple[Any, ...]] = []
-    handler.set_transcript_observer(
-        lambda role, text, final, artifact, item_id=None: sent.append((role, text, final, item_id))
-    )
-    clock = iter([100.0, 100.6])
-    handler._partial_clock = lambda: next(clock)
-    await handler._run_realtime_session()
-    assert sent[:2] == [
-        ("user", "Hey", False, "item-1"),
-        ("user", "Hey how are you?", False, "item-1"),
-    ]
-    assert handler.input_transcript_chunks_by_item.deltas == [" how are you?"]
-
-
 # --- the moment thinker's line (the next-exchange line, rules 5-10) and rule 14 -----------------
 
 _ACT = "If she answers, react to it first."
@@ -6940,12 +6837,36 @@ async def test_a_failed_transcription_withdraws_the_open_items_line(monkeypatch:
 
 
 @pytest.mark.asyncio
-async def test_the_open_item_survives_connect_before_the_tracker_reset(monkeypatch: Any) -> None:
-    """The build hazard (model.md, F's build rule 5): connect runs before the tracker's reset.
+async def test_an_unfinished_transcript_sends_its_activity_report_and_no_text(monkeypatch: Any) -> None:
+    """A user_transcription_delta event reports activity and sends no text to the transcript observer."""
+    handler = _session_handler(
+        monkeypatch,
+        (
+            _FakeEvent(
+                "conversation.item.input_audio_transcription.delta",
+                item_id="item-1",
+                delta="Hey",
+            ),
+        ),
+    )
+    reasons: list[str] = []
+    handler.set_activity_observer(reasons.append)
+    sent: list[tuple[Any, ...]] = []
+    handler.set_transcript_observer(lambda *args, **kwargs: sent.append(args))
 
-    The writer's connect runs inside _get_session_config, before the transcript tracker's
-    reset. The open item lives in the writer's View, so the open has none while the old tracker
-    still names the cut item, and the new session's item is held after that reset.
+    await handler._run_realtime_session()
+
+    assert "user_transcription_delta" in reasons
+    assert sent == []
+    assert _messages(_drain(handler)) == []
+
+
+@pytest.mark.asyncio
+async def test_the_last_sessions_open_item_is_cleared_at_connect(monkeypatch: Any) -> None:
+    """The writer's connect clears the last session's open item, and the new session's item is held.
+
+    The open item lives in the writer's View, so the open has none, and the new session's item
+    is held once its speech starts.
     """
     from dataclasses import replace
 
@@ -6955,16 +6876,12 @@ async def test_the_open_item_survives_connect_before_the_tracker_reset(monkeypat
     handler.parts_source = lambda: _line_record("old")
     handler._writer.connect(1.0, "test", "", {}, {})
     handler._writer.view = replace(handler._writer.view, open_item="old")  # the last session's
-    handler.input_transcript_chunks_by_item = hf_mod.InputTranscriptChunksByItem(
-        item_id="old", deltas=["words"]
-    )
-    at_open: list[tuple[str | None, str | None, bool]] = []
+    at_open: list[tuple[str | None, bool]] = []
     real_open = handler._writer.open
 
     async def _open(conn: Any, session_config: dict[str, Any]) -> None:
         at_open.append(
             (
-                handler.input_transcript_chunks_by_item.item_id,  # not reset yet
                 handler._writer.view.open_item,
                 iw.LINE_HEADING in session_config["instructions"],
             )
@@ -6972,14 +6889,13 @@ async def test_the_open_item_survives_connect_before_the_tracker_reset(monkeypat
         await real_open(conn, session_config)
 
     monkeypatch.setattr(handler._writer, "open", _open)
-    after: list[tuple[str | None, str | None, bool]] = []
+    after: list[tuple[str | None, bool]] = []
 
     async def _line_comes() -> None:
         handler.parts_changed(_line_record("heard", version=2))
         await _let_tasks_run()
         after.append(
             (
-                handler.input_transcript_chunks_by_item.item_id,
                 handler._writer.view.open_item,
                 iw.LINE_HEADING in (handler._writer.tail_sent or ""),
             )
@@ -6994,8 +6910,8 @@ async def test_the_open_item_survives_connect_before_the_tracker_reset(monkeypat
     )
     await handler._run_realtime_session()
 
-    assert at_open == [("old", None, False)]
-    assert after == [(None, "new", True)]
+    assert at_open == [(None, False)]
+    assert after == [("new", True)]
 
 
 def _follow_up_session(

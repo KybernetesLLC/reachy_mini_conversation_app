@@ -15,7 +15,6 @@ from dataclasses import field, dataclass
 import httpx
 import numpy as np
 from openai import AsyncOpenAI
-from pydantic import Field, BaseModel
 from numpy.typing import NDArray
 from huggingface_hub import get_token
 from typing_extensions import Literal, TypedDict
@@ -98,7 +97,6 @@ UNKNOWN_MARKUP = re.compile(
 _RESPONSE_DONE_TIMEOUT: Final[float] = 30.0
 _RESPONSE_REJECTION_RETRY_DELAY: Final[float] = 0.5
 MID_REPLY_LEFT_S = 0.5  # a barge-in this far from his reply's end cut it mid-way
-PARTIAL_SEND_S = 0.5  # the companion's user partials: one per item this often (Unit 8)
 _OWED_OUTPUT_TIMEOUT: float = (
     _RESPONSE_DONE_TIMEOUT  # longest hold of an in-band create
 )
@@ -108,13 +106,6 @@ _OWED_OUTPUT_TIMEOUT: float = (
 # the follow-up voiced only the timer and dropped the search answer). Internal: stripped
 # before the create is sent.
 _ANNOUNCEMENT: Final[str] = "_announcement"
-
-
-class InputTranscriptChunksByItem(BaseModel):
-    """Current item_id and its accumulated deltas. Only one item at a time."""
-
-    item_id: str | None = None
-    deltas: list[str] = Field(default_factory=list)
 
 
 # Tools taken off the list whose leaked names the gate still cuts, as leak-safe (2026-10-21: idle_do_nothing
@@ -192,28 +183,13 @@ FILLER_LINES = (
     "Just a second.",
 )
 FILLER_AFTER_S = 1.0  # a lookup tool still running this long gets a filler
-# A tool says what kind it is with its `kind` attribute (core_tools.Tool). These names are only the
-# fallback for a tool that declares none: the SDK's search_web, an older companion's app tools.
-SEARCH_TOOLS = ("search_web", "web_search")  # by name ending: always slow enough
-# Matched by name ending: "weather" is the companion's tool.
-LOOKUP_TOOLS = ("flights", "boats", "transit", "events", "why_lit", "weather")
-# Tools that only move the body. A response that already spoke and called only these gets
-# no follow-up: on 2026-10-23 08:42 the greeting's follow-up read its context aloud.
-GESTURE_TOOLS = frozenset({"express"})
+# A tool says what kind it is with its `kind` attribute (core_tools.Tool).
 
 
 def tool_kind(name: str, registry: dict[str, Any]) -> str:
-    """Return the kind of the named tool: what it declares, else what its name says ("plain" for neither)."""
+    """Return the kind the named tool declares ("plain" when it declares none)."""
     declared = getattr(registry.get(name), "kind", None)
-    if declared is not None:
-        return str(declared)
-    if name.endswith(SEARCH_TOOLS):
-        return "search"
-    if name.endswith(LOOKUP_TOOLS):
-        return "lookup"
-    if name in GESTURE_TOOLS:
-        return "gesture"
-    return "plain"
+    return "plain" if declared is None else str(declared)
 
 
 LOOKUP_PROMISE = re.compile(
@@ -491,7 +467,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     def __init__(
         self,
         deps: ToolDependencies,
-        instance_path: Optional[str] = None,
     ):
         """Initialize the handler."""
         super().__init__()
@@ -504,7 +479,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             "asyncio.Queue[Tuple[int, NDArray[np.int16]] | AdditionalOutputs]"
         ) = asyncio.Queue()
 
-        self.instance_path = instance_path
         self._realtime_connect_query: dict[str, str] = {}
         self._prune = talk_prune.TalkPrune()
         # The only sender of his instructions. The parts it composes are the console's record
@@ -515,20 +489,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self.parts_source: Callable[[], Any] | None = None
         # The latest user item whose transcript was heard: a drop's report names it.
         self._heard_item: str | None = None
-
-        # Debouncing for partial transcripts
-        self.partial_transcript_task: asyncio.Task[None] | None = None
-        self.partial_debounce_delay = 0.5  # seconds
-        # The companion's partial (route all, Unit 8; ConvoAll "Units 8-9", rule 5): the item's
-        # text so far, at most one per PARTIAL_SEND_S per item, the first at once. The debounce
-        # above fires only after a quiet half second, so in continuous speech it sends nothing.
-        # Kept apart from InputTranscriptChunksByItem: (item, its text so far, when last sent).
-        self._partial: tuple[str | None, str, float] = (None, "", float("-inf"))
-        self._partial_clock = time.monotonic
-        self.input_transcript_chunks_by_item = InputTranscriptChunksByItem()
-
-        # Internal lifecycle flags
-        self._connected_event: asyncio.Event = asyncio.Event()
 
         # Background tool manager
         self.tool_manager = BackgroundToolManager()
@@ -873,14 +833,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """Return whether the realtime connection is open."""
         return self.connection is not None
 
-    async def _cancel_partial_transcript_task(self) -> None:
-        if self.partial_transcript_task and not self.partial_transcript_task.done():
-            self.partial_transcript_task.cancel()
-            try:
-                await self.partial_transcript_task
-            except asyncio.CancelledError:
-                pass
-
     def get_current_voice(self) -> str:
         """Return the voice currently selected for this handler."""
         default_voice = get_default_voice()
@@ -891,64 +843,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             )
             or default_voice
         )
-
-    async def _emit_debounced_partial(
-        self, transcript: str, item_id: str, sequence_counter: int
-    ) -> None:
-        """Emit partial transcript after debounce delay."""
-        try:
-            await asyncio.sleep(self.partial_debounce_delay)
-
-            input_transcript = self.input_transcript_chunks_by_item
-            if (
-                input_transcript.item_id == item_id
-                and len(input_transcript.deltas) - 1 == sequence_counter
-            ):
-                await self.output_queue.put(
-                    AdditionalOutputs({"role": "user_partial", "content": transcript})
-                )
-                logger.debug(f"Debounced partial emitted: {transcript}")
-        except asyncio.CancelledError:
-            logger.debug("Debounced partial cancelled")
-            raise
-
-    def _send_partial(self, item_id: str | None, delta: str) -> None:
-        """Send the person's words so far to the companion (route all, Unit 8).
-
-        A delta carries only the newly stable words: the backend keeps `transcript_prefix` and
-        sends `" " + new_words` (speech_to_speech ff4aec3, openai_realtime/handlers/
-        conversation.py:378-379), and its demo client appends them (s2s-realtime-client.js:
-        144-145). So the item's deltas are appended here, the server's own form, and the whole
-        text so far goes as role user, final False, with its item id: at most one per
-        PARTIAL_SEND_S per item, the first at once. The UI's debounced partial is unchanged.
-        """
-        if not item_id:
-            return
-        item, text, at = self._partial
-        if item != item_id:
-            text, at = "", float("-inf")
-        text += delta or ""
-        now = self._partial_clock()
-        if not text.strip() or now - at < PARTIAL_SEND_S:
-            self._partial = (item_id, text, at)
-            return
-        self._partial = (item_id, text, now)
-        self._emit_transcript("user", text.strip(), False, item_id=item_id)
-
-    def _end_partial(self, item_id: str | None = None) -> None:
-        """Forget the companion partial's text: at its item's end (None: at a new session)."""
-        if item_id is None or self._partial[0] == item_id:
-            self._partial = (None, "", float("-inf"))
-
-    def _record_partial_transcript_delta(
-        self,
-        input_transcript: InputTranscriptChunksByItem,
-        item_id: str,
-        delta: str,
-    ) -> None:
-        """Record a Hugging Face partial transcript snapshot."""
-        input_transcript.item_id = item_id
-        input_transcript.deltas = [delta]
 
     async def start_up(self) -> None:
         """Run one realtime session; after a drop the console's loop reconnects, gate first.
@@ -973,10 +867,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         finally:
             # never keep a stale reference
             self.connection = None
-            try:
-                self._connected_event.clear()
-            except Exception:
-                pass
 
     async def _recover_refused_reply(self) -> bool:
         """Send a reply the server refused while a tool's output was owed, once the outputs are in.
@@ -1879,11 +1769,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 "Glance in %.1f s before the first reply", now - self._open_glance_at
             )
 
-    async def _wait_notes(self) -> None:
-        """Wait for the pending companion notes to be queued or dropped (the tests)."""
-        if self._note_tasks:
-            await asyncio.gather(*list(self._note_tasks), return_exceptions=True)
-
     def add_note(
         self, text: str, now: bool = False, item_id: str | None = None
     ) -> "asyncio.Task[Any]":
@@ -2565,10 +2450,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             logger.info("Realtime session updated successfully")
             logger.info("Realtime session size: %s", session_size(session_config))
 
-            # Reset the partial-transcript accumulator for each new session
-            self.input_transcript_chunks_by_item = InputTranscriptChunksByItem()
-            self._end_partial()  # the companion partial's text too
-
             # Manage events received from the realtime server.
             self.connection = conn
             self._prune.reset()  # the companion's context budget: this session's items
@@ -2605,10 +2486,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             # A turn left open by the session before is not this session's first turn
             # (the review: its greeting would be judged as the first reply).
             self._turn_user_done_at = self._turn_response_created_at = None
-            try:
-                self._connected_event.set()
-            except Exception:
-                pass
             self._notify_session("started")  # the companion's turn pairing starts again
 
             response_sender_task: asyncio.Task[None] | None = None
@@ -2767,28 +2644,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         == "conversation.item.input_audio_transcription.delta"
                     ):
                         self._mark_activity("user_transcription_delta")
-                        logger.debug(f"User partial transcript: {event.delta}")
-
-                        item_id = event.item_id
-                        delta = event.delta or ""
-
-                        input_transcript = self.input_transcript_chunks_by_item
-                        self._record_partial_transcript_delta(
-                            input_transcript, item_id, delta
-                        )
-
-                        current_partial = "".join(input_transcript.deltas)
-                        sequence_counter = len(input_transcript.deltas) - 1
-                        self._send_partial(item_id, delta)
-
-                        await self._cancel_partial_transcript_task()
-
-                        # Start new debounce timer with the last delta
-                        self.partial_transcript_task = asyncio.create_task(
-                            self._emit_debounced_partial(
-                                current_partial, item_id, sequence_counter
-                            )
-                        )
 
                     # A failed transcription has no completion. The companion pairs each user
                     # speech window with its item's completion, so it hears of this one too.
@@ -2799,7 +2654,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._mark_activity(
                             "user_transcription_failed", getattr(event, "item_id", None)
                         )
-                        self._end_partial(getattr(event, "item_id", None))
                         # rule 9: the failed end withdraws the open item's line; rule 14: it ends
                         failed = getattr(event, "item_id", None)
                         await self._writer.at_empty_end(failed, "a failed end")
@@ -2818,13 +2672,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             "user_transcription_completed",
                             getattr(event, "item_id", None),
                         )
-                        self._end_partial(getattr(event, "item_id", None))
                         raw_transcript = event.transcript or ""
                         transcript = raw_transcript.strip()
                         logger.debug("User transcript: %s", raw_transcript)
                         self.deps.movement_manager.set_listening(False)
-
-                        await self._cancel_partial_transcript_task()
 
                         ended = getattr(event, "item_id", None)
                         if not transcript:
@@ -3090,8 +2941,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
         # Stop background tool manager tasks (listener + cleanup)
         await self.tool_manager.shutdown()
-
-        await self._cancel_partial_transcript_task()
 
         if self.connection:
             try:
