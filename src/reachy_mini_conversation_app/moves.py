@@ -39,6 +39,7 @@ from numpy.typing import NDArray
 from reachy_mini import ReachyMini
 from reachy_mini.utils import create_head_pose
 from reachy_mini.motion.move import Move
+from reachy_mini.io.ws_client import WSClient
 from reachy_mini.utils.interpolation import (
     InterpolationTechnique,
     time_trajectory,
@@ -95,6 +96,9 @@ BODY_YAW_LOW, BODY_YAW_HIGH = _body_limits()
 # A body already past a limit comes back at most this far per send: the supervisor's turn speed
 # (facing.TURN_SPEED, 20 degrees a second) at the control loop's rate.
 BODY_INWARD_STEP = TURN_SPEED / CONTROL_LOOP_FREQUENCY_HZ
+# On a new daemon link he goes from where he is to where the loop wants him in this long, or longer
+# when the body has further to turn than TURN_SPEED allows.
+RETURN_SECONDS = 1.0
 
 
 def _within_body_range(
@@ -477,6 +481,29 @@ class MovementState:
         self.last_activity_time = time.monotonic()
 
 
+@dataclass(frozen=True)
+class ReturnToMotion:
+    """The way back from the pose he is in when a new daemon link is taken."""
+
+    start: FullBodyPose
+    began: float
+    duration: float
+
+    def blend(self, target: FullBodyPose, now: float) -> FullBodyPose:
+        """Return the pose between `start` and `target` at `now`."""
+        share = (now - self.began) / self.duration
+        head, antennas, body_yaw = self.start
+        target_head, target_antennas, target_yaw = target
+        return (
+            linear_pose_interpolation(head, target_head, share),
+            (
+                antennas[0] + (target_antennas[0] - antennas[0]) * share,
+                antennas[1] + (target_antennas[1] - antennas[1]) * share,
+            ),
+            body_yaw + (target_yaw - body_yaw) * share,
+        )
+
+
 @dataclass
 class LoopFrequencyStats:
     """Track rolling loop frequency statistics."""
@@ -572,6 +599,10 @@ class MovementManager:
         self._last_set_target_err = 0.0
         self._set_target_err_interval = 1.0  # seconds between error logs
         self._set_target_err_suppressed = 0
+        # The pose he was in when a new daemon link was taken, until the next tick; then the way
+        # back from it, until the loop's own pose is reached.
+        self._return_from: FullBodyPose | None = None
+        self._return: ReturnToMotion | None = None
 
         # Cross-thread signalling
         self._command_queue: "Queue[Tuple[str, Any]]" = Queue()
@@ -699,6 +730,16 @@ class MovementManager:
         """
         self._command_queue.put(("set_moving_state", duration))
 
+    def adopt_client(self, client: WSClient) -> threading.Event:
+        """Command the robot through `client` from the next tick, starting from his present pose.
+
+        Thread-safe: the control loop puts the client in place, so it sends nothing on it before
+        it has read that pose. The event returned is set once it has.
+        """
+        adopted = threading.Event()
+        self._command_queue.put(("adopt_client", (client, adopted)))
+        return adopted
+
     def set_listening(self, listening: bool) -> None:
         """Enable or disable listening mode without touching shared state directly.
 
@@ -794,6 +835,11 @@ class MovementManager:
             self.state.move_start_time = None
             self._breathing_active = False
             logger.info("Cleared move queue and stopped current move")
+        elif command == "adopt_client":
+            client, adopted = payload
+            self.current_robot.client = client
+            self._begin_return()
+            adopted.set()
         elif command == "hold_pose":
             try:
                 target_head_pose, target_antennas, duration, *rest = payload
@@ -1107,10 +1153,27 @@ class MovementManager:
 
         return antennas_cmd
 
+    def _returning(
+        self, head: NDArray[np.float32], antennas: Tuple[float, float], body_yaw: float
+    ) -> FullBodyPose:
+        """Return the pose to send: on the way back after a new link, or as given."""
+        now = self._now()
+        if self._return_from is not None:
+            turn_seconds = abs(body_yaw - self._return_from[2]) / TURN_SPEED
+            self._return = ReturnToMotion(self._return_from, began=now, duration=max(RETURN_SECONDS, turn_seconds))
+            self._return_from = None
+        if self._return is None:
+            return head, antennas, body_yaw
+        if now - self._return.began >= self._return.duration:
+            self._return = None
+            return head, antennas, body_yaw
+        return self._return.blend((head, antennas, body_yaw), now)
+
     def _issue_control_command(
         self, head: NDArray[np.float32], antennas: Tuple[float, float], body_yaw: float
     ) -> None:
         """Send the pose to the robot with throttled error logging."""
+        head, antennas, body_yaw = self._returning(head, antennas, body_yaw)
         head, body_yaw = _within_body_range(head, body_yaw, self._last_commanded_pose[2])
         try:
             self.current_robot.set_target(head=head, antennas=antennas, body_yaw=body_yaw)
@@ -1207,6 +1270,25 @@ class MovementManager:
         self.hold_pose(head, antennas, 0.1, body_yaw=body_yaw)
         logger.info("Holding still until the supervisor moves the robot")
 
+    def _present_pose(self) -> FullBodyPose:
+        """Return the pose the robot last reported; raises when it has reported none."""
+        head = np.asarray(self.current_robot.get_current_head_pose(), dtype=np.float64)
+        head_joints, antennas = self.current_robot.get_current_joint_positions()
+        if head.shape != (4, 4):
+            raise ValueError(f"head pose shape {head.shape}")
+        return head.copy(), (float(antennas[0]), float(antennas[1])), float(head_joints[0])
+
+    def _begin_return(self) -> None:
+        """Start the way back from the robot's present pose to the loop's own."""
+        try:
+            pose = self._present_pose()
+        except Exception as e:  # isolation boundary: a bad read must not end the control loop
+            logger.warning("Could not read the robot's pose on a new link; starting from the last one sent: %s", e)
+            pose = clone_full_body_pose(self._last_commanded_pose)
+        with self._status_lock:
+            self._last_commanded_pose = clone_full_body_pose(pose)
+        self._return_from = pose
+
     def _seed_from_robot(self) -> None:
         """Start from the robot's present pose, not a neutral one.
 
@@ -1216,15 +1298,7 @@ class MovementManager:
         robot (the companion, decision 026). A read that fails keeps neutral.
         """
         try:
-            head = np.asarray(self.current_robot.get_current_head_pose(), dtype=np.float64)
-            head_joints, antennas = self.current_robot.get_current_joint_positions()
-            if head.shape != (4, 4):
-                raise ValueError(f"head pose shape {head.shape}")
-            pose: FullBodyPose = (
-                head.copy(),
-                (float(antennas[0]), float(antennas[1])),
-                float(head_joints[0]),
-            )
+            pose = self._present_pose()
         except Exception as e:
             logger.warning("Could not read the robot's pose at start; starting from neutral: %s", e)
             return

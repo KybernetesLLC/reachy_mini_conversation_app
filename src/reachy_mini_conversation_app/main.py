@@ -77,6 +77,7 @@ def run(
         get_hf_connection_selection,
         refresh_runtime_config_from_env,
     )
+    from reachy_mini_conversation_app.daemon_link import DaemonLink
 
     logger = setup_logger(args.debug)
     logger.info("Starting Reachy Mini Conversation App")
@@ -178,6 +179,8 @@ def run(
 
     # Each async service → its own thread/loop
     movement_manager.start(hold_still=still)
+    daemon_link = DaemonLink(robot, movement_manager.adopt_client)
+    daemon_link.start()
     # Audio-reactive head motion is driven by the daemon's wobbler, which
     # taps the media pipeline at push_audio_sample. The console stream pushes
     # assistant audio through that pipeline directly.
@@ -208,6 +211,7 @@ def run(
     except KeyboardInterrupt:
         logger.info("Keyboard interruption in main thread... closing server.")
     finally:
+        daemon_link.stop()
         # Stop the motion writes without changing the robot's posture: it stays
         # awake and the daemon returns it to neutral once the process exits.
         movement_manager.stop(reset_to_neutral=False)

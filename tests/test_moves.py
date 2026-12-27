@@ -10,7 +10,7 @@ import numpy as np
 import pytest
 
 from reachy_mini.utils import create_head_pose
-from reachy_mini_conversation_app import companion
+from reachy_mini_conversation_app import moves, companion
 from reachy_mini_conversation_app.moves import (
     HoldPoseMove,
     BreathingMove,
@@ -1273,3 +1273,56 @@ def test_a_watched_move_a_hold_drops_is_released() -> None:
     manager._handle_command("hold_pose", (create_head_pose(0, 0, 0, 0, 0, 0, degrees=True), (0.0, 0.0), 1.0), t0)
     manager._update_primary_motion(t0)
     assert done.is_set()
+
+
+def _sent_yaws(robot: MagicMock) -> list[float]:
+    return [call.kwargs["body_yaw"] for call in robot.set_target.call_args_list]
+
+
+def _adopted(manager: MovementManager, at_yaw: float, clock: list[float]) -> MagicMock:
+    """Hand the manager a new link on a robot found at `at_yaw`, with its clock held at clock[0]."""
+    robot = manager.current_robot
+    robot.get_current_joint_positions.return_value = ([at_yaw] + [0.0] * 6, [0.3, -0.3])
+    robot.get_current_head_pose.return_value = create_head_pose(0, 0, 0, 0, 0, at_yaw, degrees=False)
+    manager._now = lambda: clock[0]  # type: ignore[method-assign]
+    client = MagicMock()
+    adopted = manager.adopt_client(client)
+    assert robot.client is not client and not adopted.is_set()  # the control loop alone puts it in place
+    manager._poll_signals(clock[0])
+    assert robot.client is client and adopted.is_set()
+    return robot
+
+
+def test_the_first_pose_on_a_new_link_is_the_robots_own() -> None:
+    clock = [100.0]
+    manager = MovementManager(_robot())
+    robot = _adopted(manager, at_yaw=0.1, clock=clock)
+    manager._issue_control_command(create_head_pose(0, 0, 0, 0, 20, 0), (0.0, 0.0), 0.0)
+    sent = robot.set_target.call_args.kwargs
+    assert np.allclose(sent["head"], create_head_pose(0, 0, 0, 0, 0, 0.1, degrees=False))
+    assert sent["antennas"] == pytest.approx((0.3, -0.3)) and sent["body_yaw"] == pytest.approx(0.1)
+    clock[0] += moves.RETURN_SECONDS
+    manager._issue_control_command(create_head_pose(0, 0, 0, 0, 20, 0), (0.0, 0.0), 0.0)
+    sent = robot.set_target.call_args.kwargs
+    assert np.allclose(sent["head"], create_head_pose(0, 0, 0, 0, 20, 0)) and sent["body_yaw"] == 0.0
+
+
+def test_a_far_body_returns_no_faster_than_its_turn_speed() -> None:
+    clock = [100.0]
+    manager = MovementManager(_robot())
+    robot = _adopted(manager, at_yaw=1.5, clock=clock)
+    tick = 1.0 / moves.CONTROL_LOOP_FREQUENCY_HZ
+    for _ in range(int(1.5 / moves.TURN_SPEED / tick) + 5):
+        manager._issue_control_command(create_head_pose(0, 0, 0, 0, 0, 0), (0.0, 0.0), 0.0)
+        clock[0] += tick
+    yaws = _sent_yaws(robot)
+    assert yaws[0] == pytest.approx(1.5) and yaws[-1] == 0.0
+    assert max(abs(b - a) for a, b in zip(yaws, yaws[1:])) <= moves.TURN_SPEED * tick * 1.001
+
+
+def test_a_new_link_without_a_readable_pose_does_not_end_the_control_loop() -> None:
+    manager = MovementManager(_robot())
+    manager.current_robot.get_current_head_pose.side_effect = AssertionError("No head pose received yet.")
+    adopted = manager.adopt_client(MagicMock())
+    manager._poll_signals(manager._now())
+    assert adopted.is_set()
