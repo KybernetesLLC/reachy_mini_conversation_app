@@ -11,6 +11,7 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
+from reachy_companion.speech.tool_registry import ToolRegistry
 from websockets.exceptions import ConnectionClosedError
 
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
@@ -19,11 +20,10 @@ from reachy_mini_conversation_app import instructions_writer as iw
 from reachy_mini_conversation_app.config import config, get_default_voice
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
-from reachy_mini_conversation_app.tools.background_tool_manager import (
-    ToolNotification,
-    ToolState,
-)
-from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
+from reachy_mini_conversation_app.tools.background_tool_manager import ToolNotification
+from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
+from reachy_mini_conversation_app.tools.tool_constants import ToolState
+from speech_support import speech_ports
 
 HF_DEFAULT_VOICE = get_default_voice()
 
@@ -201,7 +201,8 @@ def declared_kinds(monkeypatch: pytest.MonkeyPatch) -> None:
 
 def _plain_handler() -> HuggingFaceRealtimeHandler:
     return HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
+        speech_ports(),
     )
 
 
@@ -252,7 +253,8 @@ async def test_parallel_tool_calls_trigger_single_response(monkeypatch: Any) -> 
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
 
     handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
+        speech_ports(),
     )
     handler.connection = AsyncMock()
     handler.output_queue = asyncio.Queue()
@@ -288,7 +290,8 @@ async def test_a_result_whose_handling_raises_leaves_the_batch(monkeypatch: Any)
     session's later batches would wait on it for good."""
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
     handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
+        speech_ports(),
     )
     handler.connection = AsyncMock()
     handler.connection.conversation.item.create.side_effect = ValueError("bad output")
@@ -317,7 +320,8 @@ def test_handler_ignores_unsupported_hf_profile_voice(monkeypatch: Any) -> None:
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "cedar")
 
     handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
+        speech_ports(),
     )
 
     assert handler.get_current_voice() == HF_DEFAULT_VOICE
@@ -330,7 +334,8 @@ def test_handler_normalizes_hf_voice_case(monkeypatch: Any) -> None:
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "serena")
 
     handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
+        speech_ports(),
     )
 
     assert handler.get_current_voice() == "Serena"
@@ -348,7 +353,8 @@ async def test_run_realtime_session_uses_default_voice_for_lb_allocated_sessions
 
     captured_update: dict[str, Any] = {}
     handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
+        speech_ports(),
     )
     handler.client = _make_fake_realtime_client(captured_update=captured_update)
 
@@ -368,7 +374,8 @@ def test_huggingface_session_uses_configured_transcription_language(
     """Hugging Face realtime sessions should forward the configured transcription language."""
     monkeypatch.setattr(config, "REALTIME_TRANSCRIPTION_LANGUAGE", "zh")
     handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
+        speech_ports(),
     )
 
     session = handler._get_session_config([])
@@ -387,7 +394,8 @@ async def test_run_realtime_session_passes_allocated_session_query(
 
     captured_connect: dict[str, Any] = {}
     handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
+        speech_ports(),
     )
     handler.client = _make_fake_realtime_client(captured_connect=captured_connect)
     handler._realtime_connect_query = {"session_token": "abc123"}
@@ -407,7 +415,8 @@ async def test_run_realtime_session_raises_the_receive_limit(monkeypatch: Any) -
 
     captured_connect: dict[str, Any] = {}
     handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
+        speech_ports(),
     )
     handler.client = _make_fake_realtime_client(captured_connect=captured_connect)
 
@@ -447,7 +456,8 @@ async def test_build_realtime_client_local_uses_explicit_hf_token_only(
     )
 
     handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
+        speech_ports(),
     )
 
     client = await handler._build_realtime_client()
@@ -544,7 +554,8 @@ async def test_build_realtime_client_deployed_resolves_hf_token(
     if status_error:
         reachy_mini.client.get_status.side_effect = status_error
     handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=reachy_mini, movement_manager=MagicMock())
+        ToolDependencies(reachy_mini=reachy_mini, movement_manager=MagicMock()),
+        speech_ports(),
     )
 
     client = await handler._build_realtime_client()
@@ -823,7 +834,7 @@ async def test_handle_tool_result_error_is_reported_and_prompts_response() -> No
     assert {"role": "assistant", "content": json.dumps({"error": "boom"})} in _messages(
         _drain(handler)
     )
-    assert not handler._pending_responses.empty()
+    assert not handler.pending_responses.empty()
     handler.connection.conversation.item.create.assert_awaited()
 
 
@@ -1308,7 +1319,7 @@ async def test_run_session_speech_started_clears_queue_and_listens(
     """User speech start clears the playback queue and enters listening mode."""
     handler = _session_handler(monkeypatch, (_FakeEvent("input_audio_buffer.speech_started"),))
     clear_queue = MagicMock()
-    handler._clear_queue = clear_queue
+    handler.clear_queue = clear_queue
 
     await handler._run_realtime_session()
 
@@ -1815,7 +1826,7 @@ async def test_note_now_refused_while_response_active(caplog: Any) -> None:
     assert len(dropped) == 1
 
     # A queued response.create counts as pending too.
-    handler._pending_responses.put_nowait({})
+    handler.pending_responses.put_nowait({})
     handler.add_note("x", now=True)
     await _wait_notes(handler)
     handler.connection.conversation.item.create.assert_not_awaited()
@@ -2239,7 +2250,7 @@ async def test_a_queued_nudge_survives_a_plain_creates_merge(monkeypatch: Any) -
     await handler._safe_response_create()
     await handler._safe_response_create(response={"metadata": dict(hf_mod.NUDGE_TAG)})
     await handler._safe_response_create()
-    await _run_sender(handler, lambda: len(sent) == 2 and handler._pending_responses.empty())
+    await _run_sender(handler, lambda: len(sent) == 2 and handler.pending_responses.empty())
 
     assert [hf_mod._is_nudge(c) for c in sent] == [False, True]
 
@@ -2258,7 +2269,7 @@ async def test_a_follow_up_queued_behind_the_nudge_merges_into_it(monkeypatch: A
 
     monkeypatch.setattr(handler, "_wait_for_owed_outputs", _wait)
     await handler._safe_response_create(response={"metadata": dict(hf_mod.NUDGE_TAG)})
-    await _run_sender(handler, lambda: len(sent) >= 1 and handler._pending_responses.empty())
+    await _run_sender(handler, lambda: len(sent) >= 1 and handler.pending_responses.empty())
     await asyncio.sleep(0.1)
 
     assert [hf_mod._is_nudge(c) for c in sent] == [True]
@@ -2270,7 +2281,7 @@ async def test_a_nudge_with_no_session_view_is_dropped(monkeypatch: Any) -> None
     handler, sent = _sender_handler(monkeypatch)
     _compose_as(handler, None)
     await handler._safe_response_create(response={"metadata": dict(hf_mod.NUDGE_TAG)})
-    await _run_sender(handler, lambda: handler._pending_responses.empty())
+    await _run_sender(handler, lambda: handler.pending_responses.empty())
     await asyncio.sleep(0.05)
     assert sent == []
 
@@ -2289,7 +2300,7 @@ async def test_a_done_of_the_nudge_is_handled_as_his_reply(
     events[0] = _FakeEvent("response.created", response=SimpleNamespace(metadata=tag))
     events[-1] = _scrub_done("it20", tag=tag)
     handler = _session_handler(monkeypatch, tuple(events))
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
     conn = _ScrubConnection()
     after: list[Any] = []
     real = handler._scrub_at_done
@@ -2318,7 +2329,7 @@ async def test_the_done_write_goes_before_the_done_event(monkeypatch: Any, tag: 
     events[0] = _FakeEvent("response.created", response=SimpleNamespace(metadata=tag))
     events[-1] = _scrub_done("it21", tag=tag)
     handler = _session_handler(monkeypatch, tuple(events))
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
     seen: list[bool] = []
 
     async def at_done() -> None:
@@ -2336,7 +2347,7 @@ async def test_the_doubling_the_file_is_read_only_at_a_sessions_open(monkeypatch
     and the first write is the writer's composition, base last."""
     events = _reply_events("Hello.", audio_first=False)
     handler = _session_handler(monkeypatch, events)
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
     reads: list[int] = []
 
     def read() -> tuple[str, dict[str, Any]]:
@@ -2502,7 +2513,7 @@ async def test_a_spoken_artifact_never_reaches_the_player(
     """None of an artifact's audio is queued, nothing is flushed, and the cut is logged."""
     handler = _session_handler(monkeypatch, _reply_events(transcript, audio_first=audio_first))
     cleared: list[bool] = []
-    handler._clear_queue = lambda: cleared.append(True)
+    handler.clear_queue = lambda: cleared.append(True)
 
     with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
         await handler._run_realtime_session()
@@ -2532,7 +2543,7 @@ async def test_a_tag_call_split_across_deltas_is_cut(monkeypatch: Any) -> None:
             _audio(3, 4),
         ),
     )
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
 
     await handler._run_realtime_session()
 
@@ -2579,7 +2590,7 @@ def _leak_session(
     ]
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: specs)
     monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: dict(tools))
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
     return handler, tools
 
 
@@ -2873,7 +2884,7 @@ async def test_an_artifact_found_after_release_flushes_the_player(
         ),
     )
     cleared: list[bool] = []
-    handler._clear_queue = lambda: cleared.append(True)
+    handler.clear_queue = lambda: cleared.append(True)
 
     with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
         await handler._run_realtime_session()
@@ -2915,7 +2926,7 @@ async def test_a_barge_in_drops_held_audio(monkeypatch: Any) -> None:
             _said("Sure"),
         ),
     )
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
 
     await handler._run_realtime_session()
 
@@ -2951,7 +2962,7 @@ async def test_a_cut_reply_is_never_counted_unheard(monkeypatch: Any) -> None:
             _said("call:stay_quiet{}"),
         ),
     )
-    handler._clear_queue = lambda: tracker.flushed(clock["now"] + 0.1)
+    handler.clear_queue = lambda: tracker.flushed(clock["now"] + 0.1)
 
     await handler._run_realtime_session()
 
@@ -3290,7 +3301,7 @@ async def test_a_played_reply_reaches_the_supervisor_without_its_call_markup(
     q = '<|"|>'
     text = f"<call:express{{feeling:{q}shy{q},intensity:0.4}}/>I'm sorry I'm being glitchy."
     handler = _session_handler(monkeypatch, _reply_events(text, audio_first=False))
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
     seen: list = []
     handler.set_transcript_observer(
         lambda role, said, final, artifact=None: seen.append((role, said, artifact))
@@ -3336,7 +3347,7 @@ async def test_a_reply_logs_the_context_or_says_once_that_none_came(
     monkeypatch: Any, caplog: Any
 ) -> None:
     handler = _session_handler(monkeypatch, _reply_events("Hello there.", audio_first=False))
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
     with caplog.at_level(logging.INFO, logger=hf_mod.logger.name):
         await handler._run_realtime_session()
     said = [r.getMessage() for r in caplog.records]
@@ -3350,7 +3361,7 @@ async def test_the_session_size_line_is_the_one_the_companions_senses_page_parse
 ) -> None:
     """The app logs 'Realtime session size: ...'; the companion's context_size regex reads it."""
     handler = _session_handler(monkeypatch, _reply_events("Hello there.", audio_first=False))
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
     with caplog.at_level(logging.INFO, logger=hf_mod.logger.name):
         await handler._run_realtime_session()
     from reachy_companion.talk import context_size
@@ -3383,7 +3394,7 @@ async def test_an_open_call_with_no_transcript_done_is_judged_whole_and_cut(
             _FakeEvent("response.done", response=SimpleNamespace(metadata=None, usage=None)),
         ),
     )
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
     await handler._run_realtime_session()
     assert _frames(handler) == []
 
@@ -3394,7 +3405,7 @@ async def test_a_played_reply_of_only_markup_reaches_the_supervisor_marked(
 ) -> None:
     """The review: cleaned to nothing, it vanished; now the supervisor logs it, never keeps it."""
     handler = _session_handler(monkeypatch, _reply_events("Hello there.", audio_first=False))
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
     monkeypatch.setattr(hf_mod, "without_calls", lambda text, tools=None: "")
     seen: list = []
     handler.set_transcript_observer(
@@ -4017,7 +4028,10 @@ async def test_a_tool_cancelled_with_its_session_sends_nothing_into_the_next(
     as cancelled with no session, so the supervisor's counts keep it.
     """
 
-    class _SlowExpress:
+    class _SlowExpress(Tool):
+        name = "express"
+        description = "a slow express"
+        parameters_schema: dict[str, Any] = {"type": "object", "properties": {}}
         needs_response = True
 
         async def __call__(self, deps: Any, **kwargs: Any) -> dict[str, Any]:
@@ -4029,6 +4043,8 @@ async def test_a_tool_cancelled_with_its_session_sends_nothing_into_the_next(
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
     monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"express": _SlowExpress()})
     handler = _plain_handler()
+    # The manager runs its calls through the registry the ports give it.
+    handler.tool_manager._registry_source = lambda: ToolRegistry([_SlowExpress()])
     reports = _capture_tool_reports(handler)
     sent: list[tuple[str, Any]] = []
 
@@ -4278,7 +4294,7 @@ async def test_a_json_call_that_closes_after_the_timer_released_its_audio_flushe
     )
     reports = _capture_tool_reports(handler)
     cleared: list[bool] = []
-    handler._clear_queue = lambda: cleared.append(True)
+    handler.clear_queue = lambda: cleared.append(True)
 
     with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
         await _run_with_leaks(handler)
@@ -4481,7 +4497,8 @@ async def test_the_tail_never_reaches_the_ledger_and_its_answers_reach_the_write
 
 def _handler():
     return HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
+        speech_ports(),
     )
 
 
@@ -4490,13 +4507,14 @@ async def test_a_reply_after_a_note_is_asked_only_while_nothing_else_speaks() ->
     """The companion's control loop (unit 9): speaking first at a silence asks a reply only
     while no response is active or queued and nobody has started speaking."""
     handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
+        speech_ports(),
     )
     handler._response_done_event.set()
     assert await handler.request_reply() is True
-    assert handler._pending_responses.qsize() == 1
+    assert handler.pending_responses.qsize() == 1
     assert await handler.request_reply() is False  # one already queued
-    handler._pending_responses.get_nowait()
+    handler.pending_responses.get_nowait()
     handler._user_speaking = True
     assert await handler.request_reply() is False
 
@@ -4599,7 +4617,7 @@ async def test_an_empty_turn_that_cut_his_reply_mid_way_gets_the_reply_again(
     for left, transcript, between, want in cases:
         sent: list[tuple[str, Any]] = []
         handler = _session_handler(monkeypatch, ())
-        handler._clear_queue = lambda left=left: (6.0, left)
+        handler.clear_queue = lambda left=left: (6.0, left)
 
         async def _settle() -> None:
             await asyncio.sleep(0.1)
@@ -4901,7 +4919,7 @@ async def _cut_then_empty_turn(
 ) -> AsyncMock:
     """Barge-in cuts his reply, the session ends by `end`, and the next opens on an empty turn."""
     handler, conns = _reconnect_handler(monkeypatch)
-    handler._clear_queue = lambda: (6.0, 3.0)  # 3 s of the reply unplayed
+    handler.clear_queue = lambda: (6.0, 3.0)  # 3 s of the reply unplayed
     asked = AsyncMock()
     monkeypatch.setattr(handler, "_safe_response_create", asked)
     first = await _session(handler)
@@ -4954,7 +4972,7 @@ async def test_a_bare_tag_is_cut_with_no_audio_released(
         monkeypatch, _reply_events("<stay_quiet/>", audio_first=audio_first)
     )
     cleared: list[bool] = []
-    handler._clear_queue = lambda: cleared.append(True)
+    handler.clear_queue = lambda: cleared.append(True)
 
     with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
         await _run_with_leaks(handler)
@@ -4981,7 +4999,7 @@ async def test_a_bare_tag_split_across_deltas_is_held_then_cut(
         ),
     )
     cleared: list[bool] = []
-    handler._clear_queue = lambda: cleared.append(True)
+    handler.clear_queue = lambda: cleared.append(True)
 
     await _run_with_leaks(handler)
 
@@ -5034,7 +5052,7 @@ async def test_a_lone_bare_tag_whose_verdict_comes_after_the_short_hold_is_never
         ),
     )
     cleared: list[bool] = []
-    handler._clear_queue = lambda: cleared.append(True)
+    handler.clear_queue = lambda: cleared.append(True)
 
     await _run_with_leaks(handler)
 
@@ -5062,7 +5080,7 @@ async def test_a_spoken_name_is_never_voiced_when_its_verdict_comes_after_the_sh
         ),
     )
     cleared: list[bool] = []
-    handler._clear_queue = lambda: cleared.append(True)
+    handler.clear_queue = lambda: cleared.append(True)
 
     await _run_with_leaks(handler)
 
@@ -5121,7 +5139,7 @@ async def test_a_spaced_or_ssml_wrapped_tool_tag_is_cut_with_no_audio(
 ) -> None:
     handler, tools = _leak_session(monkeypatch, _reply_events(transcript, audio_first=False))
     cleared: list[bool] = []
-    handler._clear_queue = lambda: cleared.append(True)
+    handler.clear_queue = lambda: cleared.append(True)
 
     await _run_with_leaks(handler)
 
@@ -5176,7 +5194,7 @@ async def test_a_lone_tag_call_whose_verdict_comes_after_the_short_hold_is_never
         ),
     )
     cleared: list[bool] = []
-    handler._clear_queue = lambda: cleared.append(True)
+    handler.clear_queue = lambda: cleared.append(True)
 
     await _run_with_leaks(handler)
 
@@ -5209,7 +5227,7 @@ async def test_a_finished_tag_call_of_any_form_is_never_voiced(
         ),
     )
     cleared: list[bool] = []
-    handler._clear_queue = lambda: cleared.append(True)
+    handler.clear_queue = lambda: cleared.append(True)
     await _run_with_leaks(handler)
     assert _frames(handler) == []
     assert cleared == []
@@ -5221,7 +5239,8 @@ def test_the_session_config_keeps_when_the_companions_block_was_read(monkeypatch
     read for a new session, so the session's start can say it; None before any."""
     monkeypatch.setattr(hf_mod.time, "monotonic", lambda: 777.0)
     handler = HuggingFaceRealtimeHandler(
-        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
+        ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
+        speech_ports(),
     )
     assert handler.memory_read_at is None
     handler._get_session_config([])
@@ -5287,7 +5306,7 @@ async def test_an_interrupt_cancels_the_reply_still_generating(
     )
     handler = _session_handler(monkeypatch, events)
     holder["handler"] = handler
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
 
     await handler._run_realtime_session()
 
@@ -5356,7 +5375,7 @@ async def test_an_interrupt_drops_deltas_that_carry_no_response_id(
     )
     handler = _session_handler(monkeypatch, events)
     holder["handler"] = handler
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
 
     with caplog.at_level(logging.INFO, logger=hf_mod.__name__):
         await handler._run_realtime_session()
@@ -5550,7 +5569,7 @@ async def test_reasoning_found_after_the_hold_released_its_audio_flushes_the_pla
         ),
     )
     cleared: list[bool] = []
-    handler._clear_queue = lambda: cleared.append(True)
+    handler.clear_queue = lambda: cleared.append(True)
 
     await handler._run_realtime_session()
 
@@ -5646,7 +5665,7 @@ async def test_a_session_deletes_a_leaked_reply_before_the_response_is_done(
     events = list(_reply_events(text, audio_first=False))
     events[-1] = _scrub_done("it6")
     handler = _session_handler(monkeypatch, tuple(events))
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
     order: list = []
 
     async def scrub(event: Any) -> None:
@@ -5733,7 +5752,7 @@ async def test_the_2113_shape_streamed_is_cut_before_any_audio_and_runs_express_
     time, alone and followed by words, with audio held from the start."""
     handler = _plain_handler()
     handler.connection = _ScrubConnection()
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
     handler._gate_tools = hf_mod.ToolNames([("express", False), ("music", False)])
     ran: list = []
 
@@ -5820,7 +5839,7 @@ async def test_markup_in_deltas_after_the_release_is_scrubbed_in_a_session(
         _scrub_done("it12"),
     )
     handler = _session_handler(monkeypatch, events)
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
     conn = _ScrubConnection()
     real = handler._scrub_at_done
 
@@ -5845,7 +5864,7 @@ async def test_a_session_reply_ending_in_an_open_tag_is_scrubbed(monkeypatch: An
         _scrub_done("it13"),
     )
     handler = _session_handler(monkeypatch, events)
-    handler._clear_queue = lambda: None
+    handler.clear_queue = lambda: None
     conn = _ScrubConnection()
     real = handler._scrub_at_done
 
@@ -6019,7 +6038,7 @@ async def test_a_thought_in_flight_is_not_asked_twice_and_a_lost_one_is_freed(
     handler.connection = MagicMock()
     await handler.answer_thought("discord:1", "Hadley", "hi", [], [])
     await handler.answer_thought("discord:1", "Hadley", "hi", [], [])
-    assert handler._pending_responses.qsize() == 1
+    assert handler.pending_responses.qsize() == 1
 
     # The send fails: the sender gives the create up, and the id is no longer in flight.
     handler.connection.response.create = AsyncMock(side_effect=RuntimeError("closed"))
@@ -6496,7 +6515,7 @@ async def test_an_empty_transcript_withdraws_the_line_before_the_recreate(monkey
     """An empty end withdraws the line from the tail before the empty turn's re-create."""
     wire: list[tuple[str, bool]] = []
     handler = _session_handler(monkeypatch, ())
-    handler._clear_queue = lambda: (5.0, 3.0)  # a barge-in 3 s before his reply's end
+    handler.clear_queue = lambda: (5.0, 3.0)  # a barge-in 3 s before his reply's end
 
     def _patch() -> None:
         async def tail(**kwargs: Any) -> None:
