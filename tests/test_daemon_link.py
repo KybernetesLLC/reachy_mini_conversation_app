@@ -91,10 +91,11 @@ def test_a_closed_link_comes_back_holding_the_present_pose(daemon: FakeDaemon) -
     link.start()
     daemon.body_yaw = 0.7
     daemon.drop_clients()
-    assert _wait_for(lambda: robot.client is not first)
+    assert _wait_for(lambda: robot.client is not first and first._ws is None)
     link.stop()
     assert seen_yaw == [0.7]
     assert robot.client.is_connected()
+    assert first._ws is None  # closed, so the daemon holds one client
     robot.client.disconnect()
 
 

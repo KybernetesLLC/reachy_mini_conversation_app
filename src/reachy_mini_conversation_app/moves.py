@@ -43,6 +43,7 @@ from reachy_mini.io.ws_client import WSClient
 from reachy_mini.utils.interpolation import (
     InterpolationTechnique,
     time_trajectory,
+    distance_between_poses,
     linear_pose_interpolation,
 )
 from reachy_mini_conversation_app import companion
@@ -96,9 +97,6 @@ BODY_YAW_LOW, BODY_YAW_HIGH = _body_limits()
 # A body already past a limit comes back at most this far per send: the supervisor's turn speed
 # (facing.TURN_SPEED, 20 degrees a second) at the control loop's rate.
 BODY_INWARD_STEP = TURN_SPEED / CONTROL_LOOP_FREQUENCY_HZ
-# On a new daemon link he goes from where he is to where the loop wants him in this long, or longer
-# when the body has further to turn than TURN_SPEED allows.
-RETURN_SECONDS = 1.0
 
 
 def _within_body_range(
@@ -159,6 +157,23 @@ def ease_seconds(
         turn / EASE_HEAD_TURN_SPEED,
     )
     return min(seconds, EASE_MAX_SECONDS)
+
+
+def catch_up_share(start: FullBodyPose, target: FullBodyPose) -> float:
+    """Return how much of the way from `start` to `target` one tick may go, 1.0 for all of it.
+
+    Every part goes the same share, set by the part with the most ticks to go at its speed (the
+    body's turn speed, the ease's for the head and antennas), so the head keeps between the two
+    poses on its body all the way.
+    """
+    shift, turn, _ = distance_between_poses(start[0], target[0])
+    seconds = max(
+        abs(target[2] - start[2]) / TURN_SPEED,
+        shift / EASE_HEAD_SPEED,
+        turn / EASE_HEAD_TURN_SPEED,
+        max(abs(end - begin) for begin, end in zip(start[1], target[1])) / EASE_ANTENNA_SPEED,
+    )
+    return 1.0 / max(1.0, seconds * CONTROL_LOOP_FREQUENCY_HZ)
 
 
 # Natural rate of the resting-pitch ease (critically damped): 95% of the way in about 2 s.
@@ -481,29 +496,6 @@ class MovementState:
         self.last_activity_time = time.monotonic()
 
 
-@dataclass(frozen=True)
-class ReturnToMotion:
-    """The way back from the pose he is in when a new daemon link is taken."""
-
-    start: FullBodyPose
-    began: float
-    duration: float
-
-    def blend(self, target: FullBodyPose, now: float) -> FullBodyPose:
-        """Return the pose between `start` and `target` at `now`."""
-        share = (now - self.began) / self.duration
-        head, antennas, body_yaw = self.start
-        target_head, target_antennas, target_yaw = target
-        return (
-            linear_pose_interpolation(head, target_head, share),
-            (
-                antennas[0] + (target_antennas[0] - antennas[0]) * share,
-                antennas[1] + (target_antennas[1] - antennas[1]) * share,
-            ),
-            body_yaw + (target_yaw - body_yaw) * share,
-        )
-
-
 @dataclass
 class LoopFrequencyStats:
     """Track rolling loop frequency statistics."""
@@ -599,10 +591,8 @@ class MovementManager:
         self._last_set_target_err = 0.0
         self._set_target_err_interval = 1.0  # seconds between error logs
         self._set_target_err_suppressed = 0
-        # The pose he was in when a new daemon link was taken, until the next tick; then the way
-        # back from it, until the loop's own pose is reached.
-        self._return_from: FullBodyPose | None = None
-        self._return: ReturnToMotion | None = None
+        # Set while the daemon takes no commands and until he has caught up with the loop's pose.
+        self._is_catching_up = False
 
         # Cross-thread signalling
         self._command_queue: "Queue[Tuple[str, Any]]" = Queue()
@@ -838,7 +828,7 @@ class MovementManager:
         elif command == "adopt_client":
             client, adopted = payload
             self.current_robot.client = client
-            self._begin_return()
+            self._start_from_present_pose()
             adopted.set()
         elif command == "hold_pose":
             try:
@@ -1153,31 +1143,34 @@ class MovementManager:
 
         return antennas_cmd
 
-    def _returning(
-        self, head: NDArray[np.float32], antennas: Tuple[float, float], body_yaw: float
-    ) -> FullBodyPose:
-        """Return the pose to send: on the way back after a new link, or as given."""
-        now = self._now()
-        if self._return_from is not None:
-            turn_seconds = abs(body_yaw - self._return_from[2]) / TURN_SPEED
-            self._return = ReturnToMotion(self._return_from, began=now, duration=max(RETURN_SECONDS, turn_seconds))
-            self._return_from = None
-        if self._return is None:
-            return head, antennas, body_yaw
-        if now - self._return.began >= self._return.duration:
-            self._return = None
-            return head, antennas, body_yaw
-        return self._return.blend((head, antennas, body_yaw), now)
+    def _catch_up(self, target: FullBodyPose) -> FullBodyPose:
+        """Return the pose to send: `target`, or one tick's way to it while he is catching up."""
+        if not self._is_catching_up:
+            return target
+        start = self._last_commanded_pose
+        share = catch_up_share(start, target)
+        if share >= 1.0:
+            self._is_catching_up = False
+            return target
+        return (
+            linear_pose_interpolation(start[0], target[0], share, yaw_as_scalar=True),
+            (
+                start[1][0] + (target[1][0] - start[1][0]) * share,
+                start[1][1] + (target[1][1] - start[1][1]) * share,
+            ),
+            start[2] + (target[2] - start[2]) * share,
+        )
 
     def _issue_control_command(
         self, head: NDArray[np.float32], antennas: Tuple[float, float], body_yaw: float
     ) -> None:
         """Send the pose to the robot with throttled error logging."""
-        head, antennas, body_yaw = self._returning(head, antennas, body_yaw)
+        head, antennas, body_yaw = self._catch_up((head, antennas, body_yaw))
         head, body_yaw = _within_body_range(head, body_yaw, self._last_commanded_pose[2])
         try:
             self.current_robot.set_target(head=head, antennas=antennas, body_yaw=body_yaw)
         except Exception as e:
+            self._start_from_present_pose()
             now = self._now()
             if now - self._last_set_target_err >= self._set_target_err_interval:
                 msg = f"Failed to set robot target: {e}"
@@ -1278,16 +1271,16 @@ class MovementManager:
             raise ValueError(f"head pose shape {head.shape}")
         return head.copy(), (float(antennas[0]), float(antennas[1])), float(head_joints[0])
 
-    def _begin_return(self) -> None:
-        """Start the way back from the robot's present pose to the loop's own."""
+    def _start_from_present_pose(self) -> None:
+        """Have the next poses lead from where the robot is to the loop's own, with no jump."""
+        self._is_catching_up = True
         try:
             pose = self._present_pose()
         except Exception as e:  # isolation boundary: a bad read must not end the control loop
-            logger.warning("Could not read the robot's pose on a new link; starting from the last one sent: %s", e)
-            pose = clone_full_body_pose(self._last_commanded_pose)
+            logger.debug("Could not read the robot's pose; catching up from the last one sent: %s", e)
+            return
         with self._status_lock:
             self._last_commanded_pose = clone_full_body_pose(pose)
-        self._return_from = pose
 
     def _seed_from_robot(self) -> None:
         """Start from the robot's present pose, not a neutral one.
