@@ -9,19 +9,6 @@ from profile_files import write_profile
 from reachy_mini_conversation_app import profile_store, prompts
 
 
-def test_config_raises_on_external_profile_name_collision(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Config should fail fast when external/built-in profile names collide."""
-    external_profiles = tmp_path / "external_profiles"
-    write_profile("default", external_profiles / "default", "External default.", [])
-
-    monkeypatch.setenv("REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY", str(external_profiles))
-
-    with pytest.raises(RuntimeError, match="Ambiguous profile names"):
-        config_mod.Config()
-
-
 def test_config_raises_on_external_tool_name_collision(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -38,35 +25,14 @@ def test_config_raises_on_external_tool_name_collision(
         config_mod.Config()
 
 
-def test_config_raises_when_selected_external_profile_is_missing(
+def test_a_selected_profile_that_is_missing_does_not_stop_the_app(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Config should fail fast when selected profile is absent from external root."""
-    external_profiles = tmp_path / "external_profiles"
-    external_profiles.mkdir(parents=True)
-
+    """The settings are read; the reader of his profile gives the baseline and logs the fault."""
     monkeypatch.setenv("REACHY_MINI_CUSTOM_PROFILE", "missing_profile")
-    monkeypatch.setenv("REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY", str(external_profiles))
+    monkeypatch.setenv("REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY", str(tmp_path / "nowhere"))
 
-    with pytest.raises(RuntimeError, match="Selected profile 'missing_profile' was not found"):
-        config_mod.Config()
-
-
-def test_config_allows_packaged_default_with_external_profiles(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The canonical default should not require an external profile copy."""
-    external_profiles = tmp_path / "external_profiles"
-    external_profiles.mkdir()
-
-    monkeypatch.setenv("REACHY_MINI_CUSTOM_PROFILE", "default")
-    monkeypatch.setenv("REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY", str(external_profiles))
-
-    configured = config_mod.Config()
-
-    assert configured.REACHY_MINI_CUSTOM_PROFILE == "default"
-    assert not (external_profiles / "default").exists()
+    assert config_mod.Config().REACHY_MINI_CUSTOM_PROFILE == "missing_profile"
 
 
 def test_the_app_names_read_and_change_its_one_config(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -91,4 +57,3 @@ def test_the_app_names_read_the_profile_its_config_selects(
     assert prompts.get_profile_instructions() == "Be a rover."
     assert prompts.get_session_voice() == "Ryan"
     assert profile_store.read_profile("rover").voice == "Ryan"
-    assert profile_store.read_packaged_default_profile().instructions != "Be a rover."

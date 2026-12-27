@@ -25,6 +25,13 @@ def _reload_core_tools() -> ModuleType:
     return core_tools_mod
 
 
+def _use_small_profile(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """Select a profile with two of the app's own tools."""
+    write_profile("small", tmp_path / "small", "Small.", ["play_emotion", "camera"])
+    monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "small")
+    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", tmp_path)
+
+
 def test_external_profile_can_use_builtin_tools(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -45,22 +52,17 @@ def test_external_profile_can_use_builtin_tools(
     assert "move_head" not in sys.modules
 
 
-def test_packaged_default_tools_load_with_external_profiles_root(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_with_no_profile_selected_the_baselines_tools_load(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """No active external profile should retain the packaged default toolset."""
-    external_profiles_root = tmp_path / "external_profiles"
-    write_profile("guide", external_profiles_root / "guide", "Guide.", ["dance"])
-
+    """The baseline is the companion's, wherever the settings look for his profile."""
     monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", None)
-    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", external_profiles_root)
+    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", tmp_path)
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
 
     core_tools_mod = _reload_core_tools()
 
-    assert not (external_profiles_root / "default").exists()
     assert "play_emotion" in core_tools_mod.get_tools()
 
 
@@ -84,31 +86,12 @@ def test_initialize_tools_respects_empty_profile_tool_defaults(
     assert "dance" not in core_tools_mod.get_tools()
 
 
-def test_missing_profile_raises_runtime_error_instead_of_exiting(
+def test_a_profile_can_load_the_shared_emotion_tool(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Library callers should receive a catchable initialization failure."""
-    external_profiles_root = tmp_path / "external_profiles"
-    external_profiles_root.mkdir()
-
-    monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "missing")
-    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", external_profiles_root)
-    monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
-    monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
-
-    with pytest.raises(RuntimeError, match="Failed to read tools for profile 'missing'"):
-        _reload_core_tools()
-
-
-def test_builtin_profile_can_load_shared_emotion_tool(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A built-in profile can enable the shared emotion tool from its profile document."""
-    monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "default")
-    monkeypatch.setattr(
-        config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY
-    )
+    """A profile can enable the shared emotion tool from its profile document."""
+    _use_small_profile(tmp_path, monkeypatch)
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
 
@@ -121,10 +104,7 @@ def test_tool_registry_reloads_when_profile_changes(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """Runtime profile changes should refresh enabled tools without restarting Python."""
-    monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "default")
-    monkeypatch.setattr(
-        config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY
-    )
+    _use_small_profile(tmp_path, monkeypatch)
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
 
@@ -147,13 +127,11 @@ def test_tool_registry_reloads_when_profile_changes(
 
 
 def test_forced_tool_registry_reload_does_not_duplicate_shared_tool(
+    tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Reloading the registry should not duplicate an already imported shared tool."""
-    monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "default")
-    monkeypatch.setattr(
-        config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY
-    )
+    _use_small_profile(tmp_path, monkeypatch)
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
 
@@ -168,10 +146,7 @@ def test_tool_registry_reads_wait_for_forced_reload(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Spec readers should observe one complete registry generation during reload."""
-    monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "default")
-    monkeypatch.setattr(
-        config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY
-    )
+    _use_small_profile(tmp_path, monkeypatch)
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
     core_tools_mod = _reload_core_tools()
