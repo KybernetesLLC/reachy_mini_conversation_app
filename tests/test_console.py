@@ -3281,13 +3281,13 @@ def test_a_sound_over_rpc_plays_through_the_apps_own_player(tmp_path) -> None:
 
 def test_a_sound_stop_ends_the_sound_and_leaves_speech_alone(monkeypatch: Any) -> None:
     """Stop the played sound without touching the speech pipeline."""
-    from reachy_mini_conversation_app import playback_health
+    from reachy_companion.speech import sound_files
 
-    monkeypatch.setattr(playback_health, "SOUNDS", playback_health.SoundActivity())
+    monkeypatch.setattr(sound_files, "SOUNDS", sound_files.SoundActivity())
     _stream, media, app = _sound_stream()
     playbin = MagicMock()
     media.audio._playbin = playbin
-    playback_health.open_sound(playbin, "ring.wav")
+    sound_files.open_sound(playbin, "ring.wav")
     resp = _rpc_call(app, "conversation.sound", {"stop": True})
     assert resp["result"] == {"playing": False}
     assert media.audio._playbin is playbin  # the SDK's handle, left to the SDK
@@ -3375,12 +3375,11 @@ def test_a_sound_over_rpc_is_watched_once_through_the_play_sound_wrap(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """conversation.sound's playbin is opened once, through the wrap every caller shares."""
+    from reachy_companion.speech import sound_files
     from reachy_mini.media.media_manager import MediaManager
 
-    from reachy_mini_conversation_app import playback_health
-
     watched: list[Any] = []
-    monkeypatch.setattr(playback_health, "open_sound", lambda pb, path: watched.append((pb, path)))
+    monkeypatch.setattr(sound_files, "open_sound", lambda pb, path: watched.append((pb, path)))
     app = FastAPI()
     playbin = object()
     audio = SimpleNamespace(_playbin=None)
