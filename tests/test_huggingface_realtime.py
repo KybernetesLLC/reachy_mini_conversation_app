@@ -21,6 +21,16 @@ import reachy_mini_conversation_app.prompts as prompts_mod
 from reachy_mini_conversation_app.config import config, get_default_voice
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
 from reachy_mini_conversation_app.instructions_writer import is_tail_item
+from reachy_mini_conversation_app.response_requests import (
+    FILLER_TAG,
+    NUDGE_TAG,
+    THOUGHT_TAG,
+    is_nudge,
+    nudge_request,
+    out_of_band_request,
+    tagged,
+    thought_id,
+)
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
 from reachy_mini_conversation_app.tools.background_tool_manager import ToolNotification
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
@@ -1731,8 +1741,7 @@ async def test_a_turn_left_open_by_the_session_before_does_not_make_a_reply_befo
             _FakeEvent("response.done", response=spoken),
         ),
     )
-    handler._turn_user_done_at = time.perf_counter()
-    handler._turn_response_created_at = None
+    handler._turn_marks.transcript_came()
     await handler._run_realtime_session()
     assert handler._first_reply_at is None
 
@@ -2124,7 +2133,7 @@ async def test_a_spoken_promise_with_no_call_is_caught_once(monkeypatch: Any, ca
     assert any("missed tool call" in r.getMessage() for r in caplog.records)
     handler.connection.conversation.item.create.assert_not_awaited()  # no system item (route all)
     assert create.await_count == 1
-    assert create.await_args.kwargs == {"response": {"metadata": hf_mod.NUDGE_TAG}}
+    assert create.await_args.kwargs == {"response": {"metadata": tagged(NUDGE_TAG)}}
     # The same turn: never again, never a loop.
     handler._response_started()
     handler._response_transcript("Yes, I'm looking it up for you now.")
@@ -2213,7 +2222,7 @@ async def test_the_nudges_note_rides_in_the_tail_and_no_later_create_reads_it(
 
     tails = _tail_texts(handler.connection.conversation.item.create)
     handler.connection.session.update.assert_not_awaited()
-    assert sent[0]["response"]["metadata"] == hf_mod.NUDGE_TAG
+    assert sent[0]["response"]["metadata"] == tagged(NUDGE_TAG)
     assert "instructions" not in sent[0]["response"]
     assert hf_mod.MISSED_CALL_NOTE in tails[0]
     assert sent[1] == {}
@@ -2237,7 +2246,7 @@ async def test_a_nudge_retry_carries_the_tail_current_at_that_attempt(monkeypatc
         handler._response_done_event.set()
 
     handler.connection.response.create = AsyncMock(side_effect=_create)
-    await handler._safe_response_create(response={"metadata": dict(hf_mod.NUDGE_TAG)})
+    await handler._safe_response_create(**nudge_request())
     await _run_sender(handler, lambda: len(attempts) == 2)
 
     assert hf_mod.MISSED_CALL_NOTE in attempts[0] and "NEW" not in attempts[0]
@@ -2249,11 +2258,11 @@ async def test_a_queued_nudge_survives_a_plain_creates_merge(monkeypatch: Any) -
     """NudgeGoes: the empty-create coalesce drops queued plain creates, never the nudge."""
     handler, sent = _sender_handler(monkeypatch)
     await handler._safe_response_create()
-    await handler._safe_response_create(response={"metadata": dict(hf_mod.NUDGE_TAG)})
+    await handler._safe_response_create(**nudge_request())
     await handler._safe_response_create()
     await _run_sender(handler, lambda: len(sent) == 2 and handler.pending_responses.empty())
 
-    assert [hf_mod._is_nudge(c) for c in sent] == [False, True]
+    assert [is_nudge(c) for c in sent] == [False, True]
 
 
 @pytest.mark.asyncio
@@ -2263,17 +2272,17 @@ async def test_a_follow_up_queued_behind_the_nudge_merges_into_it(monkeypatch: A
     released = iter([True])
 
     async def _wait(kwargs: Any) -> bool:
-        if not hf_mod._is_nudge(kwargs):
+        if not is_nudge(kwargs):
             return False
         await handler._safe_response_create()  # F, queued behind N while its output was owed
         return next(released, False)
 
     monkeypatch.setattr(handler, "_wait_for_owed_outputs", _wait)
-    await handler._safe_response_create(response={"metadata": dict(hf_mod.NUDGE_TAG)})
+    await handler._safe_response_create(**nudge_request())
     await _run_sender(handler, lambda: len(sent) >= 1 and handler.pending_responses.empty())
     await asyncio.sleep(0.1)
 
-    assert [hf_mod._is_nudge(c) for c in sent] == [True]
+    assert [is_nudge(c) for c in sent] == [True]
 
 
 @pytest.mark.asyncio
@@ -2281,7 +2290,7 @@ async def test_a_nudge_with_no_session_view_is_dropped(monkeypatch: Any) -> None
     """With no session view the nudge's note has no tail to go in: the nudge is dropped."""
     handler, sent = _sender_handler(monkeypatch)
     _compose_as(handler, None)
-    await handler._safe_response_create(response={"metadata": dict(hf_mod.NUDGE_TAG)})
+    await handler._safe_response_create(**nudge_request())
     await _run_sender(handler, lambda: handler.pending_responses.empty())
     await asyncio.sleep(0.05)
     assert sent == []
@@ -2290,7 +2299,7 @@ async def test_a_nudge_with_no_session_view_is_dropped(monkeypatch: Any) -> None
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     ("tag", "in_band"),
-    [(None, True), (hf_mod.NUDGE_TAG, True)],
+    [(None, True), (tagged(NUDGE_TAG), True)],
 )
 async def test_a_done_of_the_nudge_is_handled_as_his_reply(
     monkeypatch: Any, tag: Any, in_band: bool
@@ -2321,7 +2330,7 @@ async def test_a_done_of_the_nudge_is_handled_as_his_reply(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tag", [None, hf_mod.NUDGE_TAG])
+@pytest.mark.parametrize("tag", [None, tagged(NUDGE_TAG)])
 async def test_the_done_write_goes_before_the_done_event(monkeypatch: Any, tag: Any) -> None:
     """Rule 2: at a reply's done the writer's change goes before _response_done_event is set, so
     the next create cannot go ahead of it. The nudge's done is a reply's done (Unit 1 review,
@@ -2405,11 +2414,12 @@ async def test_a_search_call_gets_one_filler_never_over_speech(
     await handler._tool_started("pollen_robotics_reachy_mini_search_tool__search_web", "c2")
     assert create.await_count == 1  # once per turn
     handler._start_user_turn()
-    handler._turn_first_audio_at = 1.0  # he already said something this turn
+    handler._turn_marks.transcript_came()
+    handler._turn_marks.sound_came()  # he already said something this turn
     await handler._tool_started("web_search", "c3")
     assert create.await_count == 1  # never over the response's own audio
     handler._start_user_turn()
-    handler._turn_first_audio_at = None  # the event loop resets it at each user turn
+    handler._turn_marks.speech_started()
     await handler._tool_started("web_search", "c4")
     assert create.await_count == 2 and handler._last_filler != first  # not the same twice
 
@@ -3097,9 +3107,7 @@ async def test_an_out_of_band_create_is_not_held_for_an_owed_output(
 
     async def _filler() -> None:
         await handler._safe_response_create(
-            response=hf_mod._out_of_band_request(
-                hf_mod.FILLER_TAG, ["audio"], "Say: One moment.", []
-            )
+            **out_of_band_request(tagged(FILLER_TAG), ["audio"], "Say: One moment.", [])
         )
         await asyncio.sleep(0.05)
 
@@ -6061,7 +6069,7 @@ async def test_a_plain_create_never_merges_a_queued_thought(monkeypatch: Any) ->
         await handler._safe_response_create()
         await handler.answer_thought("discord:1", "Hadley", "hi", [], [])
         await handler._safe_response_create(
-            response=hf_mod._out_of_band_request(hf_mod.FILLER_TAG, ["audio"], "Say: hm.", [])
+            **out_of_band_request(tagged(FILLER_TAG), ["audio"], "Say: hm.", [])
         )
         await asyncio.sleep(0.05)
 
@@ -6069,7 +6077,7 @@ async def test_a_plain_create_never_merges_a_queued_thought(monkeypatch: Any) ->
     await handler._run_realtime_session()
 
     creates = [payload for kind, payload in sent if kind == "response.create"]
-    assert [hf_mod._thought_id(c) for c in creates] == [None, "discord:1"]
+    assert [thought_id(c) for c in creates] == [None, "discord:1"]
 
 
 @pytest.mark.asyncio
@@ -6467,8 +6475,8 @@ async def test_in_band_follows_the_band_tag(monkeypatch: Any) -> None:
     task = await _session(handler)
     seen: dict[str, bool] = {}
     for rid, metadata in (
-        ("thought", {"companion": hf_mod.THOUGHT_TAG}),
-        ("nudge", hf_mod.NUDGE_TAG),
+        ("thought", tagged(THOUGHT_TAG)),
+        ("nudge", tagged(NUDGE_TAG)),
         ("plain", None),
     ):
         conns[0].push(
@@ -6754,7 +6762,7 @@ def _line_session(
     tails: list[tuple[str, bool, bool]] = []
 
     async def _create(**kwargs: Any) -> None:
-        record.append("nudge" if hf_mod._is_nudge(kwargs) else "create")
+        record.append("nudge" if is_nudge(kwargs) else "create")
 
     async def _heard() -> None:
         handler._heard_item = "i1"
@@ -6826,7 +6834,7 @@ async def test_a_nudge_queued_while_a_person_speaks_waits_and_their_reply_never_
     """
 
     async def _nudge(handler: HuggingFaceRealtimeHandler) -> None:
-        await handler._safe_response_create(response={"metadata": dict(hf_mod.NUDGE_TAG)})
+        await handler._safe_response_create(**nudge_request())
 
     handler, record, tails = _line_session(monkeypatch, _nudge)
     notes: list[bool] = []
@@ -7134,7 +7142,7 @@ async def test_a_follow_up_and_the_nudge_carry_the_same_item(monkeypatch: Any) -
             _FakeEvent("response.done", response=SimpleNamespace(id="r2", usage=None)),
             _FakeEvent(
                 "response.created",
-                response=SimpleNamespace(id="r3", metadata=dict(hf_mod.NUDGE_TAG)),
+                response=SimpleNamespace(id="r3", metadata=tagged(NUDGE_TAG)),
             ),
             _FakeEvent(
                 "response.output_audio_transcript.done", transcript="Here it is.", response_id="r3"
@@ -7159,7 +7167,7 @@ async def test_the_nudges_tail_carries_its_note_and_no_line(monkeypatch: Any) ->
     """The nudge's tail has MISSED_CALL_NOTE and not the moment's line."""
     handler, sent = _sender_handler(monkeypatch)
     _line_shown(handler)
-    await handler._safe_response_create(response={"metadata": dict(hf_mod.NUDGE_TAG)})
+    await handler._safe_response_create(**nudge_request())
     await _run_sender(handler, lambda: bool(sent))
 
     tails = _tail_texts(handler.connection.conversation.item.create)

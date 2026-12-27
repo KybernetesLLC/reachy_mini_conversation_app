@@ -69,6 +69,21 @@ from reachy_mini_conversation_app.prompts import (
     get_thought_instructions,
     read_session_block,
 )
+from reachy_mini_conversation_app.response_requests import (
+    ANNOUNCEMENT,
+    FILLER_TAG,
+    NUDGE_TAG,
+    THOUGHT_TAG,
+    is_in_band,
+    is_nudge,
+    is_out_of_band,
+    nudge_request,
+    out_of_band_request,
+    response_id,
+    response_tag,
+    tagged,
+    thought_id,
+)
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16, wait_for_item
 from reachy_mini_conversation_app.tools import core_tools
 from reachy_mini_conversation_app.tools.background_tool_manager import (
@@ -82,6 +97,7 @@ from reachy_mini_conversation_app.tools.core_tools import (
     get_tool_specs,
 )
 from reachy_mini_conversation_app.tools.tool_constants import ToolState
+from reachy_mini_conversation_app.turn_marks import TurnMarks
 from reachy_mini_conversation_app.utils import b64_size
 
 if TYPE_CHECKING:
@@ -99,14 +115,6 @@ _RESPONSE_DONE_TIMEOUT: Final[float] = 30.0
 _RESPONSE_REJECTION_RETRY_DELAY: Final[float] = 0.5
 MID_REPLY_LEFT_S = 0.5  # a barge-in this far from his reply's end cut it mid-way
 _OWED_OUTPUT_TIMEOUT: float = _RESPONSE_DONE_TIMEOUT  # longest hold of an in-band create
-# Carries a say() announcement's text (a timer, a greeting) on its queued create: spoken as
-# its own reply, never merged with another create. The sender adds the text as a user item
-# just before the create, so a tool's follow-up reply never sees it (2026-10-16, 15:18:45:
-# the follow-up voiced only the timer and dropped the search answer). Internal: stripped
-# before the create is sent.
-_ANNOUNCEMENT: Final[str] = "_announcement"
-
-
 # Tools taken off the list whose leaked names the gate still cuts, as leak-safe (2026-10-21: idle_do_nothing
 # left the list, but the model leaked it 8 times in the week before and may say it from habit).
 RETIRED_LEAK_SAFE = ("idle_do_nothing",)
@@ -172,7 +180,6 @@ def _build_openai_compatible_client_from_realtime_url(
 # as a response of its own and no call followed, twice. The app now speaks the filler
 # itself (an out-of-band audio response, tagged), and a response that promises a lookup
 # without a call gets one nudge per user turn.
-FILLER_TAG = {"companion": "filler"}
 FILLER_LINES = (
     "Let me check.",
     "One moment.",
@@ -232,36 +239,10 @@ def note_item_text(text: str) -> str:
     return NOTE_TEXT.format(text=text.replace("[", "(").replace("]", ")"))
 
 
-# The missed-call nudge is its own in-band reply: MISSED_CALL_NOTE goes in the tail written
-# before its create, and the writer takes it out at the nudge's done, so no later reply reads
-# it. Tagged so a merge of plain creates (_requeue) never drops it.
-NUDGE_TAG = {"companion": "nudge"}
-
-
-def _out_of_band_request(
-    tag: dict[str, str],
-    modalities: list[str],
-    instructions: str | None,
-    content: list[dict[str, Any]],
-) -> dict[str, Any]:
-    """Build a tagged response.create body outside the conversation; with no instructions, the session's apply."""
-    body: dict[str, Any] = {
-        "conversation": "none",
-        "output_modalities": modalities,
-        "metadata": dict(tag),
-        "tool_choice": "none",
-        "input": [{"type": "message", "role": "user", "content": content}],
-    }
-    if instructions is not None:
-        body["instructions"] = instructions
-    return body
-
-
 # A thought (the companion, 11-12): a household member's message from afar, answered in
 # writing only. Its reply is an out-of-band response tagged {"companion": "thought",
 # "thought": <id>}. An out-of-band response does not see the conversation, so the room's
 # recent turns go into its input as text.
-THOUGHT_TAG: Final[str] = "thought"
 # 11-13, the first live thought came back empty: the profile led him to a gesture call
 # (express) first, which tool_choice "none" drops, leaving no text in about half of the
 # replies. Saying his body and tools are not part of it, and offering none: 12 of 12 wrote.
@@ -275,12 +256,6 @@ THOUGHT_FRAME = (
 def thought_line(sender: str, text: str) -> str:
     """Return a thought as he is given it, labelled with its sender."""
     return f"(a thought from {sender}) {text}".strip()
-
-
-def _thought_id(create: dict[str, Any]) -> str | None:
-    """Return the thought id of a queued response.create's kwargs, if it is a thought's reply."""
-    metadata = (create.get("response") or {}).get("metadata") or {}
-    return metadata.get(THOUGHT_TAG) if metadata.get("companion") == THOUGHT_TAG else None
 
 
 class _Thought(NamedTuple):
@@ -354,23 +329,6 @@ def context_dropped(base: int | None, peak: int | None, tokens: int) -> bool:
     if base is None or peak is None:
         return False
     return tokens < peak - CONTEXT_DROP_TOKENS and tokens <= base + CONTEXT_DROP_TOKENS
-
-
-def _companion_tag(event: Any) -> str | None:
-    """Return the companion tag of a response.created/done event's response, if any."""
-    metadata = getattr(getattr(event, "response", None), "metadata", None)
-    return metadata.get("companion") if isinstance(metadata, dict) else None
-
-
-def _band_tag(event: Any) -> str | None:
-    """Return the tag of an out-of-band response; None for his replies and the nudge's, both in-band."""
-    tag = _companion_tag(event)
-    return None if tag == NUDGE_TAG["companion"] else tag
-
-
-def _is_nudge(create: dict[str, Any]) -> bool:
-    """Return whether a queued response.create's kwargs are the missed-call nudge's."""
-    return (create.get("response") or {}).get("metadata") == NUDGE_TAG
 
 
 # The audio cut (2026-10-16): the output gate (output_gate.py) judges each reply's
@@ -511,9 +469,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # every audio delta is the cancelled reply's rest (the websocket keeps order).
         self._dropping_cancelled = False
         self._dropped_deltas = 0
-        self._turn_user_done_at: float | None = None
-        self._turn_response_created_at: float | None = None
-        self._turn_first_audio_at: float | None = None
+        self._turn_marks = TurnMarks()
         self._in_flight_tool_calls: set[str] = set()
         # Function calls whose function_call_output is not yet sent. The server rejects an
         # in-band response.create while any is owed ("Cannot create a response while function
@@ -547,7 +503,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._turn_guarded = False
         self._turn_filled = False
         self._last_filler: str | None = None
-        self._search_answer_pending = False
         self._filler_tasks: set[asyncio.Task[None]] = set()
         self._tool_batch_needs_response = False
         # Whether every tool in this batch so far is a gesture whose response already spoke.
@@ -668,19 +623,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         last is the turn-latency marker's own condition (not a thought, the person's transcript
         seen, no response created since), read before the marker is set.
         """
-        live = self._responses.get(getattr(getattr(event, "response", None), "id", None))
+        live = self._responses.get(response_id(event))
         if live is None or not live.in_band or live.heard is None:
             return
-        tag = _companion_tag(event)
-        live.answers = (
-            self._followup_live
-            or tag == NUDGE_TAG["companion"]
-            or (
-                tag != THOUGHT_TAG
-                and self._turn_user_done_at is not None
-                and self._turn_response_created_at is None
-            )
-        )
+        tag = response_tag(event)
+        live.answers = self._followup_live or tag == NUDGE_TAG or self._turn_marks.awaits_response
 
     def _answered(self, response_id: str | None) -> str | None:
         """Return the item a response answered (rule 5), by its own id; None for one that answers none."""
@@ -939,7 +886,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         or failed newer turn makes no reply, so its follow-up still goes.
         """
         item = self._open_turn
-        nudge = _is_nudge(kwargs)
+        nudge = is_nudge(kwargs)
         if item is None or not (nudge or (not kwargs and self._followup_pending)):
             return False
         logger.info(
@@ -969,10 +916,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
         Out-of-band creates (fillers) are not checked by the server and go at once.
         """
-        if (
-            self._no_outputs_owed.is_set()
-            or kwargs.get("response", {}).get("conversation") == "none"
-        ):
+        if self._no_outputs_owed.is_set() or is_out_of_band(kwargs):
             return False
         logger.info(
             "response.create deferred: %d function call output(s) owed",
@@ -1182,7 +1126,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         Ids only are logged.
         """
         conn = self.connection
-        if conn is None or _band_tag(event) is not None:
+        if conn is None or not is_in_band(event):
             return
         text = self._gate_text or ""
         marked = text and (
@@ -1320,10 +1264,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     def _record_spoken_response(self, event: Any) -> None:
         """Remember a finished response that was heard, for its tools' follow-up."""
-        response_id = getattr(getattr(event, "response", None), "id", None)
+        done_id = response_id(event)
         # A cut response was never heard: its tools keep their follow-up.
-        if self._resp_spoke and self._gate != "cut" and isinstance(response_id, str):
-            self._spoken_responses.append(response_id)
+        if self._resp_spoke and self._gate != "cut" and done_id is not None:
+            self._spoken_responses.append(done_id)
 
     def _spoke_and_only_gestured(self, completed_tool: ToolNotification) -> bool:
         return (
@@ -1343,10 +1287,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
         The missed-call guard. True when it nudged.
         """
-        if _companion_tag(event) == FILLER_TAG["companion"]:
+        if response_tag(event) == FILLER_TAG:
             return False  # the app's own line
-        response_id = getattr(getattr(event, "response", None), "id", None)
-        if response_id is not None and response_id == self._interrupted_id:
+        done_id = response_id(event)
+        if done_id is not None and done_id == self._interrupted_id:
             return False  # the companion stopped it: nothing more is to be said
         text = self._resp_text.strip()
         if self._resp_called or self._turn_guarded or not LOOKUP_PROMISE.search(text):
@@ -1356,7 +1300,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         if not self.connection:
             return False
         # Its own reply; the instructions are built at the send (_response_sender_loop).
-        await self._safe_response_create(response={"metadata": dict(NUDGE_TAG)})
+        await self._safe_response_create(**nudge_request())
         return True
 
     async def _tool_started(self, tool_name: str, call_id: str) -> None:
@@ -1380,14 +1324,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     async def _play_filler(self) -> None:
         """Speak one short line in his voice, once per turn, never over his own audio."""
-        if self._turn_filled or self._turn_first_audio_at is not None or not self.connection:
+        if self._turn_filled or self._turn_marks.has_sounded or not self.connection:
             return
         self._turn_filled = True
         line = random.choice([x for x in FILLER_LINES if x != self._last_filler])
         self._last_filler = line
         await self._safe_response_create(
-            response=_out_of_band_request(
-                FILLER_TAG,
+            **out_of_band_request(
+                tagged(FILLER_TAG),
                 ["audio"],
                 f"Say exactly these words, briefly, and nothing else: {line}",
                 [{"type": "input_text", "text": "(Say the line now.)"}],
@@ -1488,7 +1432,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             except Exception as e:
                 logger.debug("say: could not cancel the live response (%s)", e)
         self._mark_activity("say")
-        await self._safe_response_create(**{_ANNOUNCEMENT: text})
+        await self._safe_response_create(**{ANNOUNCEMENT: text})
 
     async def end_user_turn(self) -> None:
         """End a half-heard user turn: the microphone was muted or stopped mid-utterance.
@@ -1856,11 +1800,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             mime = mimetypes.guess_type(path)[0] or "image/jpeg"
             url = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
             content.append({"type": "input_image", "image_url": url})
-        tag = {"companion": THOUGHT_TAG, THOUGHT_TAG: thought_id}
+        tag = {**tagged(THOUGHT_TAG), THOUGHT_TAG: thought_id}
         # Its own instructions, never the session's: their block has words that stay in the room.
         # Read here, not off the loop: no await between the in-flight check and the entry.
         instructions = get_thought_instructions()
-        create = {"response": _out_of_band_request(tag, ["text"], instructions, content)}
+        create = out_of_band_request(tag, ["text"], instructions, content)
         create["response"]["tools"] = []  # a call here is dropped and leaves no text (11-13)
         pictures = len(content) - (3 if turns else 2)
         self._thoughts[thought_id] = _Thought(sender, text, pictures, create)
@@ -1946,14 +1890,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             # (ConvoAll NudgeGoes).
             if not kwargs:
                 self._requeue(
-                    lambda queued: bool(queued.get(_ANNOUNCEMENT))
-                    or _thought_id(queued) is not None
-                    or _is_nudge(queued)
+                    lambda queued: bool(queued.get(ANNOUNCEMENT))
+                    or thought_id(queued) is not None
+                    or is_nudge(queued)
                 )
-            elif _is_nudge(kwargs):
+            elif is_nudge(kwargs):
                 # The nudge's reply answers a plain create queued behind it: they merge.
                 self._requeue(bool)
-            announcement: str | None = kwargs.pop(_ANNOUNCEMENT, None)
+            announcement: str | None = kwargs.pop(ANNOUNCEMENT, None)
             announcement_added = False
 
             sent = False
@@ -1961,7 +1905,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             attempts = 0
             while not sent and self.connection and attempts < max_retries:
                 released = await self._wait_for_owed_outputs(kwargs)
-                if released and _is_nudge(kwargs):
+                if released and is_nudge(kwargs):
                     # The tool's follow-up, queued while the nudge was held, merges into it.
                     self._requeue(bool)
                 if released and not kwargs:
@@ -1970,7 +1914,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     # lets that follow-up answer first, then goes as its own reply.
                     if self._requeue(bool) and announcement:
                         logger.info("Announcement waits for the tool's follow-up reply")
-                        self._requeue(bool, front={_ANNOUNCEMENT: announcement})
+                        self._requeue(bool, front={ANNOUNCEMENT: announcement})
                         announcement = None
                 # Rule 6: each live response is waited for until its own deadline, and only
                 # the overdue one is ended; another reply still running is still waited for.
@@ -2039,11 +1983,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     break
 
                 sent = True
-            thought_id = _thought_id(kwargs)
-            if not sent and thought_id and self._thoughts.pop(thought_id, None):
+            thought = thought_id(kwargs)
+            if not sent and thought and self._thoughts.pop(thought, None):
                 # Given up, or its done never came: the companion gives it again (Thought.tla
                 # ReportLoss), and with nothing in flight it is answered then.
-                logger.info("thought %s not answered: its create was not sent", thought_id)
+                logger.info("thought %s not answered: its create was not sent", thought)
 
     async def _write_tail_before_create(self, kwargs: dict[str, Any]) -> bool:
         """Bring the tail up to date for an in-band response the fork starts; False drops it.
@@ -2052,9 +1996,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         An out-of-band response reads only its own input. With no session view yet the nudge
         is dropped, as its note could not reach it.
         """
-        if (kwargs.get("response") or {}).get("conversation") == "none":
+        if is_out_of_band(kwargs):
             return True
-        nudge = _is_nudge(kwargs)
+        nudge = is_nudge(kwargs)
         written = await self._writer.before_own_create(note=MISSED_CALL_NOTE if nudge else None)
         if nudge and not written:
             logger.warning("missed-call nudge dropped: no instructions sent yet")
@@ -2078,9 +2022,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     def _create_kind(self, kwargs: dict[str, Any], announcement_added: bool) -> str:
         """Return the kind of a create being sent, for its log line."""
-        if kwargs.get("response", {}).get("conversation") == "none":
-            return "thought" if _thought_id(kwargs) else "filler"  # out of band: never a follow-up
-        if _is_nudge(kwargs):
+        if is_out_of_band(kwargs):
+            return "thought" if thought_id(kwargs) else "filler"  # out of band: never a follow-up
+        if is_nudge(kwargs):
             return "nudge"
         if announcement_added:
             return "announcement"
@@ -2090,7 +2034,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """Process the result of a tool call."""
         self._log_tool_latency(completed_tool)
         if tool_kind(completed_tool.tool_name, core_tools.get_tools()) == "search":
-            self._search_answer_pending = True  # its answer's first audio is logged
+            self._turn_marks.search_result_came()
         if completed_tool.error is not None:
             logger.error(
                 "Tool '%s' (id=%s) failed with error: %s",
@@ -2310,9 +2254,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._user_speaking = True
         self._last_speech_at = time.monotonic()
         self._mark_activity("user_speech_started", getattr(event, "item_id", None))
-        self._turn_user_done_at = None
-        self._turn_response_created_at = None
-        self._turn_first_audio_at = None
+        self._turn_marks.speech_started()
         self._gate_drop_held()
         cut = self.clear_queue() if self.clear_queue else None
         if isinstance(cut, tuple) and cut[1] > 0.0:
@@ -2443,9 +2385,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._ctx_skip = False
             self._heard_item = None
             self._open_glance_at = self._first_reply_at = None
-            # A turn left open by the session before is not this session's first turn
-            # (the review: its greeting would be judged as the first reply).
-            self._turn_user_done_at = self._turn_response_created_at = None
+            self._turn_marks.session_opened()
             self._notify_session("started")  # the companion's turn pairing starts again
 
             response_sender_task: asyncio.Task[None] | None = None
@@ -2498,34 +2438,20 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._live_response_id = getattr(
                             getattr(event, "response", None), "id", None
                         )
-                        self._track_created(
-                            self._live_response_id, in_band=_band_tag(event) is None
-                        )
+                        self._track_created(self._live_response_id, in_band=is_in_band(event))
                         self._response_started_or_rejected_event.set()
                         self._cut_mid_reply = (
                             False  # answered: an empty turn asks for no other reply
                         )
-                        if self._followup_pending and _band_tag(event) is None:
+                        if self._followup_pending and is_in_band(event):
                             self._followup_pending, self._followup_live = False, True
                         self._mark_answers(event)  # before the latency marker below is set
                         self._response_started()
                         self._gate_start()
                         self._out_text = ""
-                        thought = _companion_tag(event) == THOUGHT_TAG
+                        thought = response_tag(event) == THOUGHT_TAG
                         self._mark_activity("response_created")
-                        if (
-                            not thought
-                            and self._turn_user_done_at is not None
-                            and self._turn_response_created_at is None
-                        ):
-                            self._turn_response_created_at = time.perf_counter()
-                            delta_ms = (
-                                self._turn_response_created_at - self._turn_user_done_at
-                            ) * 1000
-                            logger.info(
-                                "Turn latency: response.created %.0f ms after user transcript",
-                                delta_ms,
-                            )
+                        if not thought and self._turn_marks.response_created():
                             if self._first_reply_at is None:
                                 self._first_reply_created()
                         logger.info("Response created (active)")
@@ -2538,30 +2464,26 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             )
                             self._dropped_deltas = 0
                         await self._scrub_at_done(event)  # before a sender can wake (11-11)
-                        thought = _companion_tag(event) == THOUGHT_TAG
+                        thought = response_tag(event) == THOUGHT_TAG
                         if thought:  # its note, too, goes before a sender can wake
                             await self._thought_done(event)
                         # Doesn't mean the audio is done playing
-                        if _band_tag(event) is None:
+                        if is_in_band(event):
                             # Rule 2: the done write goes before the done event, so the next
                             # create cannot go ahead of it. The nudge's done is a reply's done.
                             await self._writer.at_done()
-                            done_live = self._responses.get(
-                                getattr(getattr(event, "response", None), "id", None)
-                            )
+                            done_live = self._responses.get(response_id(event))
                             if done_live is not None:  # rule 14: its reply's done ends a turn
                                 self._turn_ended(done_live.heard)
                         # Rule 6: this response alone ends; the event is set when none is left.
-                        self._end_tracked(
-                            getattr(getattr(event, "response", None), "id", None), real=True
-                        )
+                        self._end_tracked(response_id(event), real=True)
                         self._response_started_or_rejected_event.set()
-                        if _band_tag(event) is None:
+                        if is_in_band(event):
                             self._followup_live = False
                         # Checked against the function call's response_id on the robot (2026-10-23).
                         logger.debug(
                             "Response done: id=%s",
-                            getattr(getattr(event, "response", None), "id", None),
+                            response_id(event),
                         )
                         usage = getattr(getattr(event, "response", None), "usage", None)
                         self._log_usage(usage)
@@ -2569,7 +2491,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             # A reply with no audio (tool-only): the companion's say waits on
                             # a transcript, so it learns at once that none is coming.
                             self._mark_activity("response_done_silent")
-                        if _band_tag(event) is None:
+                        if is_in_band(event):
                             self._after_reply(usage)
                         if not self._gate_transcript_done and (
                             self._gate_text or self._gate_had_audio
@@ -2642,9 +2564,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._heard_item = getattr(event, "item_id", None) or self._heard_item
                         self._prune.mark_heard(getattr(event, "item_id", None))
 
-                        self._turn_user_done_at = time.perf_counter()
-                        self._turn_response_created_at = None
-                        self._turn_first_audio_at = None
+                        self._turn_marks.transcript_came()
                         # L13: tools still running stay in flight, so their batch gets one
                         # follow-up; every call brings a result (cancelled ones too), and a
                         # new session clears the set.
@@ -2712,22 +2632,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._mark_activity("assistant_audio_delta")
                         self._note_first_audio(getattr(event, "response_id", None))
                         self._response_spoke()
-                        if (
-                            self._turn_user_done_at is not None
-                            and self._turn_first_audio_at is None
-                        ):
-                            self._turn_first_audio_at = time.perf_counter()
-                            delta_ms = (self._turn_first_audio_at - self._turn_user_done_at) * 1000
-                            logger.info(
-                                "Turn latency: first audio delta %.0f ms after user transcript",
-                                delta_ms,
-                            )
-                        if self._search_answer_pending and self._turn_user_done_at is not None:
-                            self._search_answer_pending = False
-                            logger.info(
-                                "search answer: first audio %.0f ms after the user's transcript",
-                                (time.perf_counter() - self._turn_user_done_at) * 1000,
-                            )
+                        self._turn_marks.sound_came()
                         self._gate_audio((self.SAMPLE_RATE, decoded_pcm))
                     # ---- tool-calling plumbing ----
                     if event.type == "response.function_call_arguments.done":
