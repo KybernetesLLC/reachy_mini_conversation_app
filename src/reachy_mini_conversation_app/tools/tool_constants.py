@@ -1,17 +1,5 @@
-from enum import Enum
+"""The status of a background tool, which moved to the companion's `reachy_companion.speech.tool_calls`."""
 
+from reachy_companion.speech.tool_calls import ToolState
 
-class ToolState(Enum):
-    """Status of a background tool."""
-
-    RUNNING = "running"
-    COMPLETED = "completed"
-    FAILED = "failed"
-    CANCELLED = "cancelled"
-
-
-class SystemTool(Enum):
-    """System tools are tools that are used to manage the background tool manager."""
-
-    TASK_STATUS = "task_status"
-    TASK_CANCEL = "task_cancel"
+__all__ = ["ToolState"]

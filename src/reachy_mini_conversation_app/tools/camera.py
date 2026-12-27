@@ -144,23 +144,6 @@ def no_picture(source: str, reason: str) -> dict[str, Any]:
     return {"no_picture": True, "instruction": NO_PICTURE.format(reason=told)}
 
 
-# The facts handed to the companion with the frame, for its sight note (the frame store's `camera`
-# kind, 24 h, the owner 11-09, is now kept by the companion at the grab): what the result says, the
-# question asked, and the Frame id, by which the companion knows the picture is kept already.
-FACT_KEYS = (
-    "closer",
-    "frame",
-    "box",
-    "image_width",
-    "image_height",
-    "jpeg_bytes",
-    "zoom",
-    "taken_at",
-    "pose",
-    "frame_id",
-)
-
-
 def picture_facts(closer: str | None, meta: dict[str, Any], jpeg: bytes) -> dict[str, Any]:
     """Return what the result says about the picture, for the model and the analyses.
 
