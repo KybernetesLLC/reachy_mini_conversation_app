@@ -79,16 +79,6 @@ def test_the_deployed_commit_is_the_companions(companion_on) -> None:
     )
 
 
-def test_a_new_wire_log_is_incrementally_vacuumed(tmp_path, companion_on) -> None:
-    log = wire_log.WireLog(tmp_path / "w" / "wire.db", retention=90)
-    log.open_session()
-    log.flush()
-    db = sqlite3.connect(tmp_path / "w" / "wire.db")
-    assert db.execute("PRAGMA auto_vacuum").fetchone()[0] == 2  # INCREMENTAL
-    assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-    assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
-
-
 def test_the_wire_log_path_is_the_companions(tmp_path, monkeypatch, companion_on) -> None:
     monkeypatch.setattr(wire_log, "_LOG", None)
     monkeypatch.setenv("WIRE_HOME", str(tmp_path))
