@@ -12,10 +12,11 @@ import pytest
 from reachy_mini.io.protocol import HeadPoseMsg, JointPositionsMsg
 from reachy_mini.io.ws_client import WSClient
 from reachy_mini.utils import create_head_pose
+from websockets.exceptions import ConnectionClosed
 from websockets.sync.server import ServerConnection, serve
 
-from reachy_mini_conversation_app import daemon_link
-from reachy_mini_conversation_app.daemon_link import DaemonLink
+from reachy_mini_conversation_app.movement import daemon_link
+from reachy_mini_conversation_app.movement.daemon_link import DaemonLink
 
 
 class FakeDaemon:
@@ -44,7 +45,7 @@ class FakeDaemon:
                 )
                 connection.send(HeadPoseMsg(head_pose=head).model_dump_json())
                 time.sleep(0.02)
-        except Exception:
+        except ConnectionClosed:
             return
 
     def drop_clients(self) -> None:
@@ -130,7 +131,7 @@ def test_a_link_that_is_up_is_left_alone(daemon: FakeDaemon) -> None:
 
 
 class QuietThenBack:
-    """A client whose daemon was held for a moment: quiet at the first look, answering after."""
+    """A client whose daemon was held for a moment: quiet at the first check, answering after."""
 
     host, port = "127.0.0.1", 0
 

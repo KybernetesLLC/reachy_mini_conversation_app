@@ -49,9 +49,10 @@ async def test_looking_right_is_from_where_the_body_faces() -> None:
     deps = _deps()  # body yaw 0.5
     await MoveHead()(deps, direction="right")
     move = deps.movement_manager.queue_watched_move.call_args.args[0]
-    assert move.start_body_yaw == pytest.approx(0.5)
-    assert move.target_body_yaw == pytest.approx(0.5)
-    head_yaw = float(np.arctan2(move.target_head_pose[1, 0], move.target_head_pose[0, 0]))
+    assert move.evaluate(0.0)[2] == pytest.approx(0.5)
+    head, _, body_yaw = move.evaluate(move.duration)
+    assert body_yaw == pytest.approx(0.5)
+    head_yaw = float(np.arctan2(head[1, 0], head[0, 0]))
     assert head_yaw == pytest.approx(0.5 - np.radians(40), abs=1e-6)
 
 
