@@ -193,10 +193,9 @@ FILLER_LINES = (
 )
 FILLER_AFTER_S = 1.0  # a lookup tool still running this long gets a filler
 # A tool says what kind it is with its `kind` attribute (core_tools.Tool). These names are only the
-# fallback for a tool that declares none: Pollen's get_weather, a Space's or the SDK's search_web, an
-# older companion's app tools.
+# fallback for a tool that declares none: the SDK's search_web, an older companion's app tools.
 SEARCH_TOOLS = ("search_web", "web_search")  # by name ending: always slow enough
-# Matched by name ending: "weather" is the companion's tool (2026-10-24) and Pollen's get_weather.
+# Matched by name ending: "weather" is the companion's tool.
 LOOKUP_TOOLS = ("flights", "boats", "transit", "events", "why_lit", "weather")
 # Tools that only move the body. A response that already spoke and called only these gets
 # no follow-up: on 2026-10-23 08:42 the greeting's follow-up read its context aloud.
