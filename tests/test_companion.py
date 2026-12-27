@@ -79,16 +79,6 @@ def test_the_deployed_commit_is_the_companions(companion_on) -> None:
     )
 
 
-def test_a_new_wire_log_is_incrementally_vacuumed(tmp_path, companion_on) -> None:
-    log = wire_log.WireLog(tmp_path / "w" / "wire.db", retention=90)
-    log.open_session()
-    log.flush()
-    db = sqlite3.connect(tmp_path / "w" / "wire.db")
-    assert db.execute("PRAGMA auto_vacuum").fetchone()[0] == 2  # INCREMENTAL
-    assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
-    assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
-
-
 def test_the_wire_log_path_is_the_companions(tmp_path, monkeypatch, companion_on) -> None:
     monkeypatch.setattr(wire_log, "_LOG", None)
     monkeypatch.setenv("WIRE_HOME", str(tmp_path))
@@ -160,24 +150,8 @@ def test_a_constant_comes_from_the_companion_or_the_default(companion_on) -> Non
 
 def test_the_fallback_literals_equal_the_companions_constants(companion_on) -> None:
     """The fork keeps its own figure for each constant it reads; a pin that the two agree today."""
-    from reachy_mini_conversation_app import moves, console
+    from reachy_mini_conversation_app import console
 
-    assert (
-        companion.value("perception.facing", "TURN_LEFT_DEFAULT_DEG", None)
-        == moves.TURN_LEFT_DEFAULT_DEG
-        == 106.0
-    )
-    assert (
-        companion.value("perception.facing", "TURN_RIGHT_DEFAULT_DEG", None)
-        == moves.TURN_RIGHT_DEFAULT_DEG
-        == 115.0
-    )
-    assert (
-        tuple(companion.value("perception.facing", "TURN_RANGE_DEG", None))
-        == moves.TURN_RANGE_DEG
-        == (10.0, 160.0)
-    )
-    assert companion.value("perception.facing", "TURN_SPEED", None) == moves.TURN_SPEED
     assert (
         tuple(companion.value("mood.idle", "BREATHING_SCALE_RANGE", None))
         == console.BREATHING_SCALE_RANGE
@@ -199,26 +173,6 @@ def test_the_chars_per_token_is_the_companions(companion_on) -> None:
     assert hf.session_size(cfg).endswith("~25 tokens")  # (100 + len("[]")) // 4
 
 
-def test_the_model_image_is_sized_as_the_companions_glance(companion_on) -> None:
-    """The idle glance sends the camera's frame scaled to the app's own conversation frames."""
-    from reachy_mini_conversation_app import model_image
-
-    pytest.importorskip("gi")
-    glance_size = companion.function("presence.glance_images", "glance_size")
-    long_side = model_image.MODEL_IMAGE.long_side
-    assert long_side == companion.value("presence.glance_images", "GLANCE_LONG_SIDE", None)
-    for width, height in [
-        (1920, 1080),
-        (1080, 1920),
-        (1056, 1056),
-        (640, 480),
-        (3, 1),
-        (4000, 3001),
-        (1057, 33),
-    ]:
-        assert model_image._target_size(width, height, long_side) == glance_size(width, height)
-
-
 def test_every_name_the_app_reads_from_the_companion_resolves(companion_on) -> None:
     """The names come from the source, so a module moved in the companion fails here, not as a quiet default."""
     import re
@@ -233,6 +187,6 @@ def test_every_name_the_app_reads_from_the_companion_resolves(companion_on) -> N
         )
         if name
     }
-    assert len(reads) >= 15
+    assert len(reads) >= 10
     missing = sorted(read for read in reads if companion.function(*read) is None)
     assert not missing

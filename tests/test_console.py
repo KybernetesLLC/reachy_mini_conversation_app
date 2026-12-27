@@ -29,6 +29,7 @@ from reachy_mini_conversation_app.moves import (
     PoseSequenceMove,
 )
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
+from speech_support import speech_ports
 
 
 def _rpc_call(app: FastAPI, method: str, params: Any = None) -> dict[str, Any]:
@@ -175,23 +176,23 @@ async def test_closing_and_opening_the_session_keeps_the_handler() -> None:
 async def test_closing_drops_responses_queued_for_the_next_session() -> None:
     """A close mid-turn must not leave a response.create() for the next session.
 
-    shutdown() drains output_queue and not _pending_responses, and the sender loop
+    shutdown() drains output_queue and not pending_responses, and the sender loop
     runs `while self.connection:`, so a queued item survives the close and the next
     session's sender fires it at once — the robot speaking unprompted after the
     microphone was switched off and on again.
     """
     stream = _gate_stream()
     stream.handler.shutdown = AsyncMock()
-    stream.handler._pending_responses = asyncio.Queue()
-    stream.handler._pending_responses.put_nowait({"response": {}})
-    stream.handler._pending_responses.put_nowait({"response": {}})
+    stream.handler.pending_responses = asyncio.Queue()
+    stream.handler.pending_responses.put_nowait({"response": {}})
+    stream.handler.pending_responses.put_nowait({"response": {}})
     # No startup loop is running here; mark the gate parked directly (see the
     # identical comment in test_closing_and_opening_the_session_keeps_the_handler).
     stream._session_parked.set()
 
     await stream.close_session()
 
-    assert stream.handler._pending_responses.empty()
+    assert stream.handler.pending_responses.empty()
 
 
 def test_status_payload_distinguishes_closed_on_purpose_from_broken() -> None:
@@ -329,8 +330,11 @@ def _pose_stream() -> tuple[LocalStream, MovementManager, FastAPI]:
 def _drive_manager(manager: MovementManager, t: float | None = None) -> None:
     """Run one worker-thread tick's worth of command handling, without a live thread."""
     now = manager._now() if t is None else t
-    manager._poll_signals(now)
-    manager._update_primary_motion(now)
+    manager._step_began_at = now
+    manager._take_commands()
+    manager._moves.advance(
+        now, sent=manager._output.last_sent, is_listening=manager._listening.is_listening
+    )
 
 
 def test_pose_hold_over_rpc_queues_a_hold_move() -> None:
@@ -345,8 +349,8 @@ def test_pose_hold_over_rpc_queues_a_hold_move() -> None:
 
     assert resp["result"] == {"holding": True}
     _drive_manager(manager)
-    assert isinstance(manager.state.current_move, HoldPoseMove)
-    assert manager.is_holding() is True
+    assert isinstance(manager._moves.current, HoldPoseMove)
+    assert manager._moves.is_holding() is True
 
 
 def test_pose_hold_replaces_a_previous_hold() -> None:
@@ -355,17 +359,17 @@ def test_pose_hold_replaces_a_previous_hold() -> None:
 
     _rpc_call(app, "conversation.pose", {"antennas": [0.2, -0.2], "duration": 0.5})
     _drive_manager(manager)
-    first_hold = manager.state.current_move
+    first_hold = manager._moves.current
     assert isinstance(first_hold, HoldPoseMove)
 
     _rpc_call(app, "conversation.pose", {"antennas": [-0.15, 0.15], "duration": 0.5})
     _drive_manager(manager)
 
-    assert manager.state.current_move is not first_hold
-    second_hold = manager.state.current_move
+    assert manager._moves.current is not first_hold
+    second_hold = manager._moves.current
     assert isinstance(second_hold, HoldPoseMove)
-    assert len(manager.move_queue) == 0
-    np.testing.assert_array_equal(second_hold.target_antennas, [-0.15, 0.15])
+    assert not manager._moves._queued
+    np.testing.assert_array_equal(second_hold.target[1], [-0.15, 0.15])
 
 
 def test_pose_release_over_rpc_clears_the_hold() -> None:
@@ -373,32 +377,32 @@ def test_pose_release_over_rpc_clears_the_hold() -> None:
     _stream, manager, app = _pose_stream()
     _rpc_call(app, "conversation.pose", {"antennas": [0.1, -0.1], "duration": 0.5})
     _drive_manager(manager)
-    assert manager.is_holding() is True
+    assert manager._moves.is_holding() is True
 
     resp = _rpc_call(app, "conversation.pose", {"release": True})
 
     assert resp["result"] == {"holding": False}
     _drive_manager(manager)
-    assert manager.is_holding() is False
-    assert manager.state.current_move is None
-    assert len(manager.move_queue) == 0
+    assert manager._moves.is_holding() is False
+    assert manager._moves.current is None
+    assert not manager._moves._queued
 
 
 def test_pose_release_over_rpc_is_a_no_op_when_nothing_is_held() -> None:
     """Releasing with no hold in play does not disturb another current move."""
     _stream, manager, app = _pose_stream()
     breathing_move = BreathingMove(
-        interpolation_start_pose=create_head_pose(0, 0, 0, 0, 0, 0, degrees=True),
-        interpolation_start_antennas=(0.0, 0.0),
+        create_head_pose(0, 0, 0, 0, 0, 0, degrees=True),
+        (0.0, 0.0),
     )
-    manager.state.current_move = breathing_move
-    manager.state.move_start_time = manager._now()
+    manager._moves.current = breathing_move
+    manager._moves._started_at = manager._now()
 
     resp = _rpc_call(app, "conversation.pose", {"release": True})
 
     assert resp["result"] == {"holding": False}
     _drive_manager(manager)
-    assert manager.state.current_move is breathing_move
+    assert manager._moves.current is breathing_move
 
 
 @pytest.mark.parametrize(
@@ -431,7 +435,7 @@ def test_pose_invalid_params_are_rejected(params: dict[str, Any]) -> None:
 
     assert resp["error"]["data"]["reason"] == "invalid_params"
     assert resp["error"]["code"] == -32602
-    assert manager._command_queue.empty()
+    assert manager._commands.empty()
 
 
 def test_pose_hold_with_a_body_yaw_holds_it_and_says_so() -> None:
@@ -444,8 +448,8 @@ def test_pose_hold_with_a_body_yaw_holds_it_and_says_so() -> None:
     )
     assert resp["result"] == {"holding": True, "body_yaw": 0.3}
     _drive_manager(manager)
-    assert isinstance(manager.state.current_move, HoldPoseMove)
-    assert manager.state.current_move.target_body_yaw == pytest.approx(0.3)
+    assert isinstance(manager._moves.current, HoldPoseMove)
+    assert manager._moves.current.target[2] == pytest.approx(0.3)
 
 
 @pytest.mark.parametrize("limit", [BODY_YAW_HIGH, BODY_YAW_LOW])
@@ -461,7 +465,7 @@ def test_a_turn_to_a_commanded_limit_is_accepted(limit: float) -> None:
 
 def test_a_hold_past_a_commanded_limit_is_accepted_for_the_mover_to_bring_back() -> None:
     """The supervisor holds at the body yaw it reads, and a read can lie past a limit. Refusing it
-    would fail the hold; the mover clips it and steps a body already there inward (moves.py)."""
+    would fail the hold; the mover clips it and steps a body already there inward."""
     _stream, manager, app = _pose_stream()
     past = BODY_YAW_HIGH + 0.05
 
@@ -473,7 +477,7 @@ def test_a_hold_past_a_commanded_limit_is_accepted_for_the_mover_to_bring_back()
 
     assert resp["result"] == {"holding": True, "body_yaw": past}
     _drive_manager(manager)
-    assert manager.state.current_move.target_body_yaw == pytest.approx(past)
+    assert manager._moves.current.target[2] == pytest.approx(past)
 
 
 def test_pose_release_with_a_body_yaw_turns_the_idle_body() -> None:
@@ -484,8 +488,8 @@ def test_pose_release_with_a_body_yaw_turns_the_idle_body() -> None:
     resp = _rpc_call(app, "conversation.pose", {"release": True, "body_yaw": 0.4, "duration": 2.0})
     assert resp["result"] == {"holding": False, "body_yaw": 0.4}
     _drive_manager(manager)
-    assert manager.is_holding() is False
-    assert manager._pending_turn == (0.4, 2.0)
+    assert manager._moves.is_holding() is False
+    assert manager._moves._pending_turn == (0.4, 2.0)
 
 
 def test_pose_release_without_a_body_yaw_turns_nothing() -> None:
@@ -494,7 +498,7 @@ def test_pose_release_without_a_body_yaw_turns_nothing() -> None:
     resp = _rpc_call(app, "conversation.pose", {"release": True})
     assert resp["result"] == {"holding": False}
     _drive_manager(manager)
-    assert manager._pending_turn is None
+    assert manager._moves._pending_turn is None
 
 
 def test_pose_without_a_movement_manager_reports_not_running() -> None:
@@ -918,6 +922,8 @@ class _FakeSessionHandler:
     """
 
     def __init__(self) -> None:
+        self.ports = speech_ports()
+        self.pending_responses: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.connection: object | None = None
         self.received: list[tuple[int, Any]] = []
         self.started = asyncio.Event()
@@ -1718,7 +1724,7 @@ def test_rpc_interrupt_broadcasts_turn_listening() -> None:
     """conversation.interrupt clears playback and pushes a turn:listening event."""
     handler = MagicMock()
     handler.output_queue = asyncio.Queue()
-    handler._is_connected.return_value = True
+    handler.is_connected.return_value = True
     handler.cancel_response = AsyncMock()
     app = FastAPI()
     stream = LocalStream(handler, _rpc_robot(), settings_app=app)
@@ -1736,7 +1742,7 @@ def test_rpc_interrupt_broadcasts_turn_listening() -> None:
 def test_rpc_say_requires_active_session() -> None:
     """conversation.say fails with not_running when no session is connected."""
     handler = MagicMock()
-    handler._is_connected.return_value = False
+    handler.is_connected.return_value = False
     app = FastAPI()
     stream = LocalStream(handler, _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -1887,7 +1893,7 @@ def test_a_cue_over_rpc_queues_the_named_emotion_silently(monkeypatch: pytest.Mo
         resp["result"]["seconds"] > 0
     )  # its length: the companion's tap gate counts it as his motion
     _drive_manager(manager)
-    assert manager.state.current_move.emotion_name == "inquiring2"
+    assert manager._moves.current.emotion_name == "inquiring2"
 
 
 def test_an_unknown_cue_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1900,7 +1906,7 @@ def test_an_unknown_cue_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
     resp = _rpc_call(app, "conversation.cue", {"name": "no-such-move"})
 
     assert resp["error"]["data"]["reason"] == "unknown_cue"
-    assert len(manager.move_queue) == 0
+    assert not manager._moves._queued
 
 
 _EARLIER_DANCE_WAITERS: set[threading.Thread] = set()  # waiting threads of earlier tests' dances
@@ -1963,8 +1969,8 @@ def test_a_dance_over_rpc_queues_its_moves_at_its_tempo() -> None:
     assert resp["result"] == {"queued": 3, "seconds": 8.5}  # 16 beats at 120 bpm, a beat's wait
     stream._robot.disable_wobbling.assert_called_once()
     _drive_manager(manager)
-    dance = manager.state.current_move
-    assert isinstance(dance, GridDanceMove) and dance.ends_on_release and not manager.move_queue
+    dance = manager._moves.current
+    assert isinstance(dance, GridDanceMove) and dance.ends_on_release and not manager._moves._queued
     moves = dance.steps
     assert [m.move_name for m in moves] == [
         "groovy_sway_and_roll",
@@ -2018,7 +2024,7 @@ def test_a_bad_dance_is_refused_and_moves_nothing(params: dict[str, Any], reason
 
     assert resp["error"]["data"]["reason"] == reason
     _drive_manager(manager)
-    assert manager.state.current_move is None and len(manager.move_queue) == 0
+    assert manager._moves.current is None and not manager._moves._queued
     stream._robot.disable_wobbling.assert_not_called()
 
 
@@ -2029,10 +2035,10 @@ def test_wobbling_comes_back_once_the_dance_has_played() -> None:
     t = manager._now()
     _drive_manager(manager, t)
     _drive_manager(manager, t + 8.0 - 0.01)  # its steps; the wait is still to come
-    assert getattr(manager.state.current_move, "ends_on_release", False)
+    assert getattr(manager._moves.current, "ends_on_release", False)
     _drive_manager(manager, t + 8.5 + 0.01)  # 16 beats at 120 bpm and one beat's wait
-    assert not getattr(manager.state.current_move, "ends_on_release", False)
-    assert len(manager.move_queue) == 0
+    assert not getattr(manager._moves.current, "ends_on_release", False)
+    assert not manager._moves._queued
     _wait_waiter(stream)
     stream._robot.enable_wobbling.assert_called_once()
 
@@ -2051,18 +2057,18 @@ def test_a_dance_is_placed_on_the_grid_by_the_managers_own_sampling() -> None:
     _rpc_call(app, "conversation.dance", {**_DANCE, "grid": {"at": grid_at, "period_s": 0.5}})
     t = manager._now()
     _drive_manager(manager, t)
-    dance = manager.state.current_move
+    dance = manager._moves.current
     assert isinstance(dance, GridDanceMove) and dance.wait_s is None
     # The move's own clock reads 0.13 s past a grid beat at the manager's sample, and the manager passes
     # its own t (+0.07) to the move: a wrong t from the manager moves the wait.
     dance.clock = lambda: grid_at + 0.13 + 0.07
-    manager._get_primary_pose(t + 0.07)
+    manager._moves.pose_at(t + 0.07)
     assert dance.wait_s is not None and 0.0 <= dance.wait_s < 0.5
     # the beat it starts on is the grid's: 0.13 s past a beat, so 0.37 s to the next
     assert dance.wait_s == pytest.approx(0.37, abs=1e-6)
     assert abs(dance.duration - (dance.wait_s + 8.0)) < 1e-9
     _drive_manager(manager, t + dance.duration + 0.01)
-    assert not getattr(manager.state.current_move, "ends_on_release", False)
+    assert not getattr(manager._moves.current, "ends_on_release", False)
     _wait_waiter(stream)
 
 
@@ -2075,7 +2081,7 @@ def test_a_hold_ends_the_dance_and_wobbling_comes_back() -> None:
     _rpc_call(app, "conversation.pose", {"antennas": [0.0, 0.0], "duration": 0.5})
     _drive_manager(manager)
 
-    assert isinstance(manager.state.current_move, HoldPoseMove) and len(manager.move_queue) == 0
+    assert isinstance(manager._moves.current, HoldPoseMove) and not manager._moves._queued
     _wait_waiter(stream)
     stream._robot.enable_wobbling.assert_called_once()
 
@@ -2083,18 +2089,18 @@ def test_a_hold_ends_the_dance_and_wobbling_comes_back() -> None:
 def test_a_release_ends_a_dance_with_no_hold() -> None:
     """A release drops the dance's moves when nothing is held.
 
-    moves.py's release_hold: the posture driver cuts a dance with one {release: true}.
+    release_hold: the posture driver cuts a dance with one {release: true}.
     """
     stream, manager, app = _dance_stream()
     _rpc_call(app, "conversation.dance", _DANCE)
     _drive_manager(manager)
-    assert manager.is_holding() is False
+    assert manager._moves.is_holding() is False
 
     assert _rpc_call(app, "conversation.pose", {"release": True})["result"] == {"holding": False}
     _drive_manager(manager)
 
-    assert not getattr(manager.state.current_move, "ends_on_release", False)
-    assert not any(getattr(m, "ends_on_release", False) for m in manager.move_queue)
+    assert not getattr(manager._moves.current, "ends_on_release", False)
+    assert not any(getattr(m, "ends_on_release", False) for m in manager._moves._queued)
     _wait_waiter(stream)
     stream._robot.enable_wobbling.assert_called_once()
 
@@ -2106,13 +2112,13 @@ def test_a_release_ends_a_dance_that_set_a_hold_aside() -> None:
     _drive_manager(manager)
     _rpc_call(app, "conversation.dance", _DANCE)
     _drive_manager(manager)
-    assert manager.state.current_move.ends_on_release and manager.is_holding()  # set aside
+    assert manager._moves.current.ends_on_release and manager._moves.is_holding()  # set aside
 
     _rpc_call(app, "conversation.pose", {"release": True})
     _drive_manager(manager)
 
-    assert manager.state.current_move is None and len(manager.move_queue) == 0
-    assert manager.is_holding() is False
+    assert manager._moves.current is None and not manager._moves._queued
+    assert manager._moves.is_holding() is False
 
 
 def test_a_release_leaves_the_models_own_dance_alone() -> None:
@@ -2126,7 +2132,21 @@ def test_a_release_leaves_the_models_own_dance_alone() -> None:
     _rpc_call(app, "conversation.pose", {"release": True})
     _drive_manager(manager)
 
-    assert manager.state.current_move.move_name == "simple_nod"
+    assert manager._moves.current.move_name == "simple_nod"
+
+
+def test_wobbling_stays_off_once_the_movement_loop_has_stopped() -> None:
+    """A dance that ends as he goes to sleep leaves the wobble off; the manager says it stopped."""
+    stream, manager, app = _dance_stream()
+    _rpc_call(app, "conversation.dance", _DANCE)
+    _drive_manager(manager)
+    manager._stop_event.set()
+
+    _rpc_call(app, "conversation.pose", {"release": True})
+    _drive_manager(manager)
+
+    _wait_waiter(stream)
+    stream._robot.enable_wobbling.assert_not_called()
 
 
 def test_an_earlier_dance_never_brings_wobbling_back_during_a_later_one() -> None:
@@ -2521,7 +2541,7 @@ async def test_say_from_the_rpc_runs_on_the_handlers_loop() -> None:
     seen: list[asyncio.AbstractEventLoop] = []
     handler = _FakeSessionHandler()
     handler.connection = object()
-    handler._is_connected = lambda: True
+    handler.is_connected = lambda: True
 
     async def say(text: str) -> None:
         seen.append(asyncio.get_running_loop())
@@ -2547,7 +2567,7 @@ def test_say_over_the_rpc_server_runs_on_the_streams_loop() -> None:
         seen.append(asyncio.get_running_loop())
 
     stream.handler.say = say
-    stream.handler._is_connected = lambda: True
+    stream.handler.is_connected = lambda: True
     stream.clear_audio_queue = lambda: None
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
@@ -2675,7 +2695,7 @@ def test_typed_text_over_the_rpc_is_heard_as_the_persons_words() -> None:
         seen.append((text, asyncio.get_running_loop()))
 
     stream.handler.type_text = type_text
-    stream.handler._is_connected = lambda: True
+    stream.handler.is_connected = lambda: True
     stream.clear_audio_queue = lambda: None
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
@@ -2692,7 +2712,7 @@ def test_typed_text_over_the_rpc_is_heard_as_the_persons_words() -> None:
 def test_typed_text_needs_a_session() -> None:
     """Refuse typed text with no session, as say does."""
     handler = MagicMock()
-    handler._is_connected.return_value = False
+    handler.is_connected.return_value = False
     app = FastAPI()
     stream = LocalStream(handler, _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -2717,7 +2737,7 @@ def test_a_note_over_the_rpc_runs_on_the_handlers_loop() -> None:
         seen.append((text, asyncio.get_running_loop()))
 
     stream.handler.add_note = add_note
-    stream.handler._is_connected.return_value = True
+    stream.handler.is_connected.return_value = True
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     try:
@@ -2742,7 +2762,7 @@ def test_a_note_over_the_rpc_passes_now_only_when_asked() -> None:
         return asyncio.ensure_future(done())
 
     stream.handler.add_note = add_note
-    stream.handler._is_connected.return_value = True
+    stream.handler.is_connected.return_value = True
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     try:
@@ -2779,7 +2799,7 @@ def test_a_note_that_asks_for_a_reply_gets_one_only_when_it_was_sent() -> None:
     stream.handler.add_note = add_note
     stream.handler.request_reply = request_reply
     stream.handler.note_drop_reason = "response active"
-    stream.handler._is_connected.return_value = True
+    stream.handler.is_connected.return_value = True
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     try:
@@ -2805,7 +2825,7 @@ def test_a_now_note_reports_whether_it_was_sent() -> None:
 
     stream.handler.add_note = add_note
     stream.handler.note_drop_reason = "response active"
-    stream.handler._is_connected.return_value = True
+    stream.handler.is_connected.return_value = True
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     try:
@@ -2826,7 +2846,7 @@ def test_parts_over_the_rpc_are_kept_on_the_handlers_loop_without_a_session(
     Each is acked with the version held, and kept while no session is open.
     """
     stream, _manager, app = _pose_stream()
-    stream.handler._is_connected.return_value = False
+    stream.handler.is_connected.return_value = False
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     seen: list[asyncio.AbstractEventLoop] = []
@@ -2864,7 +2884,7 @@ def test_a_note_needs_text() -> None:
 def test_a_note_needs_a_session() -> None:
     """Refuse a note with no session, as a result rather than a JsonRpcError."""
     handler = MagicMock()
-    handler._is_connected.return_value = False
+    handler.is_connected.return_value = False
     app = FastAPI()
     stream = LocalStream(handler, _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -2888,7 +2908,7 @@ def test_a_note_whose_session_closes_mid_hop_is_a_graceful_result() -> None:
         raise RuntimeError("add_note: no active session")
 
     stream.handler.add_note = add_note
-    stream.handler._is_connected.return_value = True
+    stream.handler.is_connected.return_value = True
 
     response = _rpc_call(app, "conversation.note", {"text": "x"})
 
@@ -3220,7 +3240,7 @@ def test_a_micro_move_over_rpc_queues_one_sequence() -> None:
     resp = _rpc_call(app, "conversation.micro", {"frames": [frame, back]})
     assert resp["result"] == {"queued": 2, "seconds": pytest.approx(2.1)}
     _drive_manager(manager)
-    assert isinstance(manager.state.current_move, PoseSequenceMove)
+    assert isinstance(manager._moves.current, PoseSequenceMove)
 
 
 @pytest.mark.parametrize(
@@ -3926,7 +3946,7 @@ def test_breathing_rpc_works_when_the_current_move_is_not_breathing() -> None:
     _stream, manager, app = _pose_stream()
     _rpc_call(app, "conversation.pose", {"antennas": [0.1, -0.1], "duration": 0.5})
     _drive_manager(manager)
-    assert isinstance(manager.state.current_move, HoldPoseMove)
+    assert isinstance(manager._moves.current, HoldPoseMove)
 
     resp = _rpc_call(
         app, "conversation.breathing", {"rate_scale": 0.9, "depth_scale": 1.1, "pitch_offset": 0.02}
@@ -3935,15 +3955,15 @@ def test_breathing_rpc_works_when_the_current_move_is_not_breathing() -> None:
 
     assert "error" not in resp
     assert resp["result"] == {"rate_scale": 0.9, "depth_scale": 1.1, "pitch_offset": 0.02}
-    manager.current_robot.get_current_joint_positions.return_value = ([0.0] * 7, (0.0, 0.0))
-    manager.current_robot.get_current_head_pose.return_value = create_head_pose(
+    manager._moves._robot.get_current_joint_positions.return_value = ([0.0] * 7, (0.0, 0.0))
+    manager._moves._robot.get_current_head_pose.return_value = create_head_pose(
         0, 0, 0, 0, 0, 0, degrees=True
     )
-    manager.state.current_move = None
-    manager.state.last_activity_time = manager._now() - 100.0
+    manager._moves.current = None
+    manager._moves._active_at = manager._now() - 100.0
     _drive_manager(manager)
     _drive_manager(manager)
-    later = manager.state.current_move
+    later = manager._moves.current
     assert isinstance(later, BreathingMove)
     assert (later.rate_scale, later.depth_scale, later.pitch_offset) == (0.9, 1.1, 0.02)
 
@@ -4295,7 +4315,7 @@ def test_a_thought_is_queued_on_the_handlers_loop_and_answered_once_a_run() -> N
         asked.append((*args, asyncio.get_running_loop()))
 
     stream.handler.answer_thought = answer_thought
-    stream.handler._is_connected.return_value = True
+    stream.handler.is_connected.return_value = True
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     params = {
@@ -4313,7 +4333,7 @@ def test_a_thought_is_queued_on_the_handlers_loop_and_answered_once_a_run() -> N
             first = ws.receive_json()
             stream._dispatch_thought_reply("discord:1", "Hi Hadley!", None)
             reported = ws.receive_json()
-            stream.handler._is_connected.return_value = False
+            stream.handler.is_connected.return_value = False
             ws.send_json(
                 {"jsonrpc": "2.0", "id": "2", "method": "conversation.thought", "params": params}
             )
@@ -4334,7 +4354,7 @@ def test_a_thought_is_queued_on_the_handlers_loop_and_answered_once_a_run() -> N
 def test_a_thought_with_nothing_in_it_or_no_session_is_not_queued() -> None:
     """Empty, or no session: refused with the reason, as a note is."""
     stream, _manager, app = _pose_stream()
-    stream.handler._is_connected.return_value = False
+    stream.handler.is_connected.return_value = False
     empty = _rpc_call(app, "conversation.thought", {"id": "d:1", "sender": "Hadley", "text": " "})
     closed = _rpc_call(app, "conversation.thought", {"id": "d:1", "sender": "Hadley", "text": "hi"})
     assert empty["result"] == {"queued": False, "reason": "empty"}

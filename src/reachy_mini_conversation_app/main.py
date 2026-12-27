@@ -12,9 +12,12 @@ from pathlib import Path
 from typing import Any
 
 from fastapi import FastAPI
+from reachy_companion.speech.speech_ports import SpeechPorts
 from reachy_mini import ReachyMini, ReachyMiniApp
 
 from reachy_mini_conversation_app import app_lifecycle, startup
+from reachy_mini_conversation_app.tools import camera as camera_tool
+from reachy_mini_conversation_app.tools import core_tools
 from reachy_mini_conversation_app.utils import (
     log_connection_troubleshooting,
     parse_args,
@@ -158,7 +161,8 @@ def run(
         else "Hugging Face session proxy"
     )
     logger.info("Using Hugging Face realtime handler (%s)", transport_label)
-    handler = HuggingFaceRealtimeHandler(deps)
+    ports = SpeechPorts(camera=camera_tool, tools=core_tools.get_registry)
+    handler = HuggingFaceRealtimeHandler(deps, ports)
 
     stream_manager = LocalStream(
         handler,

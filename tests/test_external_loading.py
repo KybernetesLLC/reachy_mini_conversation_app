@@ -42,7 +42,7 @@ def test_external_profile_can_use_builtin_tools(
 
     core_tools_mod = _reload_core_tools()
 
-    assert "move_head" in core_tools_mod.ALL_TOOLS
+    assert "move_head" in core_tools_mod.get_tools()
     assert "move_head" not in sys.modules
 
 
@@ -62,7 +62,7 @@ def test_packaged_default_tools_load_with_external_profiles_root(
     core_tools_mod = _reload_core_tools()
 
     assert not (external_profiles_root / "default").exists()
-    assert "play_emotion" in core_tools_mod.ALL_TOOLS
+    assert "play_emotion" in core_tools_mod.get_tools()
 
 
 def test_initialize_tools_respects_empty_profile_tool_defaults(
@@ -82,7 +82,7 @@ def test_initialize_tools_respects_empty_profile_tool_defaults(
 
     core_tools_mod = _reload_core_tools()
 
-    assert "dance" not in core_tools_mod.ALL_TOOLS
+    assert "dance" not in core_tools_mod.get_tools()
 
 
 def test_missing_profile_raises_runtime_error_instead_of_exiting(
@@ -139,7 +139,7 @@ def test_external_tools_can_be_loaded_without_external_profile(
     core_tools_mod = _reload_core_tools()
 
     assert sys.modules["json"] is json
-    assert "ext_ping" in core_tools_mod.ALL_TOOLS
+    assert "ext_ping" in core_tools_mod.get_tools()
     assert "reachy_mini_conversation_app._external_tools.json" in sys.modules
 
 
@@ -192,7 +192,7 @@ def test_builtin_profile_can_load_shared_emotion_tool(
 
     core_tools_mod = _reload_core_tools()
 
-    assert "play_emotion" in core_tools_mod.ALL_TOOLS
+    assert "play_emotion" in core_tools_mod.get_tools()
 
 
 def test_tool_registry_reloads_when_profile_changes(
@@ -220,8 +220,8 @@ def test_tool_registry_reloads_when_profile_changes(
     assert "camera" in reloaded_tool_names
     assert "move_head" in reloaded_tool_names
     assert "play_emotion" not in reloaded_tool_names
-    assert "camera" in core_tools_mod.ALL_TOOLS
-    assert "play_emotion" not in core_tools_mod.ALL_TOOLS
+    assert "camera" in core_tools_mod.get_tools()
+    assert "play_emotion" not in core_tools_mod.get_tools()
 
 
 def test_forced_tool_registry_reload_does_not_duplicate_shared_tool(
@@ -238,7 +238,7 @@ def test_forced_tool_registry_reload_does_not_duplicate_shared_tool(
     core_tools_mod = _reload_core_tools()
     core_tools_mod.initialize_tools(force=True)
 
-    assert "play_emotion" in core_tools_mod.ALL_TOOLS
+    assert "play_emotion" in core_tools_mod.get_tools()
 
 
 def test_tool_registry_reads_wait_for_forced_reload(
@@ -259,11 +259,11 @@ def test_tool_registry_reads_wait_for_forced_reload(
     read_started = threading.Event()
     read_tool_names = core_tools_mod._read_profile_tool_names
 
-    def pause_profile_read(instance_path: str | Path | None) -> list[str]:
+    def pause_profile_read() -> list[str]:
         if not reload_entered.is_set():
             reload_entered.set()
             assert release_reload.wait(timeout=1.0)
-        return read_tool_names(instance_path)
+        return read_tool_names()
 
     def read_specs() -> list[dict[str, object]]:
         read_started.set()
@@ -312,8 +312,8 @@ def test_excluded_tools_never_reach_the_registry(
 
     core_tools_mod = _reload_core_tools()
 
-    assert "move_head" in core_tools_mod.ALL_TOOLS
-    assert not {"dance", "task_status", "task_cancel"} & set(core_tools_mod.ALL_TOOLS)
+    assert "move_head" in core_tools_mod.get_tools()
+    assert not {"dance", "task_status", "task_cancel"} & set(core_tools_mod.get_tools())
 
 
 def test_excluded_tools_parse_from_a_comma_list(monkeypatch: pytest.MonkeyPatch) -> None:
