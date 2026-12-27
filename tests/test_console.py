@@ -29,6 +29,7 @@ from reachy_mini_conversation_app.moves import (
     PoseSequenceMove,
 )
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
+from speech_support import speech_ports
 
 
 def _rpc_call(app: FastAPI, method: str, params: Any = None) -> dict[str, Any]:
@@ -175,23 +176,23 @@ async def test_closing_and_opening_the_session_keeps_the_handler() -> None:
 async def test_closing_drops_responses_queued_for_the_next_session() -> None:
     """A close mid-turn must not leave a response.create() for the next session.
 
-    shutdown() drains output_queue and not _pending_responses, and the sender loop
+    shutdown() drains output_queue and not pending_responses, and the sender loop
     runs `while self.connection:`, so a queued item survives the close and the next
     session's sender fires it at once — the robot speaking unprompted after the
     microphone was switched off and on again.
     """
     stream = _gate_stream()
     stream.handler.shutdown = AsyncMock()
-    stream.handler._pending_responses = asyncio.Queue()
-    stream.handler._pending_responses.put_nowait({"response": {}})
-    stream.handler._pending_responses.put_nowait({"response": {}})
+    stream.handler.pending_responses = asyncio.Queue()
+    stream.handler.pending_responses.put_nowait({"response": {}})
+    stream.handler.pending_responses.put_nowait({"response": {}})
     # No startup loop is running here; mark the gate parked directly (see the
     # identical comment in test_closing_and_opening_the_session_keeps_the_handler).
     stream._session_parked.set()
 
     await stream.close_session()
 
-    assert stream.handler._pending_responses.empty()
+    assert stream.handler.pending_responses.empty()
 
 
 def test_status_payload_distinguishes_closed_on_purpose_from_broken() -> None:
@@ -918,6 +919,8 @@ class _FakeSessionHandler:
     """
 
     def __init__(self) -> None:
+        self.ports = speech_ports()
+        self.pending_responses: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.connection: object | None = None
         self.received: list[tuple[int, Any]] = []
         self.started = asyncio.Event()
@@ -1718,7 +1721,7 @@ def test_rpc_interrupt_broadcasts_turn_listening() -> None:
     """conversation.interrupt clears playback and pushes a turn:listening event."""
     handler = MagicMock()
     handler.output_queue = asyncio.Queue()
-    handler._is_connected.return_value = True
+    handler.is_connected.return_value = True
     handler.cancel_response = AsyncMock()
     app = FastAPI()
     stream = LocalStream(handler, _rpc_robot(), settings_app=app)
@@ -1736,7 +1739,7 @@ def test_rpc_interrupt_broadcasts_turn_listening() -> None:
 def test_rpc_say_requires_active_session() -> None:
     """conversation.say fails with not_running when no session is connected."""
     handler = MagicMock()
-    handler._is_connected.return_value = False
+    handler.is_connected.return_value = False
     app = FastAPI()
     stream = LocalStream(handler, _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -2521,7 +2524,7 @@ async def test_say_from_the_rpc_runs_on_the_handlers_loop() -> None:
     seen: list[asyncio.AbstractEventLoop] = []
     handler = _FakeSessionHandler()
     handler.connection = object()
-    handler._is_connected = lambda: True
+    handler.is_connected = lambda: True
 
     async def say(text: str) -> None:
         seen.append(asyncio.get_running_loop())
@@ -2547,7 +2550,7 @@ def test_say_over_the_rpc_server_runs_on_the_streams_loop() -> None:
         seen.append(asyncio.get_running_loop())
 
     stream.handler.say = say
-    stream.handler._is_connected = lambda: True
+    stream.handler.is_connected = lambda: True
     stream.clear_audio_queue = lambda: None
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
@@ -2675,7 +2678,7 @@ def test_typed_text_over_the_rpc_is_heard_as_the_persons_words() -> None:
         seen.append((text, asyncio.get_running_loop()))
 
     stream.handler.type_text = type_text
-    stream.handler._is_connected = lambda: True
+    stream.handler.is_connected = lambda: True
     stream.clear_audio_queue = lambda: None
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
@@ -2692,7 +2695,7 @@ def test_typed_text_over_the_rpc_is_heard_as_the_persons_words() -> None:
 def test_typed_text_needs_a_session() -> None:
     """Refuse typed text with no session, as say does."""
     handler = MagicMock()
-    handler._is_connected.return_value = False
+    handler.is_connected.return_value = False
     app = FastAPI()
     stream = LocalStream(handler, _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -2717,7 +2720,7 @@ def test_a_note_over_the_rpc_runs_on_the_handlers_loop() -> None:
         seen.append((text, asyncio.get_running_loop()))
 
     stream.handler.add_note = add_note
-    stream.handler._is_connected.return_value = True
+    stream.handler.is_connected.return_value = True
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     try:
@@ -2742,7 +2745,7 @@ def test_a_note_over_the_rpc_passes_now_only_when_asked() -> None:
         return asyncio.ensure_future(done())
 
     stream.handler.add_note = add_note
-    stream.handler._is_connected.return_value = True
+    stream.handler.is_connected.return_value = True
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     try:
@@ -2779,7 +2782,7 @@ def test_a_note_that_asks_for_a_reply_gets_one_only_when_it_was_sent() -> None:
     stream.handler.add_note = add_note
     stream.handler.request_reply = request_reply
     stream.handler.note_drop_reason = "response active"
-    stream.handler._is_connected.return_value = True
+    stream.handler.is_connected.return_value = True
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     try:
@@ -2805,7 +2808,7 @@ def test_a_now_note_reports_whether_it_was_sent() -> None:
 
     stream.handler.add_note = add_note
     stream.handler.note_drop_reason = "response active"
-    stream.handler._is_connected.return_value = True
+    stream.handler.is_connected.return_value = True
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     try:
@@ -2826,7 +2829,7 @@ def test_parts_over_the_rpc_are_kept_on_the_handlers_loop_without_a_session(
     Each is acked with the version held, and kept while no session is open.
     """
     stream, _manager, app = _pose_stream()
-    stream.handler._is_connected.return_value = False
+    stream.handler.is_connected.return_value = False
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     seen: list[asyncio.AbstractEventLoop] = []
@@ -2864,7 +2867,7 @@ def test_a_note_needs_text() -> None:
 def test_a_note_needs_a_session() -> None:
     """Refuse a note with no session, as a result rather than a JsonRpcError."""
     handler = MagicMock()
-    handler._is_connected.return_value = False
+    handler.is_connected.return_value = False
     app = FastAPI()
     stream = LocalStream(handler, _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -2888,7 +2891,7 @@ def test_a_note_whose_session_closes_mid_hop_is_a_graceful_result() -> None:
         raise RuntimeError("add_note: no active session")
 
     stream.handler.add_note = add_note
-    stream.handler._is_connected.return_value = True
+    stream.handler.is_connected.return_value = True
 
     response = _rpc_call(app, "conversation.note", {"text": "x"})
 
@@ -4295,7 +4298,7 @@ def test_a_thought_is_queued_on_the_handlers_loop_and_answered_once_a_run() -> N
         asked.append((*args, asyncio.get_running_loop()))
 
     stream.handler.answer_thought = answer_thought
-    stream.handler._is_connected.return_value = True
+    stream.handler.is_connected.return_value = True
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     params = {
@@ -4313,7 +4316,7 @@ def test_a_thought_is_queued_on_the_handlers_loop_and_answered_once_a_run() -> N
             first = ws.receive_json()
             stream._dispatch_thought_reply("discord:1", "Hi Hadley!", None)
             reported = ws.receive_json()
-            stream.handler._is_connected.return_value = False
+            stream.handler.is_connected.return_value = False
             ws.send_json(
                 {"jsonrpc": "2.0", "id": "2", "method": "conversation.thought", "params": params}
             )
@@ -4334,7 +4337,7 @@ def test_a_thought_is_queued_on_the_handlers_loop_and_answered_once_a_run() -> N
 def test_a_thought_with_nothing_in_it_or_no_session_is_not_queued() -> None:
     """Empty, or no session: refused with the reason, as a note is."""
     stream, _manager, app = _pose_stream()
-    stream.handler._is_connected.return_value = False
+    stream.handler.is_connected.return_value = False
     empty = _rpc_call(app, "conversation.thought", {"id": "d:1", "sender": "Hadley", "text": " "})
     closed = _rpc_call(app, "conversation.thought", {"id": "d:1", "sender": "Hadley", "text": "hi"})
     assert empty["result"] == {"queued": False, "reason": "empty"}

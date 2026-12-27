@@ -1,27 +1,22 @@
-import abc
-import asyncio
 import importlib
 import importlib.util
 import inspect
-import json
 import logging
 import sys
 import threading
 from collections.abc import Callable
-from dataclasses import dataclass
 from pathlib import Path
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict
 
-from reachy_mini import ReachyMini
+from reachy_companion.speech.tool import (
+    Tool,
+    ToolDependencies,
+    ToolSpec,
+)  # noqa: F401  (the app tools import these from here)
+from reachy_companion.speech.tool_registry import ToolRegistry
 
 from reachy_mini_conversation_app.config import config, list_tool_module_names
-from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME
-from reachy_mini_conversation_app.profile_toolsets import read_profile_tool_names
-
-if TYPE_CHECKING:
-    from reachy_mini_conversation_app.tools.background_tool_manager import BackgroundToolManager
-
+from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME, read_profile
 
 logger = logging.getLogger(__name__)
 
@@ -30,72 +25,7 @@ class MissingToolFileError(FileNotFoundError):
     """Raised when a requested tool file is absent on disk."""
 
 
-@dataclass
-class ToolDependencies:
-    """External dependencies injected into tools."""
-
-    reachy_mini: ReachyMini
-    movement_manager: Any  # MovementManager from moves.py
-    # Optional deps
-    instance_path: str | Path | None = None
-    camera_enabled: bool = False
-    motion_duration_s: float = 1.0
-
-
-class ToolSpec(TypedDict):
-    """Function-calling spec for a tool, in the OpenAI-compatible shape."""
-
-    type: Literal["function"]
-    name: str
-    description: str
-    parameters: dict[str, Any]  # arbitrary JSON Schema
-
-
-class Tool(abc.ABC):
-    """Base abstraction for tools used in function-calling.
-
-    Each tool must define:
-      - name: str
-      - description: str
-      - parameters_schema: Dict[str, Any]  # JSON Schema
-
-    Tools may override:
-      - needs_response: bool = True  # set False to skip the spoken follow-up after this tool runs
-      - leak_safe: bool = False  # set True to run it when the model writes its call as text
-      - kind: "lookup", "search" or "gesture" to say what kind of tool it is (None: the handler treats the
-        tool as "plain")
-    """
-
-    _auto_register: ClassVar[bool] = True
-    needs_response: ClassVar[bool] = True
-    # The output gate cuts a reply that is only this tool's name or call markup; it runs
-    # the tool too only when this is True. Opt in only for tools whose effect is nothing.
-    leak_safe: ClassVar[bool] = False
-    # What kind of tool this is, for the handler: "lookup" (slow: a filler after a moment), "search"
-    # (always slow: a filler at once) or "gesture" (moves the body only: no follow-up after a spoken
-    # response), or "plain". None means "plain".
-    kind: ClassVar[Literal["plain", "lookup", "search", "gesture"] | None] = None
-
-    name: str
-    description: str
-    parameters_schema: dict[str, Any]
-
-    def spec(self) -> ToolSpec:
-        """Return the function spec for LLM consumption."""
-        return {
-            "type": "function",
-            "name": self.name,
-            "description": self.description,
-            "parameters": self.parameters_schema,
-        }
-
-    @abc.abstractmethod
-    async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> dict[str, Any]:
-        """Async tool execution entrypoint."""
-        raise NotImplementedError
-
-
-ALL_TOOLS: dict[str, Tool] = {}
+_registry = ToolRegistry([])
 _TOOLS_SIGNATURE: tuple[str, str, str | None, bool, str | None] | None = None
 _TOOLS_INSTANCE_PATH: str | Path | None = None
 _LOADED_TOOL_CLASS_CACHE: dict[tuple[str, str], list[type[Tool]]] = {}
@@ -218,7 +148,7 @@ def _try_load_tool_classes(
         )
 
 
-def _build_tool_registry(tool_classes: list[type[Tool]]) -> dict[str, Tool]:
+def _build_tool_registry(tool_classes: list[type[Tool]]) -> ToolRegistry:
     """Instantiate tools and fail if duplicate Tool.name values are detected."""
     unique_classes: list[type[Tool]] = []
     seen_class_ids: set[int] = set()
@@ -230,24 +160,10 @@ def _build_tool_registry(tool_classes: list[type[Tool]]) -> dict[str, Tool]:
         unique_classes.append(cls)
 
     tool_instances = [cls() for cls in unique_classes]
-
-    name_to_sources: dict[str, list[str]] = {}
-    for tool in tool_instances:
-        source = f"{tool.__class__.__module__}.{tool.__class__.__name__}"
-        name_to_sources.setdefault(tool.name, []).append(source)
-
-    collisions = {
-        tool_name: sources for tool_name, sources in name_to_sources.items() if len(sources) > 1
-    }
-    if collisions:
-        details = "; ".join(
-            f"{tool_name}: {sources}" for tool_name, sources in sorted(collisions.items())
-        )
-        raise RuntimeError(
-            f"Duplicate Tool.name values detected while loading tools. Tool.name must be unique. Conflicts: {details}"
-        )
-
-    return {tool.name: tool for tool in tool_instances}
+    excluded = sorted({tool.name for tool in tool_instances} & config.EXCLUDED_TOOLS)
+    if excluded:
+        logger.info("REACHY_MINI_EXCLUDED_TOOLS: not registering %s", excluded)
+    return ToolRegistry(tool_instances, excluded_names=config.EXCLUDED_TOOLS)
 
 
 def _tool_registry_signature(
@@ -264,12 +180,12 @@ def _tool_registry_signature(
 
 
 # Registry & specs (dynamic)
-def _read_profile_tool_names(instance_path: str | Path | None) -> list[str]:
+def _read_profile_tool_names() -> list[str]:
     """Read enabled tool names from the active profile's effective toolset."""
     profile = config.REACHY_MINI_CUSTOM_PROFILE or DEFAULT_PROFILE_NAME
     logger.info("Loading tools for profile: %s", profile)
     try:
-        tool_names = read_profile_tool_names(profile, instance_path)
+        tool_names = list(read_profile(profile).default_tools)
     except (OSError, RuntimeError, ValueError) as exc:
         logger.error("Failed to read tools for profile %r: %s", profile, exc)
         raise RuntimeError(f"Failed to read tools for profile {profile!r}") from exc
@@ -324,7 +240,7 @@ def initialize_tools(instance_path: str | Path | None = None, *, force: bool = F
     When ``force`` is true, file-backed tools are re-executed, while importable
     tool modules still follow normal ``importlib``/``sys.modules`` caching.
     """
-    global ALL_TOOLS, _TOOLS_SIGNATURE, _TOOLS_INSTANCE_PATH
+    global _registry, _TOOLS_SIGNATURE, _TOOLS_INSTANCE_PATH
 
     with _TOOLS_LOCK:
         if force:
@@ -341,74 +257,27 @@ def initialize_tools(instance_path: str | Path | None = None, *, force: bool = F
         if _TOOLS_SIGNATURE is not None:
             logger.info("Reloading tool registry for active profile/configuration change.")
 
-        tool_names = _read_profile_tool_names(effective_instance_path)
-        tools = _build_tool_registry(_load_enabled_tools(tool_names))
-        excluded = sorted(set(tools) & config.EXCLUDED_TOOLS)
-        if excluded:
-            logger.info("REACHY_MINI_EXCLUDED_TOOLS: not registering %s", excluded)
-            tools = {
-                name: tool for name, tool in tools.items() if name not in config.EXCLUDED_TOOLS
-            }
-        ALL_TOOLS = tools
+        tool_names = _read_profile_tool_names()
+        registry = _build_tool_registry(_load_enabled_tools(tool_names))
+        _registry = registry
         _TOOLS_SIGNATURE = signature
 
-        for tool_name, tool in tools.items():
+        for tool_name, tool in registry.tools.items():
             logger.info("tool registered: %s - %s", tool_name, tool.description)
+
+
+def get_registry() -> ToolRegistry:
+    """Return the active-profile tool registry, loading it first if need be."""
+    initialize_tools()
+    with _TOOLS_LOCK:
+        return _registry
 
 
 def get_tool_specs(exclusion_list: list[str] | None = None) -> list[ToolSpec]:
     """Get tool specs, optionally excluding some tools."""
-    initialize_tools()
-    exclusion_list = exclusion_list or []
-    with _TOOLS_LOCK:
-        return [tool.spec() for tool in ALL_TOOLS.values() if tool.name not in exclusion_list]
+    return get_registry().specs(exclusion_list or [])
 
 
 def get_tools() -> dict[str, Tool]:
     """Return a shallow snapshot of the active tool registry."""
-    initialize_tools()
-    with _TOOLS_LOCK:
-        return dict(ALL_TOOLS)
-
-
-# Dispatcher
-def _safe_load_obj(args_json: str) -> dict[str, Any]:
-    try:
-        parsed_args = json.loads(args_json or "{}")
-        return parsed_args if isinstance(parsed_args, dict) else {}
-    except Exception:
-        logger.warning("bad args_json=%r", args_json)
-        return {}
-
-
-async def _dispatch_tool_call(
-    tool_name: str, args: dict[str, Any], deps: ToolDependencies
-) -> dict[str, Any]:
-    tool = get_tools().get(tool_name)
-    if not tool:
-        return {"error": f"unknown tool: {tool_name}"}
-    try:
-        return await tool(deps, **args)
-    except asyncio.CancelledError:
-        logger.info("Tool cancelled: %s", tool_name)
-        return {"error": "Tool cancelled"}
-    except Exception as e:
-        msg = f"{type(e).__name__}: {e}"
-        logger.exception("Tool error in %s: %s", tool_name, msg)
-        return {"error": msg}
-
-
-async def dispatch_tool_call(
-    tool_name: str, args_json: str, deps: ToolDependencies
-) -> dict[str, Any]:
-    """Dispatch a tool call by name with JSON args and dependencies."""
-    return await _dispatch_tool_call(tool_name, _safe_load_obj(args_json), deps)
-
-
-async def dispatch_tool_call_with_manager(
-    tool_name: str, args_json: str, deps: ToolDependencies, tool_manager: "BackgroundToolManager"
-) -> dict[str, Any]:
-    """Dispatch a tool call, injecting a BackgroundToolManager into the args."""
-    args = _safe_load_obj(args_json)
-    args["tool_manager"] = tool_manager
-    return await _dispatch_tool_call(tool_name, args, deps)
+    return dict(get_registry().tools)
