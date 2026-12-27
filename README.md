@@ -176,15 +176,11 @@ reachy-mini-conversation-app --no-camera
 
 ## LLM tools exposed to the assistant
 
-The default profile exposes these tools. Change a profile's tools in its `default_tools` in `profile.md`.
-Every bundled profile enables `head_tracking` by default; a profile can still leave it out of its `default_tools`.
+A profile exposes the tools it names in its `default_tools` in `profile.md`. The app has these:
 
 | Tool | Action | Dependencies |
 |------|--------|--------------|
-| `dance` | Queue a dance from `reachy_mini_dances_library`. | Core install only. |
-| `stop_dance` | Clear queued dances. | Core install only. |
 | `play_emotion` | Play a recorded emotion clip via Hugging Face datasets. | Core install only. Uses the default open emotions dataset: [`pollen-robotics/reachy-mini-emotions-library`](https://huggingface.co/datasets/pollen-robotics/reachy-mini-emotions-library). |
-| `stop_emotion` | Clear queued emotions. | Core install only. |
 | `camera` | Capture the latest camera frame and analyze it with the selected realtime backend. | Core install only. Requires the camera (disable with `--no-camera`). |
 | `move_head` | Queue a head pose change (left/right/up/down/front). | Core install only. |
 | `pollen_robotics_reachy_mini_time_tool__get_time` | Report the current date and time for a timezone or the household's, or the difference between two timezones. | Core install only. Works offline. |
@@ -192,7 +188,7 @@ Every bundled profile enables `head_tracking` by default; a profile can still le
 
 ## Creating and adding tools
 
-Create one Python module per tool, with the file name matching the tool's unique `name`. See [`stop_dance.py`](src/reachy_mini_conversation_app/tools/stop_dance.py) for a minimal implementation.
+Create one Python module per tool, with the file name matching the tool's unique `name`. See [`move_head.py`](src/reachy_mini_conversation_app/tools/move_head.py) for an example.
 
 Each tool subclasses `Tool` and defines `name`, a model-facing `description`, an object-shaped JSON Schema in `parameters_schema`, and an async `__call__` method. Use `ToolDependencies` for runtime services, and set `needs_response = False` for actions that should not trigger a spoken follow-up. Catch expected operational failures, log them with the module logger, and return `{"error": "..."}` so the conversation can continue.
 
@@ -210,7 +206,7 @@ Built-in motion content is published as open Hugging Face datasets:
 
 Create custom profiles with dedicated instructions and per-profile tool access.
 
-`REACHY_MINI_CUSTOM_PROFILE=<name>` selects `profiles/<name>/`.
+`REACHY_MINI_CUSTOM_PROFILE=<name>` selects the folder `<name>` in `REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY`, or in the companion's `profiles/` when that is unset. The app has no profile of its own: with none selected, or when the selected one cannot be used, it runs on the companion's `profiles/baseline/`, and logs the fault as an ERROR.
 
 Every profile directory contains one strict schema-version-1 `profile.md`. TOML metadata is enclosed by `+++`; the remaining Markdown body is the realtime assistant prompt:
 
@@ -221,7 +217,6 @@ voice = "Aiden"
 greeting = "Ignored: the app no longer greets at open; the key is still accepted."
 hidden = false
 default_tools = [
-  "dance",
   "camera",
   "move_head",
 ]
@@ -238,7 +233,7 @@ Profile directories are data-only. Python tool implementations belong in `src/re
 
 See [Creating and adding tools](#creating-and-adding-tools) for the local tool interface and a maintained example.
 
-Editing `profile.md` directly requires restarting the app.
+An edit of the instructions counts from the next session. An edit of `default_tools` requires restarting the app.
 
 </details>
 
@@ -249,7 +244,7 @@ Editing `profile.md` directly requires restarting the app.
 
 You can extend the app with profiles/tools stored outside the repository defaults.
 
-- Core profiles are under `profiles/`.
+- The baseline profile is the companion's `profiles/baseline/`.
 - Core tools are under `src/reachy_mini_conversation_app/tools/`.
 
 Recommended layout:
@@ -278,7 +273,7 @@ REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY=./external_content/external_tools
 
 Loading rules:
 
-- Profiles: each directory requires a schema-version-1 `profile.md` with explicit `default_tools`; there is no cross-profile fallback.
+- Profiles: each directory requires a schema-version-1 `profile.md` with explicit `default_tools`; one that cannot be used is replaced whole by the baseline.
 - Default mode: enabled IDs must resolve to a shared or external tool.
 - Autoload: `AUTOLOAD_EXTERNAL_TOOLS=1` adds every valid `*.py` module from `REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY`.
 - Separation: profile directories contain data only; external Python belongs in `REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY`.

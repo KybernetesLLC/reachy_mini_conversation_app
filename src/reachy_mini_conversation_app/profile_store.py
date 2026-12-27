@@ -18,11 +18,11 @@ __all__ = [
     "ProfileFormatError",
     "canonical_profile_name",
     "normalize_tool_names",
-    "read_packaged_default_profile",
     "read_profile",
     "read_profile_from_directory",
+    "reader",
 ]
 
-_reader = ProfileReader(config)
-read_profile = _reader.read
-read_packaged_default_profile = _reader.read_built_in_default
+# The app's only one: it logs a fault of his profile once, however many parts of the app read it.
+reader = ProfileReader(config)
+read_profile = reader.read
