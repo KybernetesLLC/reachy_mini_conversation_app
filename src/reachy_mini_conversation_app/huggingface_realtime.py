@@ -180,7 +180,7 @@ FILLER_LINES = (
     "Just a second.",
 )
 FILLER_AFTER_S = 1.0  # a lookup tool still running this long gets a filler
-# A tool says what kind it is with its `kind` attribute (core_tools.Tool).
+# A tool says what kind it is with its `kind` attribute (speech/tool.py's Tool).
 
 
 def tool_kind(name: str, registry: dict[str, Any]) -> str:
@@ -433,8 +433,8 @@ def _tool_report_status_and_reason(
     """Map a finished call to the conversation.tool report's status + a short reason.
 
     A tool that refuses (the companion's stay_quiet, express, or a quiet-hours
-    gate) returns an ordinary successful result, not an error -- the generic
-    dispatcher in core_tools.py cannot tell a refusal from a success by itself.
+    gate) returns an ordinary successful result, not an error -- the generic dispatcher
+    (speech/tool_calls.py in the companion) cannot tell a refusal from a success by itself.
     A dict result is reported as `status: "refused"` when it has `"ok": False`
     or `"refused": True`. The short text is its "why", else its "reason" (""
     for `ok: False` with neither). An error still wins; a result without `ok`
@@ -1417,7 +1417,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             "ms": round(ms, 1),
             "result_bytes": result_bytes,
             # Every tool call in this app runs through BackgroundToolManager
-            # (core_tools.dispatch_tool_call has no other caller); always true today.
+            # (speech/tool_calls.call_tool has no other caller); always true today.
             "background": True,
             "session": self.connection is not None,
             "source": completed_tool.source,

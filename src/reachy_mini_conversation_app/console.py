@@ -917,7 +917,7 @@ class LocalStream:
         """Drop the live realtime connection so start_up() returns.
 
         Also drops anything still queued for the response sender. The handler's
-        shutdown() drains output_queue but not _pending_responses, and the sender
+        shutdown() drains output_queue but not pending_responses, and the sender
         loop runs `while self.connection:` — so a close in the middle of a turn
         leaves a response.create() sitting in the queue for the *next* session's
         sender to fire the moment it starts. The robot would speak unprompted
