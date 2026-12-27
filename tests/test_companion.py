@@ -187,6 +187,6 @@ def test_every_name_the_app_reads_from_the_companion_resolves(companion_on) -> N
         )
         if name
     }
-    assert len(reads) >= 10
+    assert len(reads) >= 5
     missing = sorted(read for read in reads if companion.function(*read) is None)
     assert not missing

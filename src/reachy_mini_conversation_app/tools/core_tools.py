@@ -4,10 +4,11 @@ import inspect
 import logging
 import sys
 import threading
-from collections.abc import Callable
+from collections.abc import Callable, Mapping, Sequence
 from pathlib import Path
 from types import ModuleType
 
+from reachy_companion.conversation_tools.tool_list import his_tools
 from reachy_companion.speech.tool import (
     Tool,
     ToolDependencies,
@@ -148,22 +149,12 @@ def _try_load_tool_classes(
         )
 
 
-def _build_tool_registry(tool_classes: list[type[Tool]]) -> ToolRegistry:
-    """Instantiate tools and fail if duplicate Tool.name values are detected."""
-    unique_classes: list[type[Tool]] = []
-    seen_class_ids: set[int] = set()
-    for cls in tool_classes:
-        cls_id = id(cls)
-        if cls_id in seen_class_ids:
-            continue
-        seen_class_ids.add(cls_id)
-        unique_classes.append(cls)
-
-    tool_instances = [cls() for cls in unique_classes]
-    excluded = sorted({tool.name for tool in tool_instances} & config.EXCLUDED_TOOLS)
+def _build_tool_registry(tools: list[Tool]) -> ToolRegistry:
+    """Build the registry from the tools, failing if duplicate Tool.name values are detected."""
+    excluded = sorted({tool.name for tool in tools} & config.EXCLUDED_TOOLS)
     if excluded:
         logger.info("REACHY_MINI_EXCLUDED_TOOLS: not registering %s", excluded)
-    return ToolRegistry(tool_instances, excluded_names=config.EXCLUDED_TOOLS)
+    return ToolRegistry(tools, excluded_names=config.EXCLUDED_TOOLS)
 
 
 def _tool_registry_signature(
@@ -180,8 +171,12 @@ def _tool_registry_signature(
 
 
 # Registry & specs (dynamic)
-def _read_profile_tool_names() -> list[str]:
-    """Read enabled tool names from the active profile's effective toolset."""
+def _read_profile_tool_names(package_tool_names: Sequence[str]) -> list[str]:
+    """Read enabled tool names from the active profile's effective toolset.
+
+    With AUTOLOAD_EXTERNAL_TOOLS, the companion's tools in `package_tool_names` follow the
+    profile's, and then the modules of the external tools folder.
+    """
     profile = config.REACHY_MINI_CUSTOM_PROFILE or DEFAULT_PROFILE_NAME
     logger.info("Loading tools for profile: %s", profile)
     try:
@@ -191,8 +186,8 @@ def _read_profile_tool_names() -> list[str]:
         raise RuntimeError(f"Failed to read tools for profile {profile!r}") from exc
 
     if config.AUTOLOAD_EXTERNAL_TOOLS:
-        discovered_external_tools = list_tool_module_names(config.TOOLS_DIRECTORY)
-        extra_tools = [name for name in discovered_external_tools if name not in tool_names]
+        discovered_tools = [*package_tool_names, *list_tool_module_names(config.TOOLS_DIRECTORY)]
+        extra_tools = [name for name in discovered_tools if name not in tool_names]
         if extra_tools:
             tool_names.extend(extra_tools)
             logger.info(
@@ -206,11 +201,15 @@ def _read_profile_tool_names() -> list[str]:
     return tool_names
 
 
-def _load_enabled_tools(tool_names: list[str]) -> list[type[Tool]]:
-    """Load shared and external tools."""
-    loaded_tool_classes: list[type[Tool]] = []
+def _load_enabled_tools(tool_names: list[str], package_tools: Mapping[str, Tool]) -> list[Tool]:
+    """Return the tool of each name: the companion's, or one loaded from a module."""
+    loaded_tools: list[Tool] = []
 
     for tool_name in tool_names:
+        if tool_name in package_tools:
+            loaded_tools.append(package_tools[tool_name])
+            logger.info("✓ Loaded core tool: %s", tool_name)
+            continue
         shared_module_path = f"reachy_mini_conversation_app.tools.{tool_name}"
         try:
             source, tool_classes, reused_cache = _try_load_tool_classes(
@@ -219,7 +218,7 @@ def _load_enabled_tools(tool_names: list[str]) -> list[type[Tool]]:
                 fallback_directory=config.TOOLS_DIRECTORY,
                 file_subpath=f"{tool_name}.py",
             )
-            loaded_tool_classes.extend(tool_classes)
+            loaded_tools.extend(tool_class() for tool_class in tool_classes)
             action = "Reused" if reused_cache else "Loaded"
             if source == "file":
                 logger.info("✓ %s external tool: %s", action, tool_name)
@@ -231,7 +230,7 @@ def _load_enabled_tools(tool_names: list[str]) -> list[type[Tool]]:
             logger.error("❌ Failed to load tool '%s': %s", tool_name, _format_error(e))
             logger.error("  Module path: %s", shared_module_path)
 
-    return loaded_tool_classes
+    return loaded_tools
 
 
 def initialize_tools(instance_path: str | Path | None = None, *, force: bool = False) -> None:
@@ -257,8 +256,9 @@ def initialize_tools(instance_path: str | Path | None = None, *, force: bool = F
         if _TOOLS_SIGNATURE is not None:
             logger.info("Reloading tool registry for active profile/configuration change.")
 
-        tool_names = _read_profile_tool_names()
-        registry = _build_tool_registry(_load_enabled_tools(tool_names))
+        package_tools = {tool.name: tool for tool in his_tools()}
+        tool_names = _read_profile_tool_names(list(package_tools))
+        registry = _build_tool_registry(_load_enabled_tools(tool_names, package_tools))
         _registry = registry
         _TOOLS_SIGNATURE = signature
 

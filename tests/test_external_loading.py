@@ -2,11 +2,13 @@ import importlib
 import json
 import sys
 import threading
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+from reachy_companion.conversation_tools.tool_list import his_tools
 
 import reachy_mini_conversation_app.config as config_mod
 from profile_files import write_profile
@@ -259,11 +261,11 @@ def test_tool_registry_reads_wait_for_forced_reload(
     read_started = threading.Event()
     read_tool_names = core_tools_mod._read_profile_tool_names
 
-    def pause_profile_read() -> list[str]:
+    def pause_profile_read(package_tool_names: Sequence[str]) -> list[str]:
         if not reload_entered.is_set():
             reload_entered.set()
             assert release_reload.wait(timeout=1.0)
-        return read_tool_names()
+        return read_tool_names(package_tool_names)
 
     def read_specs() -> list[dict[str, object]]:
         read_started.set()
@@ -350,8 +352,7 @@ def test_the_time_tool_is_told_after_the_autoloaded_tools(
 
     core_tools_mod = _reload_core_tools()
 
-    assert [spec["name"] for spec in core_tools_mod.get_tool_specs()] == [
-        "move_head",
-        "ext_last",
-        time_tool,
-    ]
+    told = [spec["name"] for spec in core_tools_mod.get_tool_specs()]
+    assert told[0] == "move_head"
+    assert told[-2:] == ["ext_last", time_tool]
+    assert set(told) >= {tool.name for tool in his_tools()}  # his tools come between
