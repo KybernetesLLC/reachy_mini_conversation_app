@@ -21,9 +21,7 @@ from reachy_mini_conversation_app import app_lifecycle
 def _reset_core_tools() -> None:
     """Drop the cached tool registry so each case reloads from its profile."""
     for module_name in list(sys.modules):
-        if module_name.startswith(
-            ("reachy_mini_conversation_app.tools.", "reachy_mini_conversation_app._external_tools.")
-        ):
+        if module_name.startswith("reachy_mini_conversation_app.tools."):
             sys.modules.pop(module_name, None)
     sys.modules.pop("reachy_mini_conversation_app.tools.core_tools", None)
     importlib.reload(app_lifecycle)
