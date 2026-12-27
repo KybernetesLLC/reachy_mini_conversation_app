@@ -20,28 +20,10 @@ its item stays open and its line stays shown until the next speech_started.
 
 from __future__ import annotations
 
-from dataclasses import dataclass
 from typing import Any
 
-
-@dataclass(frozen=True)
-class Part:
-    """One part's latest version. `value` None is a clear."""
-
-    name: str
-    version: int
-    value: Any
-    session: float | None
-    expires_at: float | None
-
-
-@dataclass(frozen=True)
-class Parts:
-    """The parts held, the companion epoch they are from, and the last snapshot's version."""
-
-    held: dict[str, Part]
-    floor: int = 0
-    epoch: str | None = None
+from reachy_companion.base.told_part import Part
+from reachy_companion.speech.told_parts import Parts
 
 
 def _part(raw: Any) -> Part | None:

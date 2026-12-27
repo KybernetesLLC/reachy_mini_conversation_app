@@ -11,14 +11,16 @@ from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
 import pytest
+from reachy_companion.base.told_part import Part
+from reachy_companion.speech import told_parts, told_text
 from reachy_companion.speech.tool_registry import ToolRegistry
 from websockets.exceptions import ConnectionClosedError
 
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
 import reachy_mini_conversation_app.prompts as prompts_mod
-from reachy_mini_conversation_app import instructions_writer as iw
 from reachy_mini_conversation_app.config import config, get_default_voice
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
+from reachy_mini_conversation_app.instructions_writer import is_tail_item
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
 from reachy_mini_conversation_app.tools.background_tool_manager import ToolNotification
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
@@ -2137,13 +2139,12 @@ async def test_a_spoken_promise_with_no_call_is_caught_once(monkeypatch: Any, ca
 
 def _compose_as(handler: HuggingFaceRealtimeHandler, base: str | None) -> None:
     """Set the writer's composition to `base` alone (None: no session composed yet)."""
-    from reachy_mini_conversation_app import instructions_writer as iw
 
     if base is None:
         handler._writer.view = None
         return
-    block = iw.Block("", 0, None, None, 0, 0.0)
-    handler._writer.view = iw.View(base, None, block, None, 0.0)
+    block = told_parts.Block("", 0, None, None, 0, 0.0)
+    handler._writer.view = told_parts.View(base, None, block, None, 0.0)
 
 
 def _tail_texts(create: AsyncMock) -> list[str]:
@@ -2151,7 +2152,7 @@ def _tail_texts(create: AsyncMock) -> list[str]:
     return [
         c.kwargs["item"]["content"][0]["text"]
         for c in create.await_args_list
-        if iw.is_tail_item(c.kwargs["item"].get("id"))
+        if is_tail_item(c.kwargs["item"].get("id"))
     ]
 
 
@@ -3169,7 +3170,7 @@ def _no_tails(sent: list[tuple[str, Any]]) -> list[tuple[str, Any]]:
     return [
         (kind, payload)
         for kind, payload in sent
-        if not iw.is_tail_item(payload.get("id") if isinstance(payload, dict) else payload)
+        if not is_tail_item(payload.get("id") if isinstance(payload, dict) else payload)
     ]
 
 
@@ -3177,7 +3178,7 @@ def _kinds(sent: list[tuple[str, Any]]) -> list[str]:
     """Name each sent event but the tail's: output, line (the user item), filler, create, or item."""
     kinds = []
     for kind, payload in sent:
-        if kind == "item" and iw.is_tail_item(payload.get("id")):
+        if kind == "item" and is_tail_item(payload.get("id")):
             continue
         if kind == "item":
             if payload.get("type") == "function_call_output":
@@ -4735,7 +4736,7 @@ def _announced(conn: _SessionConn) -> list[str]:
     return [
         c.kwargs["item"]["content"][0]["text"]
         for c in conn.conversation.item.create.await_args_list
-        if not iw.is_tail_item(c.kwargs["item"].get("id"))
+        if not is_tail_item(c.kwargs["item"].get("id"))
     ]
 
 
@@ -5952,7 +5953,7 @@ async def test_a_thoughts_reply_is_asked_out_of_band_in_writing_with_the_room_in
 
     body = sent[0][1]["response"]
     assert body["conversation"] == "none"
-    profile = prompts_mod._profile_instructions()
+    profile = prompts_mod.get_profile_instructions()
     assert (
         body["instructions"]
         == f"## Your memory\n[10:01] (someone else talked with you here)\n\n{profile}"
@@ -6184,7 +6185,7 @@ async def test_a_thoughts_done_reaches_his_instructions_by_the_companions_part(
     assert (
         "### Thoughts you answered in this conversation\n"
         "(a thought from Hadley, answered) did you see the boat? / (your reply) Yes, a big one!"
-    ) in iw.compose_tail(handler._writer.view)
+    ) in told_text.compose_tail(handler._writer.view)
 
 
 # --- each response by its id (route all, Unit 7: ConvoAll rule 6) ---------------------------
@@ -6519,7 +6520,7 @@ async def test_an_empty_transcript_withdraws_the_line_before_the_recreate(monkey
 
     def _patch() -> None:
         async def tail(**kwargs: Any) -> None:
-            wire.append(("tail", iw.LINE_HEADING in kwargs["item"]["content"][0]["text"]))
+            wire.append(("tail", told_text.LINE_HEADING in kwargs["item"]["content"][0]["text"]))
 
         async def create(**_kwargs: Any) -> None:
             wire.append(("create", False))
@@ -6552,7 +6553,6 @@ async def test_an_empty_transcript_withdraws_the_line_before_the_recreate(monkey
 @pytest.mark.asyncio
 async def test_a_failed_transcription_withdraws_the_open_items_line(monkeypatch: Any) -> None:
     """Rule 9: a failed end of the open item withdraws its line at once."""
-    from reachy_mini_conversation_app import instructions_writer as iw
 
     handler = _session_handler(monkeypatch, ())
     seen: list[bool] = []
@@ -6560,7 +6560,7 @@ async def test_a_failed_transcription_withdraws_the_open_items_line(monkeypatch:
     async def _line_comes() -> None:
         handler.parts_changed(_line_record("i0"))
         await _let_tasks_run()
-        seen.append(iw.LINE_HEADING in (handler._writer.tail_sent or ""))
+        seen.append(told_text.LINE_HEADING in (handler._writer.tail_sent or ""))
 
     handler.client = _make_fake_realtime_client(
         events=(
@@ -6568,7 +6568,7 @@ async def test_a_failed_transcription_withdraws_the_open_items_line(monkeypatch:
             _FakeEvent("input_audio_buffer.speech_started", item_id="i1"),
             _line_comes,
             _FakeEvent("conversation.item.input_audio_transcription.failed", item_id="i1"),
-            lambda: seen.append(iw.LINE_HEADING in (handler._writer.tail_sent or "")),
+            lambda: seen.append(told_text.LINE_HEADING in (handler._writer.tail_sent or "")),
         )
     )
     await handler._run_realtime_session()
@@ -6612,8 +6612,6 @@ async def test_the_last_sessions_open_item_is_cleared_at_connect(monkeypatch: An
     """
     from dataclasses import replace
 
-    from reachy_mini_conversation_app import instructions_writer as iw
-
     handler = _session_handler(monkeypatch, ())
     handler.parts_source = lambda: _line_record("old")
     handler._writer.connect(1.0, "test", "", {}, {})
@@ -6625,7 +6623,7 @@ async def test_the_last_sessions_open_item_is_cleared_at_connect(monkeypatch: An
         at_open.append(
             (
                 handler._writer.view.open_item,
-                iw.LINE_HEADING in session_config["instructions"],
+                told_text.LINE_HEADING in session_config["instructions"],
             )
         )
         await real_open(conn, session_config)
@@ -6639,7 +6637,7 @@ async def test_the_last_sessions_open_item_is_cleared_at_connect(monkeypatch: An
         after.append(
             (
                 handler._writer.view.open_item,
-                iw.LINE_HEADING in (handler._writer.tail_sent or ""),
+                told_text.LINE_HEADING in (handler._writer.tail_sent or ""),
             )
         )
 
@@ -6750,9 +6748,7 @@ def _line_session(
     the tail is recorded as (moment, whether it holds the line, whether it holds the nudge's note).
     """
     handler = _session_handler(monkeypatch, ())
-    line = SimpleNamespace(
-        name="line", version=1, value={"item": "i1", "call": 1, "text": "ACT"}, session=None
-    )
+    line = Part("line", 1, {"item": "i1", "call": 1, "text": "ACT"}, None, None)
     handler.parts_source = lambda: SimpleNamespace(held={"line": line})
     record: list[str] = []
     tails: list[tuple[str, bool, bool]] = []
@@ -6772,7 +6768,7 @@ def _line_session(
         async def _record() -> None:
             await asyncio.sleep(0.05)
             text = handler._writer.tail_sent or ""
-            tails.append((moment, iw.LINE_HEADING in text, hf_mod.MISSED_CALL_NOTE in text))
+            tails.append((moment, told_text.LINE_HEADING in text, hf_mod.MISSED_CALL_NOTE in text))
 
         return _record
 
@@ -6873,7 +6869,7 @@ async def test_a_transcript_with_text_sends_no_write(monkeypatch: Any) -> None:
 
     def _patch() -> None:
         async def tail(**kwargs: Any) -> None:
-            tails.append(iw.LINE_HEADING in kwargs["item"]["content"][0]["text"])
+            tails.append(told_text.LINE_HEADING in kwargs["item"]["content"][0]["text"])
 
         handler.connection.conversation.item.create = tail
 
@@ -6883,7 +6879,7 @@ async def test_a_transcript_with_text_sends_no_write(monkeypatch: Any) -> None:
 
     async def _after() -> None:
         await _let_tasks_run()
-        seen.append((len(tails), iw.LINE_HEADING in (handler._writer.tail_sent or "")))
+        seen.append((len(tails), told_text.LINE_HEADING in (handler._writer.tail_sent or "")))
 
     handler.client = _make_fake_realtime_client(
         events=(
@@ -6912,12 +6908,12 @@ async def test_a_microphone_stopped_mid_turn_withdraws_the_line_and_ends_the_tur
     """end_user_turn withdraws the open item's line and ends the turn: no transcript will come."""
     handler, _ = _sender_handler(monkeypatch)
     _line_shown(handler)
-    handler._writer.tail_sent = iw.compose_tail(handler._writer.view)
+    handler._writer.tail_sent = told_text.compose_tail(handler._writer.view)
     handler._turn_opened("i2")
     await handler.end_user_turn()
 
     texts = _tail_texts(handler.connection.conversation.item.create)
-    assert len(texts) == 1 and iw.LINE_HEADING not in texts[0]
+    assert len(texts) == 1 and told_text.LINE_HEADING not in texts[0]
     handler.connection.session.update.assert_not_awaited()
     assert handler._open_turn is None and handler._writer.view.open_item is None
 
@@ -6936,7 +6932,9 @@ async def test_a_stale_follow_up_at_its_deadline_withdraws_the_line_then_goes(
 
     async def _tail(**kwargs: Any) -> None:
         order.append(
-            "shown" if iw.LINE_HEADING in kwargs["item"]["content"][0]["text"] else "withdrawn"
+            "shown"
+            if told_text.LINE_HEADING in kwargs["item"]["content"][0]["text"]
+            else "withdrawn"
         )
 
     async def _create(**kwargs: Any) -> None:
@@ -6948,7 +6946,9 @@ async def test_a_stale_follow_up_at_its_deadline_withdraws_the_line_then_goes(
     handler.connection.conversation.item.create = AsyncMock(side_effect=_tail)
     handler.connection.response.create = AsyncMock(side_effect=_create)
     _line_shown(handler)
-    handler._writer.tail_sent = iw.compose_tail(handler._writer.view)  # the line is in the tail
+    handler._writer.tail_sent = told_text.compose_tail(
+        handler._writer.view
+    )  # the line is in the tail
     measured: list[bool] = []
     handler._writer.on_sent = lambda: measured.append(True)
     handler._followup_pending = True
@@ -7150,9 +7150,7 @@ def _line_shown(handler: Any) -> None:
     """His writer with the moment's line shown: turn i2 open, keyed by the heard item i1."""
     from dataclasses import replace
 
-    from reachy_mini_conversation_app import instructions_writer as iw
-
-    line = iw.Line("i1", 1, _ACT, 1, None, 0.0)
+    line = told_parts.Line("i1", 1, _ACT, 1, None, 0.0)
     handler._writer.view = replace(handler._writer.view, line=line, open_item="i2", heard="i1")
 
 
@@ -7166,7 +7164,7 @@ async def test_the_nudges_tail_carries_its_note_and_no_line(monkeypatch: Any) ->
 
     tails = _tail_texts(handler.connection.conversation.item.create)
     assert len(tails) == 1
-    assert hf_mod.MISSED_CALL_NOTE in tails[0] and iw.LINE_HEADING not in tails[0]
+    assert hf_mod.MISSED_CALL_NOTE in tails[0] and told_text.LINE_HEADING not in tails[0]
     assert "instructions" not in sent[0]["response"]
 
 
@@ -7177,13 +7175,13 @@ async def test_a_plain_create_during_an_open_turn_reaches_the_server_without_the
     """A create the fork starts while a line is shown goes after a tail without the line."""
     handler, sent = _sender_handler(monkeypatch)
     _line_shown(handler)
-    handler._writer.tail_sent = iw.compose_tail(handler._writer.view)
+    handler._writer.tail_sent = told_text.compose_tail(handler._writer.view)
     await handler._safe_response_create()
     await _run_sender(handler, lambda: bool(sent))
 
     tails = _tail_texts(handler.connection.conversation.item.create)
     assert sent == [{}]
-    assert len(tails) == 1 and iw.LINE_HEADING not in tails[0]
+    assert len(tails) == 1 and told_text.LINE_HEADING not in tails[0]
 
 
 @pytest.mark.asyncio

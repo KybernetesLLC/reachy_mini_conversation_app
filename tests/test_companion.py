@@ -150,24 +150,8 @@ def test_a_constant_comes_from_the_companion_or_the_default(companion_on) -> Non
 
 def test_the_fallback_literals_equal_the_companions_constants(companion_on) -> None:
     """The fork keeps its own figure for each constant it reads; a pin that the two agree today."""
-    from reachy_mini_conversation_app import moves, console
+    from reachy_mini_conversation_app import console
 
-    assert (
-        companion.value("perception.facing", "TURN_LEFT_DEFAULT_DEG", None)
-        == moves.TURN_LEFT_DEFAULT_DEG
-        == 106.0
-    )
-    assert (
-        companion.value("perception.facing", "TURN_RIGHT_DEFAULT_DEG", None)
-        == moves.TURN_RIGHT_DEFAULT_DEG
-        == 115.0
-    )
-    assert (
-        tuple(companion.value("perception.facing", "TURN_RANGE_DEG", None))
-        == moves.TURN_RANGE_DEG
-        == (10.0, 160.0)
-    )
-    assert companion.value("perception.facing", "TURN_SPEED", None) == moves.TURN_SPEED
     assert (
         tuple(companion.value("mood.idle", "BREATHING_SCALE_RANGE", None))
         == console.BREATHING_SCALE_RANGE
@@ -189,17 +173,6 @@ def test_the_chars_per_token_is_the_companions(companion_on) -> None:
     assert hf.session_size(cfg).endswith("~25 tokens")  # (100 + len("[]")) // 4
 
 
-def test_an_atomic_write_leaves_no_temp_file(tmp_path, companion_on) -> None:
-    """Replace a file whole, and leave no temporary file beside it."""
-    from reachy_mini_conversation_app.utils import write_text_atomic
-
-    target = tmp_path / "settings.json"
-    write_text_atomic(target, "oneé\n")
-    write_text_atomic(target, "twoé\n")
-    assert target.read_text(encoding="utf-8") == "twoé\n"
-    assert [p.name for p in target.parent.iterdir()] == ["settings.json"]
-
-
 def test_every_name_the_app_reads_from_the_companion_resolves(companion_on) -> None:
     """The names come from the source, so a module moved in the companion fails here, not as a quiet default."""
     import re
@@ -214,6 +187,6 @@ def test_every_name_the_app_reads_from_the_companion_resolves(companion_on) -> N
         )
         if name
     }
-    assert len(reads) >= 15
+    assert len(reads) >= 10
     missing = sorted(read for read in reads if companion.function(*read) is None)
     assert not missing

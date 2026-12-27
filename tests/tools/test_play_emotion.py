@@ -24,6 +24,11 @@ AVAILABLE_EMOTIONS = [
 ]
 
 
+def test_the_recorded_moves_are_there_to_play() -> None:
+    """The module falls back quietly when the moves cannot be imported; here they can."""
+    assert play_emotion_module.EMOTION_AVAILABLE is True
+
+
 def test_play_emotion_schema_uses_compact_intents() -> None:
     """Expose compact intents instead of the full recorded-move catalog."""
     emotion_schema = PlayEmotion.parameters_schema["properties"]["emotion"]

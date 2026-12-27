@@ -1,51 +1,61 @@
+"""The app's settings: the .env file, then the speech service's settings, then the tool folders.
+
+The .env file is loaded when this module is imported, before anything reads the environment. The
+one `config` is made right after it, and the names below are its methods.
+"""
+
 import logging
 import os
 import re
-from dataclasses import dataclass
 from pathlib import Path
-from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from dotenv import find_dotenv, load_dotenv
+from reachy_companion.speech.service_settings import (
+    HF_AVAILABLE_VOICES,
+    HF_DEFAULTS,
+    HF_DEPLOYED_CONNECTION_MODE,
+    HF_LOCAL_CONNECTION_MODE,
+    HF_REALTIME_CONNECTION_MODE_ENV,
+    HF_REALTIME_WS_URL_ENV,
+    REALTIME_TRANSCRIPTION_LANGUAGE_ENV,
+    HFBackendDefaults,
+    HFConnectionSelection,
+    HFRealtimeURLParts,
+    ServiceSettings,
+    get_available_voices,
+    get_default_voice,
+    parse_hf_realtime_url,
+)
+
+__all__ = [
+    "DEFAULT_PROFILES_DIRECTORY",
+    "HF_AVAILABLE_VOICES",
+    "HF_DEFAULTS",
+    "HF_DEPLOYED_CONNECTION_MODE",
+    "HF_LOCAL_CONNECTION_MODE",
+    "HF_REALTIME_CONNECTION_MODE_ENV",
+    "HF_REALTIME_WS_URL_ENV",
+    "REALTIME_TRANSCRIPTION_LANGUAGE_ENV",
+    "Config",
+    "HFBackendDefaults",
+    "HFConnectionSelection",
+    "HFRealtimeURLParts",
+    "config",
+    "excluded_tools",
+    "get_available_voices",
+    "get_default_voice",
+    "get_hf_connection_selection",
+    "get_hf_direct_ws_url",
+    "get_hf_session_url",
+    "has_hf_realtime_target",
+    "list_tool_module_names",
+    "parse_hf_realtime_url",
+    "refresh_runtime_config_from_env",
+    "set_custom_profile",
+]
 
 PROJECT_ROOT = Path(__file__).parents[2].resolve()
 DEFAULT_PROFILES_DIRECTORY = PROJECT_ROOT / "profiles"
-
-# Qwen3-TTS CustomVoice speaker catalog from the deployed Hugging Face backend.
-HF_AVAILABLE_VOICES: list[str] = [
-    "Aiden",
-    "Ryan",
-    "Dylan",
-    "Eric",
-    "Ono_Anna",
-    "Serena",
-    "Sohee",
-    "Uncle_Fu",
-    "Vivian",
-]
-
-HF_REALTIME_CONNECTION_MODE_ENV = "HF_REALTIME_CONNECTION_MODE"
-HF_REALTIME_WS_URL_ENV = "HF_REALTIME_WS_URL"
-REALTIME_TRANSCRIPTION_LANGUAGE_ENV = "REALTIME_TRANSCRIPTION_LANGUAGE"
-HF_LOCAL_CONNECTION_MODE = "local"
-HF_DEPLOYED_CONNECTION_MODE = "deployed"
-HF_REALTIME_SESSION_PROXY_URL = "https://pollen-robotics-reachy-mini-realtime-url.hf.space/session"
-
-
-@dataclass(frozen=True)
-class HFBackendDefaults:
-    """Defaults for the Hugging Face realtime backend."""
-
-    connection_mode: str = HF_DEPLOYED_CONNECTION_MODE
-    # App-managed Hugging Face Space proxy. The Space forwards to the current
-    # session allocator, so allocator changes do not require app releases.
-    # Users who need a custom target should use HF_REALTIME_CONNECTION_MODE=local
-    # with HF_REALTIME_WS_URL.
-    session_url: str = HF_REALTIME_SESSION_PROXY_URL
-    voice: str = "Aiden"
-    direct_port: int = 8765
-
-
-HF_DEFAULTS = HFBackendDefaults()
 
 logger = logging.getLogger(__name__)
 
@@ -53,7 +63,6 @@ logger = logging.getLogger(__name__)
 def excluded_tools() -> frozenset[str]:
     """Read REACHY_MINI_EXCLUDED_TOOLS: tool names never registered, comma-separated.
 
-    The companion, 2026-10-21: unused tools cost every session about a quarter of its tool list.
     System tools can be excluded too.
     """
     raw = os.getenv("REACHY_MINI_EXCLUDED_TOOLS", "")
@@ -78,85 +87,6 @@ def _env_flag(name: str, default: bool = False) -> bool:
 
     logger.warning("Invalid boolean value for %s=%r, using default=%s", name, raw, default)
     return default
-
-
-def _normalize_hf_connection_mode(value: str | None) -> str | None:
-    """Normalize the Hugging Face connection mode, if explicitly configured."""
-    candidate = (value or "").strip().lower()
-    if not candidate:
-        return None
-
-    if candidate not in {HF_LOCAL_CONNECTION_MODE, HF_DEPLOYED_CONNECTION_MODE}:
-        logger.warning(
-            "Invalid %s=%r. Expected local or deployed.",
-            HF_REALTIME_CONNECTION_MODE_ENV,
-            value,
-        )
-        return None
-    return candidate
-
-
-def _normalize_transcription_language(value: str | None) -> str:
-    """Return the configured realtime transcription language."""
-    candidate = (value or "").strip()
-    return candidate or "en"
-
-
-@dataclass(frozen=True)
-class HFConnectionSelection:
-    """Resolved Hugging Face connection mode and target availability."""
-
-    mode: str
-    has_target: bool
-    session_url: str | None = None
-
-
-@dataclass(frozen=True)
-class HFRealtimeURLParts:
-    """Parsed Hugging Face realtime URL components used by UI and client setup."""
-
-    base_url: str
-    websocket_base_url: str
-    connect_query: dict[str, str]
-    host: str | None
-    port: int | None
-    has_realtime_path: bool
-
-
-def parse_hf_realtime_url(realtime_url: str) -> HFRealtimeURLParts:
-    """Parse a Hugging Face realtime URL into OpenAI-compatible client endpoints."""
-    parsed = urlsplit(realtime_url)
-    scheme = parsed.scheme.lower()
-    if scheme not in {"ws", "wss", "http", "https"}:
-        raise ValueError(
-            "Expected Hugging Face realtime URL to start with ws://, wss://, http://, or https://, "
-            f"got: {realtime_url}"
-        )
-
-    path = parsed.path.rstrip("/")
-    has_realtime_path = path.endswith("/realtime")
-    if has_realtime_path:
-        base_path = path[: -len("/realtime")]
-    else:
-        base_path = path
-
-    connect_query = {
-        key: value
-        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
-        if key != "model"
-    }
-    http_scheme = "https" if scheme in {"wss", "https"} else "http"
-    websocket_scheme = "wss" if scheme in {"wss", "https"} else "ws"
-    base_url = urlunsplit((http_scheme, parsed.netloc, base_path, "", ""))
-    websocket_base_url = urlunsplit((websocket_scheme, parsed.netloc, base_path, "", ""))
-    return HFRealtimeURLParts(
-        base_url=base_url,
-        websocket_base_url=websocket_base_url,
-        connect_query=connect_query,
-        host=parsed.hostname,
-        port=parsed.port or HF_DEFAULTS.direct_port,
-        has_realtime_path=has_realtime_path,
-    )
 
 
 def _collect_profile_names(profiles_root: Path) -> set[str]:
@@ -208,7 +138,8 @@ def _raise_on_name_collisions(
         return
 
     raise RuntimeError(
-        f"Config.__init__(): Ambiguous {label} names found in both external and built-in libraries: {collisions}. "
+        f"Config.__init__(): Ambiguous {label} names found in both external and built-in "
+        f"libraries: {collisions}. "
         f"External {label} root: {external_root}. Built-in {label} root: {internal_root}. "
         f"Please rename the conflicting external {label}(s) to continue."
     )
@@ -225,48 +156,35 @@ else:
     if dotenv_path:
         # Load .env and override environment variables
         load_dotenv(dotenv_path=dotenv_path, override=True)
-        logger.info(f"Configuration loaded from {dotenv_path}")
+        logger.info("Configuration loaded from %s", dotenv_path)
     else:
         logger.warning("No .env file found, using environment variables")
 
 
-class Config:
-    """Configuration class for the conversation app."""
-
-    HF_REALTIME_CONNECTION_MODE = (
-        _normalize_hf_connection_mode(os.getenv(HF_REALTIME_CONNECTION_MODE_ENV))
-        or HF_DEFAULTS.connection_mode
-    )
-    # Deliberately ignore HF_REALTIME_SESSION_URL from the environment; the app-managed proxy is HF_DEFAULTS.session_url.
-    HF_REALTIME_SESSION_URL = HF_DEFAULTS.session_url
-    HF_REALTIME_WS_URL = os.getenv(HF_REALTIME_WS_URL_ENV)
-    REALTIME_TRANSCRIPTION_LANGUAGE = _normalize_transcription_language(
-        os.getenv(REALTIME_TRANSCRIPTION_LANGUAGE_ENV)
-    )
-    HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
-
-    logger.debug(
-        "HF mode: %s, HF session URL set: %s, HF direct URL set: %s",
-        HF_REALTIME_CONNECTION_MODE,
-        bool(HF_REALTIME_SESSION_URL and HF_REALTIME_SESSION_URL.strip()),
-        bool(HF_REALTIME_WS_URL and HF_REALTIME_WS_URL.strip()),
-    )
-
-    # Filesystem root containing profile directories, not a Python import path.
-    _profiles_directory_env = os.getenv("REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY")
-    PROFILES_DIRECTORY = (
-        Path(_profiles_directory_env) if _profiles_directory_env else DEFAULT_PROFILES_DIRECTORY
-    )
-    _tools_directory_env = os.getenv("REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY")
-    TOOLS_DIRECTORY = Path(_tools_directory_env) if _tools_directory_env else None
-    AUTOLOAD_EXTERNAL_TOOLS = _env_flag("AUTOLOAD_EXTERNAL_TOOLS", default=False)
-    EXCLUDED_TOOLS = excluded_tools()
-    REACHY_MINI_CUSTOM_PROFILE = os.getenv("REACHY_MINI_CUSTOM_PROFILE")
-
-    logger.debug(f"Custom Profile: {REACHY_MINI_CUSTOM_PROFILE}")
+class Config(ServiceSettings):
+    """The speech service's settings, with the app's tool folders, checked as they are read."""
 
     def __init__(self) -> None:
-        """Initialize the configuration."""
+        """Read the environment as it is now, and check the folders it names.
+
+        Raises:
+            RuntimeError: The selected profile is not in the external folder, or a profile's or a
+                tool's name is in both the external and the built-in folder.
+        """
+        super().__init__(DEFAULT_PROFILES_DIRECTORY)
+        external_tools_directory = os.getenv("REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY")
+        self.TOOLS_DIRECTORY = Path(external_tools_directory) if external_tools_directory else None
+        self.AUTOLOAD_EXTERNAL_TOOLS = _env_flag("AUTOLOAD_EXTERNAL_TOOLS", default=False)
+        self.EXCLUDED_TOOLS = excluded_tools()
+        logger.debug("Custom Profile: %s", self.REACHY_MINI_CUSTOM_PROFILE)
+        self._check_folders()
+
+    def resolve_profile_dir(self, profile: str) -> Path:
+        """Return the directory a profile of this name is read from."""
+        return self.PROFILES_DIRECTORY / profile
+
+    def _check_folders(self) -> None:
+        """Raise on a missing profile or a name in two folders, then log the folders in use."""
         if (
             self.REACHY_MINI_CUSTOM_PROFILE
             and self.REACHY_MINI_CUSTOM_PROFILE != "default"
@@ -280,8 +198,9 @@ class Config:
                     f"'{self.REACHY_MINI_CUSTOM_PROFILE}' was not found in external profiles root "
                     f"{self.PROFILES_DIRECTORY}. "
                     f"Available external profiles: {available_profiles}. "
-                    "Either set 'REACHY_MINI_CUSTOM_PROFILE' to one of the available external profiles "
-                    "or unset 'REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY' to use built-in profiles."
+                    "Either set 'REACHY_MINI_CUSTOM_PROFILE' to one of the available external "
+                    "profiles or unset 'REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY' to use built-in "
+                    "profiles."
                 )
 
         if self.PROFILES_DIRECTORY != DEFAULT_PROFILES_DIRECTORY:
@@ -315,7 +234,8 @@ class Config:
             )
         else:
             logger.info(
-                "'REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY' is not set. Using built-in profiles from %s.",
+                "'REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY' is not set. "
+                "Using built-in profiles from %s.",
                 DEFAULT_PROFILES_DIRECTORY,
             )
 
@@ -327,81 +247,16 @@ class Config:
             )
         else:
             logger.info(
-                "'REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY' is not set. Using built-in shared tools only."
+                "'REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY' is not set. "
+                "Using built-in shared tools only."
             )
-
-    def resolve_profile_dir(self, profile: str) -> Path:
-        """On-disk directory for a profile selection."""
-        return self.PROFILES_DIRECTORY / profile
 
 
 config = Config()
 
-
-def refresh_runtime_config_from_env() -> None:
-    """Refresh mutable runtime config fields from the current environment."""
-    config.HF_REALTIME_CONNECTION_MODE = (
-        _normalize_hf_connection_mode(os.getenv(HF_REALTIME_CONNECTION_MODE_ENV))
-        or HF_DEFAULTS.connection_mode
-    )
-    # Deliberately ignore HF_REALTIME_SESSION_URL from the environment; the app-managed proxy is HF_DEFAULTS.session_url.
-    config.HF_REALTIME_SESSION_URL = HF_DEFAULTS.session_url
-    config.HF_REALTIME_WS_URL = os.getenv(HF_REALTIME_WS_URL_ENV)
-    config.REALTIME_TRANSCRIPTION_LANGUAGE = _normalize_transcription_language(
-        os.getenv(REALTIME_TRANSCRIPTION_LANGUAGE_ENV)
-    )
-    config.HF_TOKEN = os.getenv("HF_TOKEN")
-    config.REACHY_MINI_CUSTOM_PROFILE = os.getenv("REACHY_MINI_CUSTOM_PROFILE")
-
-
-def get_available_voices() -> list[str]:
-    """Return the curated Hugging Face voice list."""
-    return list(HF_AVAILABLE_VOICES)
-
-
-def get_default_voice() -> str:
-    """Return the default Hugging Face voice."""
-    return HF_DEFAULTS.voice
-
-
-def get_hf_session_url() -> str | None:
-    """Return the built-in Hugging Face session proxy URL, if any."""
-    value = (getattr(config, "HF_REALTIME_SESSION_URL", None) or "").strip()
-    return value or None
-
-
-def get_hf_direct_ws_url() -> str | None:
-    """Return the configured direct Hugging Face realtime URL, if any."""
-    value = (getattr(config, "HF_REALTIME_WS_URL", None) or "").strip()
-    return value or None
-
-
-def get_hf_connection_selection() -> HFConnectionSelection:
-    """Resolve the selected Hugging Face connection mode and whether it is usable."""
-    session_url = get_hf_session_url()
-    direct_ws_url = get_hf_direct_ws_url()
-    mode = _normalize_hf_connection_mode(getattr(config, "HF_REALTIME_CONNECTION_MODE", None))
-    if mode is None:
-        raise RuntimeError(f"{HF_REALTIME_CONNECTION_MODE_ENV} must be set to local or deployed.")
-
-    target = direct_ws_url if mode == HF_LOCAL_CONNECTION_MODE else session_url
-
-    return HFConnectionSelection(
-        mode=mode,
-        has_target=bool(target),
-        session_url=session_url,
-    )
-
-
-def has_hf_realtime_target() -> bool:
-    """Return whether Hugging Face has a target for the selected mode."""
-    return get_hf_connection_selection().has_target
-
-
-def set_custom_profile(profile: str | None) -> None:
-    """Update the selected profile in runtime config and the environment."""
-    if profile:
-        os.environ["REACHY_MINI_CUSTOM_PROFILE"] = profile
-    else:
-        os.environ.pop("REACHY_MINI_CUSTOM_PROFILE", None)
-    config.REACHY_MINI_CUSTOM_PROFILE = profile
+refresh_runtime_config_from_env = config.reread_environment
+set_custom_profile = config.select_profile
+get_hf_session_url = config.session_url
+get_hf_direct_ws_url = config.direct_ws_url
+get_hf_connection_selection = config.connection_selection
+has_hf_realtime_target = config.has_target
