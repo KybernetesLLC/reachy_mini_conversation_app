@@ -234,7 +234,7 @@ You are a concise, friendly robot guide.
 
 `schema_version`, `default_tools`, and a non-empty Markdown body are required. `voice` and `hidden` are optional; `greeting` is accepted and ignored (the app no longer greets at open). An empty `default_tools` list is valid and inherits nothing.
 
-Profile directories are data-only. Python tool implementations belong in `src/reachy_mini_conversation_app/tools/`, or in `REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY` for external tools. Each enabled tool ID must resolve to a shared tool, an external tool, or a tool from an installed Hugging Face Space.
+Profile directories are data-only. Python tool implementations belong in `src/reachy_mini_conversation_app/tools/`, or in `REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY` for external tools. Each enabled tool ID must resolve to a shared tool or an external tool.
 
 See [Creating and adding tools](#creating-and-adding-tools) for the local tool interface and a maintained example.
 
@@ -294,19 +294,10 @@ REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY=./external_content/external_tools
 Loading rules:
 
 - Profiles: each directory requires a schema-version-1 `profile.md` with explicit `default_tools`; there is no cross-profile fallback.
-- Default mode: enabled IDs must resolve to a shared, external, or installed Tool Space tool.
+- Default mode: enabled IDs must resolve to a shared or external tool.
 - Autoload: `AUTOLOAD_EXTERNAL_TOOLS=1` adds every valid `*.py` module from `REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY`.
 - Separation: profile directories contain data only; external Python belongs in `REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY`.
 - Tool names: every loaded class needs a unique `Tool.name`; duplicates fail fast.
-
-</details>
-
-<a id="installing-hugging-face-space-tools"></a>
-
-<details>
-<summary>Bundled Hugging Face Space tools</summary>
-
-The app bundles the Pollen search, weather and time Spaces as remote tool sources, with static specs and no discovery at startup. A profile enables one by listing its tool ID in `default_tools`. Installing other Spaces is not supported.
 
 </details>
 

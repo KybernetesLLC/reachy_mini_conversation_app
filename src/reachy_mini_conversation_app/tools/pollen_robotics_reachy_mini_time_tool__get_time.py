@@ -135,6 +135,7 @@ def _load_timezone(name: str) -> ZoneInfo:
 
 
 def _read_clock(local: datetime) -> ZoneTime:
+    """Return the fields of a moment that is already in its timezone."""
     offset = local.utcoffset()
     zone_name = local.tzinfo.key if isinstance(local.tzinfo, ZoneInfo) else local.tzname()
     return ZoneTime(
@@ -149,6 +150,7 @@ def _read_clock(local: datetime) -> ZoneTime:
 
 
 def _compare_clocks(here: ZoneTime, there: ZoneTime) -> Comparison:
+    """Return how far the second timezone's UTC offset is ahead of the first's."""
     difference_minutes = there["utc_offset_minutes"] - here["utc_offset_minutes"]
     return Comparison(
         compare=there,
