@@ -1,5 +1,5 @@
-"""The daemon link, handed over from the `movement` package under this module's old name."""
+"""The daemon link, handed over from the companion under this module's old name."""
 
-from reachy_mini_conversation_app.movement.daemon_link import DaemonLink
+from reachy_companion.body.movement.daemon_link import DaemonLink
 
 __all__ = ["DaemonLink"]
