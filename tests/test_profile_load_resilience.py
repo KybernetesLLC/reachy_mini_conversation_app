@@ -9,7 +9,7 @@ from types import ModuleType
 import pytest
 from reachy_companion.speech.profile import (
     BASELINE_DIRECTORY,
-    DEFAULT_PROFILE_NAME,
+    BASELINE_PROFILE_NAME,
     read_profile_from_directory,
 )
 
@@ -17,7 +17,7 @@ import reachy_mini_conversation_app.config as config_mod
 from profile_files import write_profile
 from reachy_mini_conversation_app import profile_store, prompts
 
-BASELINE = read_profile_from_directory(DEFAULT_PROFILE_NAME, BASELINE_DIRECTORY)
+BASELINE = read_profile_from_directory(BASELINE_PROFILE_NAME, BASELINE_DIRECTORY)
 BROKEN = {
     "missing": None,
     "empty": "",

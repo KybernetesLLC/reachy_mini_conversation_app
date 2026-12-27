@@ -206,7 +206,7 @@ Built-in motion content is published as open Hugging Face datasets:
 
 Create custom profiles with dedicated instructions and per-profile tool access.
 
-`REACHY_MINI_CUSTOM_PROFILE=<name>` selects the folder `<name>` in `REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY`, or in the companion's `profiles/` when that is unset. The app has no profile of its own: with none selected, or when the selected one cannot be used, it runs on the companion's `profiles/baseline/`, and logs the fault as an ERROR.
+`REACHY_MINI_CUSTOM_PROFILE=<name>` selects the folder `<name>` in `REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY`, or in the companion's `profiles/` when that is unset. The app has no profile of its own: with none selected it runs on the companion's `profiles/baseline/`, and so it does when the selected one cannot be used, with the fault logged as an ERROR.
 
 Every profile directory contains one strict schema-version-1 `profile.md`. TOML metadata is enclosed by `+++`; the remaining Markdown body is the realtime assistant prompt:
 
