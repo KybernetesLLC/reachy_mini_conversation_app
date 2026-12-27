@@ -11,7 +11,7 @@ Design overview
 Threading model
 - A dedicated worker thread owns all real-time state and issues `set_target`
   commands.
-- Other threads communicate via a command queue (enqueue moves, mark activity,
+- Other threads communicate via a command queue (enqueue moves,
   toggle listening).
 
 Units and frames
@@ -550,7 +550,7 @@ class MovementManager:
       `set_target` exactly once per tick.
     - Start an idle `BreathingMove` after `idle_inactivity_delay` when not
       listening and no moves are queued.
-    - Expose thread-safe APIs so other threads can enqueue moves or mark activity
+    - Expose thread-safe APIs so other threads can enqueue moves
       without touching internal state.
 
     Timing:
