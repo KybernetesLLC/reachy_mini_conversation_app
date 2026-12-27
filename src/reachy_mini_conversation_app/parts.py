@@ -19,8 +19,9 @@ its item stays open and its line stays shown until the next speech_started.
 """
 
 from __future__ import annotations
-from typing import Any, Optional
+
 from dataclasses import dataclass
+from typing import Any
 
 
 @dataclass(frozen=True)
@@ -30,8 +31,8 @@ class Part:
     name: str
     version: int
     value: Any
-    session: Optional[float]
-    expires_at: Optional[float]
+    session: float | None
+    expires_at: float | None
 
 
 @dataclass(frozen=True)
@@ -40,10 +41,10 @@ class Parts:
 
     held: dict[str, Part]
     floor: int = 0
-    epoch: Optional[str] = None
+    epoch: str | None = None
 
 
-def _part(raw: Any) -> Optional[Part]:
+def _part(raw: Any) -> Part | None:
     if not isinstance(raw, dict):
         return None
     name, version = raw.get("name"), raw.get("version")

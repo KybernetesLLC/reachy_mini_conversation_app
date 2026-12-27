@@ -1,18 +1,19 @@
 """The app's link to the robot daemon: lost, and brought back without a restart."""
 
 from __future__ import annotations
-import time
+
 import threading
-from types import SimpleNamespace
+import time
 from collections.abc import Callable, Iterator
+from types import SimpleNamespace
 
 import numpy as np
 import pytest
-from websockets.sync.server import ServerConnection, serve
-
-from reachy_mini.utils import create_head_pose
 from reachy_mini.io.protocol import HeadPoseMsg, JointPositionsMsg
 from reachy_mini.io.ws_client import WSClient
+from reachy_mini.utils import create_head_pose
+from websockets.sync.server import ServerConnection, serve
+
 from reachy_mini_conversation_app import daemon_link
 from reachy_mini_conversation_app.daemon_link import DaemonLink
 
@@ -37,7 +38,9 @@ class FakeDaemon:
             while True:
                 joints = [self.body_yaw] + [0.0] * 6
                 connection.send(
-                    JointPositionsMsg(head_joint_positions=joints, antennas_joint_positions=[0.0, 0.0]).model_dump_json()
+                    JointPositionsMsg(
+                        head_joint_positions=joints, antennas_joint_positions=[0.0, 0.0]
+                    ).model_dump_json()
                 )
                 connection.send(HeadPoseMsg(head_pose=head).model_dump_json())
                 time.sleep(0.02)
@@ -73,7 +76,9 @@ def _wait_for(predicate: Callable[[], bool], timeout: float = 10.0) -> bool:
     return False
 
 
-def _adopts_at_once(robot: SimpleNamespace, seen_yaw: list[float]) -> Callable[[WSClient], threading.Event]:
+def _adopts_at_once(
+    robot: SimpleNamespace, seen_yaw: list[float]
+) -> Callable[[WSClient], threading.Event]:
     def adopt(client: WSClient) -> threading.Event:
         seen_yaw.append(client.get_current_joints()[0][0])
         robot.client = client
@@ -136,7 +141,9 @@ class QuietThenBack:
         return self.answers.pop() if self.answers else True
 
 
-def test_a_link_that_answers_again_is_kept_and_the_new_one_closed(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_a_link_that_answers_again_is_kept_and_the_new_one_closed(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     old, closed, adopted = QuietThenBack(), [], []
     new = SimpleNamespace(disconnect=lambda: closed.append("new"))
     link = DaemonLink(SimpleNamespace(client=old), adopted.append)  # type: ignore[arg-type]

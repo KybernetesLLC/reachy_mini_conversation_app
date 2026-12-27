@@ -242,17 +242,6 @@ Editing `profile.md` directly requires restarting the app.
 
 </details>
 
-<details>
-<summary>Locked profile mode</summary>
-
-To create a locked variant of the app that cannot switch profiles, edit `src/reachy_mini_conversation_app/config.py` and set the `LOCKED_PROFILE` constant to the desired profile name:
-```python
-LOCKED_PROFILE: str | None = "mars_rover"  # Lock to this profile
-```
-When set, the app ignores `REACHY_MINI_CUSTOM_PROFILE`.
-
-</details>
-
 <a id="external-profiles-and-tools"></a>
 
 <details>
@@ -272,9 +261,6 @@ external_content/
 │       └── profile.md
 ├── external_tools/
 │   └── my_custom_tool.py
-├── user_personalities/
-│   └── my_custom_profile/
-│       └── profile.md
 └── profile_toolsets.json
 ```
 

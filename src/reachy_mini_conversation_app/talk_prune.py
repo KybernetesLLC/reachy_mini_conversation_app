@@ -22,13 +22,13 @@ See: docs/formal/conversation-d (the companion's repo), ConvoAll.
 """
 
 from __future__ import annotations
-import time
-import logging
+
 import itertools
-from typing import Any
+import logging
+import time
 from collections import OrderedDict
 from collections.abc import Callable
-
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -177,7 +177,9 @@ class TalkPrune:
         logger.info("Talk prune: %d messages and %d tool call pairs deleted", len(old), len(pairs))
         return len(old) + len(pairs)
 
-    def _cut(self, item_id: str | None, *, through: bool, up_to: float | None) -> Callable[[Stamp, bool], bool] | None:
+    def _cut(
+        self, item_id: str | None, *, through: bool, up_to: float | None
+    ) -> Callable[[Stamp, bool], bool] | None:
         """Return the test of whether a stamp falls before the cut, or None when there is no cut.
 
         The test's second argument says whether the stamp is a message's own, which `through`

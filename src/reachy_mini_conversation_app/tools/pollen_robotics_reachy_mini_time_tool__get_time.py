@@ -5,14 +5,14 @@ database on disk. The household's timezone belongs to the companion's schedule a
 """
 
 from __future__ import annotations
+
 import asyncio
+from datetime import UTC, datetime, tzinfo
 from typing import TypedDict
-from datetime import UTC, tzinfo, datetime
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
 from reachy_mini_conversation_app import companion
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
-
 
 # None is the machine's own zone, which datetime.astimezone takes for None.
 HOUSEHOLD_ZONE: tzinfo | None = companion.value("base.schedule", "HOUSEHOLD_TZ", None)

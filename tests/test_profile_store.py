@@ -1,8 +1,8 @@
 from pathlib import Path
 
 import pytest
-from profile_files import write_profile
 
+from profile_files import write_profile
 from reachy_mini_conversation_app.profile_store import (
     ProfileFormatError,
     read_profile_from_directory,
@@ -36,9 +36,18 @@ def test_profile_document_round_trip(tmp_path: Path) -> None:
     [
         ("Legacy instructions only.\n", "expected TOML front matter"),
         ("+++\nschema_version = 1\ndefault_tools = []\n", "missing closing"),
-        ("+++\nschema_version = 2\ndefault_tools = []\n+++\nPrompt\n", "Unsupported profile schema"),
-        ("+++\nschema_version = 1\ndefault_tools = 'dance'\n+++\nPrompt\n", "expected a list of strings"),
-        ("+++\nschema_version = 1\ndefault_tools = []\nvoiec = 'Aiden'\n+++\nPrompt\n", "Unknown profile metadata"),
+        (
+            "+++\nschema_version = 2\ndefault_tools = []\n+++\nPrompt\n",
+            "Unsupported profile schema",
+        ),
+        (
+            "+++\nschema_version = 1\ndefault_tools = 'dance'\n+++\nPrompt\n",
+            "expected a list of strings",
+        ),
+        (
+            "+++\nschema_version = 1\ndefault_tools = []\nvoiec = 'Aiden'\n+++\nPrompt\n",
+            "Unknown profile metadata",
+        ),
         ("+++\nschema_version = 1\ndefault_tools = []\n+++\n", "empty instruction body"),
     ],
 )

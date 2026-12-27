@@ -1,56 +1,46 @@
 """Bidirectional local audio stream."""
 
-import os
-import re
-import math
-import time
-import base64
 import asyncio
+import base64
+import contextlib
 import inspect
 import logging
+import math
+import os
+import re
 import threading
-import contextlib
-from typing import Any, List, Optional
-from pathlib import Path
+import time
 from collections import deque
 from collections.abc import Callable
+from pathlib import Path
+from typing import Any
 
 import gi
 import numpy as np
-
 from reachy_mini import ReachyMini
-from reachy_mini.utils import create_head_pose
-from reachy_mini.io.jsonrpc import JsonRpcError
 from reachy_mini.apps.jsonrpc_server import JsonRpcServer
-from reachy_mini.media.media_manager import MediaBackend
+from reachy_mini.io.jsonrpc import JsonRpcError
+from reachy_mini.utils import create_head_pose
+
+from reachy_mini_conversation_app import companion, playback_health, startup
 from reachy_mini_conversation_app import parts as parts_record
-from reachy_mini_conversation_app import startup, companion, playback_health
-from reachy_mini_conversation_app.moves import BODY_YAW_LOW, BODY_YAW_HIGH
-from reachy_mini_conversation_app.utils import clamp, finite_number
+from reachy_mini_conversation_app.audio.startup_config import apply_audio_startup_config
 from reachy_mini_conversation_app.config import (
     HF_REALTIME_WS_URL_ENV,
     has_hf_realtime_target,
     refresh_runtime_config_from_env,
 )
-from reachy_mini_conversation_app.streaming import AdditionalOutputs, frame_rms, audio_to_float32
-from reachy_mini_conversation_app.audio.startup_config import apply_audio_startup_config
 from reachy_mini_conversation_app.conversation_handler import (
     ConversationHandler,
     drop_pending_responses,
 )
-
+from reachy_mini_conversation_app.moves import BODY_YAW_HIGH, BODY_YAW_LOW
+from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_float32, frame_rms
+from reachy_mini_conversation_app.utils import clamp, finite_number
 
 gi.require_version("Gst", "1.0")
+from fastapi import FastAPI
 from gi.repository import Gst  # noqa: E402
-
-
-try:
-    # FastAPI is provided by the Reachy Mini Apps runtime
-    from fastapi import FastAPI
-    from pydantic import BaseModel
-except Exception:  # pragma: no cover - only loaded when settings_app is used
-    FastAPI = object  # type: ignore
-    BaseModel = object  # type: ignore
 
 logger = logging.getLogger(__name__)
 
@@ -69,7 +59,9 @@ def _finite_float(value: object, message: str) -> float:
 # how long past the dance's own length the wobbler's return waits for its last move.
 DANCE_BPM_LOW, DANCE_BPM_HIGH = 40.0, 240.0
 DANCE_WOBBLE_SLACK_S = 30.0
-DANCE_MAX_S = 60.0  # the companion's dances are at most 40 s with a beat's wait; wobbling is off throughout
+DANCE_MAX_S = (
+    60.0  # the companion's dances are at most 40 s with a beat's wait; wobbling is off throughout
+)
 
 
 # conversation.breathing's limits (the companion's idle.py), with this app's own as the fallback.
@@ -100,18 +92,13 @@ def _held_body_yaw(value: object) -> float:
 
     Wider than a turn's on purpose. The supervisor holds at the body yaw it reads, and a read can
     lie past a commanded limit. The mover clips what it sends and steps such a body inward
-    (moves._within_body_range); refusing here would fail the hold instead."""
+    (moves._within_body_range); refusing here would fail the hold instead.
+    """
     yaw = _finite_float(value, "pose body_yaw must be numeric")
     if abs(yaw) > _BODY_YAW_SDK_LIMIT:
         raise _bad_body_yaw()
     return yaw
 
-
-LOCAL_PLAYER_BACKEND = (
-    getattr(MediaBackend, "LOCAL", None)
-    or getattr(MediaBackend, "GSTREAMER", None)
-    or getattr(MediaBackend, "DEFAULT", None)
-)
 
 BACKEND_RETRY_DELAY_SECONDS = 5.0
 # At most this many seconds of recent mic frames are kept while no realtime
@@ -232,9 +219,7 @@ def _drop_until(pad: Any, running_time: int) -> None:
     with _DROP_PROBES_LOCK:
         previous = _DROP_PROBES.pop(key, None)
         if previous is not None:
-            pad.remove_probe(
-                previous
-            )  # superseded: this barge-in's running time is later
+            pad.remove_probe(previous)  # superseded: this barge-in's running time is later
         probe_id.append(pad.add_probe(Gst.PadProbeType.BUFFER, probe))
         _DROP_PROBES[key] = probe_id[0]
 
@@ -250,8 +235,8 @@ class LocalStream:
         handler: ConversationHandler,
         robot: ReachyMini,
         *,
-        settings_app: Optional[FastAPI] = None,
-        instance_path: Optional[str] = None,
+        settings_app: FastAPI | None = None,
+        instance_path: str | None = None,
         preroll_clock: Callable[[], float] = time.monotonic,
     ):
         """Initialize the stream with a realtime handler and pipelines.
@@ -295,8 +280,8 @@ class LocalStream:
         # drop anything that aged past PREROLL_SECONDS while sitting there
         # (see _settle_preroll_on_connect) -- duration alone only bounds how
         # much audio is buffered, not how long it has been waiting.
-        self._preroll: "deque[tuple[int, Any]]" = deque()
-        self._preroll_times: "deque[float]" = deque()
+        self._preroll: deque[tuple[int, Any]] = deque()
+        self._preroll_times: deque[float] = deque()
         self._preroll_duration = 0.0
         self._preroll_flush_pending = False
         # conversation.audio_health (the companion's audio audit, A2).
@@ -310,10 +295,8 @@ class LocalStream:
         self._send_stall_told = False
         self._now: Callable[[], float] = time.monotonic
         self._background: set[asyncio.Future[Any]] = set()
-        # conversation.dance: each dance's number, so only the latest brings wobbling back,
-        # and the thread waiting for its last move (tests join it).
+        # conversation.dance: each dance's number, so only the latest brings wobbling back.
         self._dance_number = 0
-        self._dance_waiter: threading.Thread | None = None
         # The unheard-reply trigger: replies pushed, judged against the speaker's monitor.
         self._replies = playback_health.ReplyTracker()
         self._speaker_sink_cache: dict[str, Any] = {}
@@ -342,26 +325,22 @@ class LocalStream:
         # _session_wanted itself because the sleep must wake on *clearing* it, and
         # an asyncio.Event cannot be waited on for the cleared state.
         self._session_gate_changed = asyncio.Event()
-        self._tasks: List[asyncio.Task[None]] = []
-        self._settings_app: Optional[FastAPI] = settings_app
-        self._instance_path: Optional[str] = instance_path
+        self._tasks: list[asyncio.Task[None]] = []
+        self._settings_app: FastAPI | None = settings_app
+        self._instance_path: str | None = instance_path
         self._settings_initialized = False
         self._asyncio_loop = None
-        self._mic_muted = (
-            False  # mic starts live; the UI toggles it via the settings API
-        )
-        self._backend_connection_state = "not_started"
-        self._backend_error: str | None = None
+        self._mic_muted = False  # mic starts live; the UI toggles it via the settings API
         self._backend_retry_delay = BACKEND_RETRY_DELAY_SECONDS
         # JSON-RPC control surface (mounted at /rpc in _init_settings_ui_if_needed).
         # Notifications (conversation.turn/phase/transcript/activity) are pushed
         # here from activity + transcripts. Survives handler rebuilds (mounted once).
-        self._rpc: Optional[JsonRpcServer] = None
+        self._rpc: JsonRpcServer | None = None
         # The companion's parts (route all, Unit 2): the latest version of each, kept here so a
         # handler rebuild keeps them. Changed only on the handler's loop; the handler's writer of
         # his instructions composes from them (Unit 4).
         self._parts = parts_record.Parts(held={})
-        self._last_turn_state: Optional[str] = None
+        self._last_turn_state: str | None = None
         # Each thought answered this app run, by id: its conversation.thought_reply params.
         # Given again, it is reported again, never answered again (ForkDedupe).
         self._thought_replies: dict[str, dict[str, Any]] = {}
@@ -410,7 +389,8 @@ class LocalStream:
         output gate cut carries its kind as "artifact": the supervisor never keeps it. A user
         transcript carries its realtime "item_id" when it has one, and a thought's lines its id
         as "thought". His final that answered a person's item carries that item as "answers"
-        (its own key, never "item_id", which names a user turn's own item)."""
+        (its own key, never "item_id", which names a user turn's own item).
+        """
         if self._rpc is not None:
             params: dict[str, Any] = {"role": role, "text": text, "final": final}
             if artifact:
@@ -425,7 +405,9 @@ class LocalStream:
 
     def _dispatch_thought_reply(self, thought_id: str, text: str | None, why: str | None) -> None:
         """Keep a thought's reply for this run and push it as conversation.thought_reply."""
-        params = self._thought_replies.setdefault(thought_id, {"id": thought_id, "text": text, "why": why})
+        params = self._thought_replies.setdefault(
+            thought_id, {"id": thought_id, "text": text, "why": why}
+        )
         if self._rpc is not None:
             self._rpc.broadcast_threadsafe("conversation.thought_reply", params)
 
@@ -439,9 +421,7 @@ class LocalStream:
         the frame is not sent anywhere, and no note is written.
         """
         if self._rpc is None or not self._rpc._clients:
-            logger.info(
-                "Sight frame (%s) not handed over: no companion attached", source
-            )
+            logger.info("Sight frame (%s) not handed over: no companion attached", source)
             return
         params: dict[str, object] = {"jpeg": b64_jpeg, "source": source, "at": time.time()}
         if facts:
@@ -485,9 +465,7 @@ class LocalStream:
             except Exception:
                 return
         level = clamp(rms * self._LEVEL_GAIN, 0.0, 1.0)
-        self._rpc.broadcast_threadsafe(
-            "conversation.level", {"role": role, "rms": round(level, 3)}
-        )
+        self._rpc.broadcast_threadsafe("conversation.level", {"role": role, "rms": round(level, 3)})
 
     # Map backend activity reasons to the orb's turn states (mirrors the old
     # browser orb's mapActivityToState so the orb reliably reaches listening/
@@ -507,12 +485,15 @@ class LocalStream:
         "thought_done": "ready",  # a written reply has no transcript.done (Thought.tla ReadyAtDone)
     }
 
-    def _dispatch_session(self, state: str, item_id: str | None = None, why: str | None = None) -> None:
+    def _dispatch_session(
+        self, state: str, item_id: str | None = None, why: str | None = None
+    ) -> None:
         """Push a conversation.realtime notification: a new realtime session ("started"), with
         when the handler read the companion's block for it, when it says (11-07); or the
         backend's drop of older history in it ("context_dropped", route all rule 9), with that
         session's mark and the latest heard user item, for the companion to bound the block; or
-        the app's own trim, the same report with `why` "trim" and the trim point's item."""
+        the app's own trim, the same report with `why` "trim" and the trim point's item.
+        """
         params: dict[str, Any] = {"state": state}
         if state == "started":
             self._last_turn_state = None  # the last session's state must not outlive it
@@ -541,13 +522,6 @@ class LocalStream:
                 self._last_turn_state = state
                 self._rpc.broadcast_threadsafe("conversation.turn", {"state": state})
 
-    def _emit_phase(self, phase: str, reason: Optional[str] = None) -> None:
-        """Push a conversation.phase notification to JSON-RPC clients."""
-        if self._rpc is not None:
-            self._rpc.broadcast_threadsafe(
-                "conversation.phase", {"phase": phase, "reason": reason}
-            )
-
     def _backend_connected(self) -> bool:
         """Return whether the active handler currently has a realtime connection."""
         try:
@@ -563,7 +537,11 @@ class LocalStream:
             raise JsonRpcError("movement manager unavailable", reason="not_running")
         try:
             from reachy_mini_dances_library.collection.dance import AVAILABLE_MOVES
-            from reachy_mini_conversation_app.dance_emotion_moves import DanceQueueMove, GridDanceMove
+
+            from reachy_mini_conversation_app.dance_emotion_moves import (
+                DanceQueueMove,
+                GridDanceMove,
+            )
         except ImportError:
             raise JsonRpcError("dance library unavailable", reason="not_running")
         bpm = _finite_float(params.get("bpm"), "dance needs a numeric bpm")
@@ -577,11 +555,18 @@ class LocalStream:
         # its period, the bpm's own beat within 1%. The moves are timed by the grid's period.
         grid = params.get("grid")
         if not isinstance(grid, dict):
-            raise JsonRpcError("dance requires 'grid', {at, period_s}", reason="invalid_params", code=-32602)
+            raise JsonRpcError(
+                "dance requires 'grid', {at, period_s}", reason="invalid_params", code=-32602
+            )
         grid_at = _finite_float(grid.get("at"), "dance grid at must be numeric")
         period = _finite_float(grid.get("period_s"), "dance grid period_s must be numeric")
-        if not 60.0 / DANCE_BPM_HIGH <= period <= 60.0 / DANCE_BPM_LOW or abs(60.0 / period / bpm - 1) > 0.01:
-            raise JsonRpcError("dance grid period_s must be the bpm's beat", reason="invalid_params", code=-32602)
+        if (
+            not 60.0 / DANCE_BPM_HIGH <= period <= 60.0 / DANCE_BPM_LOW
+            or abs(60.0 / period / bpm - 1) > 0.01
+        ):
+            raise JsonRpcError(
+                "dance grid period_s must be the bpm's beat", reason="invalid_params", code=-32602
+            )
         raw = params.get("moves")
         if not isinstance(raw, list) or not raw:
             raise JsonRpcError(
@@ -590,22 +575,34 @@ class LocalStream:
         moves = []
         for item in raw:
             if not isinstance(item, dict):
-                raise JsonRpcError("dance moves must be objects", reason="invalid_params", code=-32602)
+                raise JsonRpcError(
+                    "dance moves must be objects", reason="invalid_params", code=-32602
+                )
             name, beats = item.get("name"), item.get("beats")
             # FORBIDDEN_MOVES are never in AVAILABLE_MOVES
             if not isinstance(name, str) or name not in AVAILABLE_MOVES:
-                raise JsonRpcError(f"unknown dance move {name!r}", reason="unknown_move", code=-32602)
+                raise JsonRpcError(
+                    f"unknown dance move {name!r}", reason="unknown_move", code=-32602
+                )
             if isinstance(beats, bool) or not isinstance(beats, int) or beats <= 0:
-                raise JsonRpcError("dance beats must be a whole number > 0", reason="invalid_params", code=-32602)
+                raise JsonRpcError(
+                    "dance beats must be a whole number > 0", reason="invalid_params", code=-32602
+                )
             amplitude = _finite_float(item.get("amplitude", 1.0), "dance amplitude must be numeric")
             if not 0 < amplitude <= 1:
-                raise JsonRpcError("dance amplitude must be in (0, 1]", reason="invalid_params", code=-32602)
-            move = DanceQueueMove(name, bpm=60.0 / period, beats=beats, amplitude=amplitude, antennas=False)
+                raise JsonRpcError(
+                    "dance amplitude must be in (0, 1]", reason="invalid_params", code=-32602
+                )
+            move = DanceQueueMove(
+                name, bpm=60.0 / period, beats=beats, amplitude=amplitude, antennas=False
+            )
             move.ends_on_release = True
             moves.append(move)
         dance = GridDanceMove(moves, grid_at=grid_at, period_s=period)
         if dance.duration > DANCE_MAX_S:
-            raise JsonRpcError(f"a dance is at most {DANCE_MAX_S:.0f}s", reason="invalid_params", code=-32602)
+            raise JsonRpcError(
+                f"a dance is at most {DANCE_MAX_S:.0f}s", reason="invalid_params", code=-32602
+            )
         self._dance_number += 1
         number = self._dance_number
         await asyncio.to_thread(self._wobbling, False)
@@ -617,12 +614,13 @@ class LocalStream:
             name="dance-wobble",
             daemon=True,
         )
-        self._dance_waiter = waiter
         waiter.start()
         logger.info("Dance: %d moves at %.1f bpm over %.1fs", len(moves), bpm, seconds)
         return {"queued": len(moves), "seconds": seconds}
 
-    def _wobble_after_dance(self, manager: Any, done: threading.Event, number: int, wait_s: float) -> None:
+    def _wobble_after_dance(
+        self, manager: Any, done: threading.Event, number: int, wait_s: float
+    ) -> None:
         """Turn wobbling back on once the dance's last move has played or was dropped.
 
         Not after a later dance began (it owns the wobbler), nor once the movement manager
@@ -664,18 +662,15 @@ class LocalStream:
         self._session_gate_changed.clear()
         try:
             await asyncio.wait_for(self._session_gate_changed.wait(), timeout=delay)
-        except asyncio.TimeoutError:
+        except TimeoutError:
             pass
 
     async def _await_session_wanted(self) -> None:
         """Park the startup loop while the realtime session is closed on request."""
         if self._session_wanted.is_set():
             return
-        self._set_backend_connection_state("session_closed")
         self._session_parked.set()
-        logger.info(
-            "Realtime session closed on request; waiting for conversation.session."
-        )
+        logger.info("Realtime session closed on request; waiting for conversation.session.")
         try:
             while not self._stop_event.is_set() and not self._session_wanted.is_set():
                 try:
@@ -683,7 +678,7 @@ class LocalStream:
                         self._session_wanted.wait(),
                         timeout=self._parked_wake_seconds,
                     )
-                except asyncio.TimeoutError:
+                except TimeoutError:
                     pass
         finally:
             self._session_parked.clear()
@@ -721,9 +716,7 @@ class LocalStream:
             # A session opening on the live connection (10-29): its instructions go again at the
             # next reply's end, on the handler's own loop, so the memory block carries what was
             # said since it connected. Only the wish is marked here (this may be the RPC thread).
-            want = getattr(
-                self.handler, "want_instructions", None
-            )  # every ConversationHandler
+            want = getattr(self.handler, "want_instructions", None)  # every ConversationHandler
             if want is not None:
                 want("a session opened on a live connection")
             return
@@ -944,41 +937,11 @@ class LocalStream:
             if dropped:
                 logger.info("Dropped %d queued response(s) on session close.", dropped)
 
-    @staticmethod
-    def _format_backend_error(error: BaseException | str) -> str:
-        """Return a compact user-facing backend error string."""
-        if isinstance(error, str):
-            return error
-        message = str(error).strip()
-        if message:
-            return f"{type(error).__name__}: {message}"
-        return type(error).__name__
-
-    def _set_backend_connection_state(
-        self, state: str, error: BaseException | str | None = None
-    ) -> None:
-        """Update backend connection status exposed through the settings UI."""
-        self._backend_connection_state = state
-        if error is not None:
-            self._backend_error = self._format_backend_error(error)
-        elif state != "disconnected":
-            self._backend_error = None
-
     def _backend_connection_status(self) -> dict[str, object]:
-        """Return the backend connection state exposed in the settings API."""
-        connected = self._backend_connected()
-        wanted = self._session_wanted.is_set()
-        if connected:
-            state = "connected"
-        elif not wanted:
-            state = "session_closed"
-        else:
-            state = self._backend_connection_state
+        """Return whether the backend is connected and whether a session is wanted."""
         return {
-            "backend_connected": connected,
-            "backend_connection_state": state,
-            "backend_error": None if connected else self._backend_error,
-            "session_wanted": wanted,
+            "backend_connected": self._backend_connected(),
+            "session_wanted": self._session_wanted.is_set(),
         }
 
     def _start_media_if_wanted(self) -> None:
@@ -1005,7 +968,7 @@ class LocalStream:
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval_s)
                 return
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
             audio = getattr(getattr(self._robot, "media", None), "audio", None)
             pipeline = getattr(audio, "_pipeline", None)
@@ -1032,7 +995,7 @@ class LocalStream:
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval_s)
                 return
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
             audio = getattr(getattr(self._robot, "media", None), "audio", None)
             tick += 1
@@ -1051,9 +1014,7 @@ class LocalStream:
         except Exception:
             logger.warning("Could not wrap the SDK's play_sound", exc_info=True)
         try:
-            found = playback_health.current_speaker_sink(
-                audio, self._speaker_sink_cache
-            )
+            found = playback_health.current_speaker_sink(audio, self._speaker_sink_cache)
         except Exception:
             logger.warning("Speaker sink lookup failed", exc_info=True)
             return
@@ -1073,11 +1034,7 @@ class LocalStream:
                 logger.info(
                     "Reply not heard (%d in a row%s): %s",
                     self._replies.unheard_in_a_row,
-                    (
-                        ""
-                        if self._replies.armed
-                        else "; not counted until a reply is heard"
-                    ),
+                    ("" if self._replies.armed else "; not counted until a reply is heard"),
                     verdict.cause,
                 )
             elif verdict.action == "rebuild":
@@ -1094,9 +1051,7 @@ class LocalStream:
                 )
                 self._mark_reply_heard()
             elif verdict.action == "heard_late":
-                logger.warning(
-                    "Reply heard late: %s (logged only, no rebuild)", verdict.cause
-                )
+                logger.warning("Reply heard late: %s (logged only, no rebuild)", verdict.cause)
             else:
                 logger.debug("Reply %s: %s", verdict.action, verdict.cause)
 
@@ -1132,11 +1087,10 @@ class LocalStream:
         async def _rpc_say(params: dict[str, object]) -> dict[str, object]:
             text = str(params.get("text", "")).strip()
             if not text:
-                raise JsonRpcError(
-                    "say requires 'text'", reason="invalid_params", code=-32602
-                )
+                raise JsonRpcError("say requires 'text'", reason="invalid_params", code=-32602)
             if not self.handler._is_connected():
                 raise JsonRpcError("no active session", reason="not_running")
+
             async def _say() -> None:
                 self.clear_audio_queue()  # barge in if mid-utterance
                 await self.handler.say(text)
@@ -1153,15 +1107,11 @@ class LocalStream:
             # A field the call leaves out keeps its stored value.
             kept_rate, kept_depth, kept_pitch = manager.breathing_feel
             rate = clamp(
-                _finite_float(
-                    params.get("rate_scale", kept_rate), "rate_scale must be numeric"
-                ),
+                _finite_float(params.get("rate_scale", kept_rate), "rate_scale must be numeric"),
                 *BREATHING_SCALE_RANGE,
             )
             depth = clamp(
-                _finite_float(
-                    params.get("depth_scale", kept_depth), "depth_scale must be numeric"
-                ),
+                _finite_float(params.get("depth_scale", kept_depth), "depth_scale must be numeric"),
                 *BREATHING_SCALE_RANGE,
             )
             pitch = clamp(
@@ -1180,11 +1130,10 @@ class LocalStream:
             # Type to Reachy (the companion, 2026-10-08): text as if spoken.
             text = str(params.get("text", "")).strip()
             if not text:
-                raise JsonRpcError(
-                    "type requires 'text'", reason="invalid_params", code=-32602
-                )
+                raise JsonRpcError("type requires 'text'", reason="invalid_params", code=-32602)
             if not self.handler._is_connected():
                 raise JsonRpcError("no active session", reason="not_running")
+
             async def _type() -> None:
                 self.clear_audio_queue()  # as speaking over him would
                 await self.handler.type_text(text)
@@ -1221,9 +1170,7 @@ class LocalStream:
                     # stops buffering while muted, but does not itself
                     # discard whatever was already there.
                     await self._call_on_handler_loop(self._clear_preroll)
-                logger.info(
-                    "Microphone %s via /rpc", "muted" if self._mic_muted else "unmuted"
-                )
+                logger.info("Microphone %s via /rpc", "muted" if self._mic_muted else "unmuted")
                 if self._mic_muted and not was_muted:
                     await self._end_user_turn()
             return {"muted": self._mic_muted}
@@ -1256,7 +1203,9 @@ class LocalStream:
             # The companion's note id (W4, 11-14), used as the item's id so the wire log can be
             # joined to its record of the note; one that is not short and plain is not used.
             raw_id = params.get("id")
-            ids = {"item_id": raw_id} if isinstance(raw_id, str) and NOTE_ID.fullmatch(raw_id) else {}
+            ids = (
+                {"item_id": raw_id} if isinstance(raw_id, str) and NOTE_ID.fullmatch(raw_id) else {}
+            )
 
             async def _add_note() -> bool:
                 if respond:
@@ -1376,9 +1325,7 @@ class LocalStream:
                     if wanted:
                         media.start_recording()
                         media.start_playing()
-                        self._speaker_started_at = (
-                            self._now()
-                        )  # a new stream: no idle refresh due
+                        self._speaker_started_at = self._now()  # a new stream: no idle refresh due
                     else:
                         media.stop_recording()
                         media.stop_playing()
@@ -1392,14 +1339,12 @@ class LocalStream:
                         else:
                             self._clear_preroll()
                     self._capture_on = wanted
-                    logger.info(
-                        "Audio capture %s via /rpc", "started" if wanted else "stopped"
-                    )
+                    logger.info("Audio capture %s via /rpc", "started" if wanted else "stopped")
             return {"on": self._capture_on}
 
         @rpc.method("conversation.pose")  # type: ignore[untyped-decorator]
         def _rpc_pose(params: dict[str, object]) -> dict[str, object]:
-            """Hold the body in a target pose until released, or report the current state.
+            """Hold the body in a target pose until released.
 
             Holding queues an infinite move as the movement manager's current
             move, which blocks its own idle breathing: moves.py's
@@ -1430,16 +1375,6 @@ class LocalStream:
                 manager.turn_idle_body(turn_yaw, turn_seconds)
                 return {"holding": False, "body_yaw": turn_yaw}
 
-            if not params:
-                # The companion (2026-10-19): what holds breathing off, readable without a
-                # debugger (listening stuck on stopped every idle body turn for 20 min).
-                status = manager.get_status()
-                return {
-                    "holding": manager.is_holding(),
-                    "listening": bool(status["is_listening"]),
-                    "breathing": bool(status["breathing_active"]),
-                }
-
             antennas_raw = params.get("antennas")
             if not isinstance(antennas_raw, (list, tuple)) or len(antennas_raw) != 2:
                 raise JsonRpcError(
@@ -1467,18 +1402,14 @@ class LocalStream:
             pitch = _finite_float(head_pose_params.get("pitch", 0.0), head_pose_error)
             yaw = _finite_float(head_pose_params.get("yaw", 0.0), head_pose_error)
 
-            duration = _finite_float(
-                params.get("duration", 1.0), "pose duration must be numeric"
-            )
+            duration = _finite_float(params.get("duration", 1.0), "pose duration must be numeric")
             if duration <= 0:
                 raise JsonRpcError(
                     "pose duration must be > 0", reason="invalid_params", code=-32602
                 )
 
             body_yaw = _held_body_yaw(params["body_yaw"]) if "body_yaw" in params else None
-            target_head_pose = create_head_pose(
-                x, y, z, roll, pitch, yaw, degrees=False
-            )
+            target_head_pose = create_head_pose(x, y, z, roll, pitch, yaw, degrees=False)
             # the companion's gaze in conversation (11-02): never over an emotion or a cue
             only_over_a_hold = params.get("only_over_a_hold") is True
             manager.hold_pose(
@@ -1502,9 +1433,7 @@ class LocalStream:
             the speech pipeline.
             """
             media = self._robot.media
-            if params.get(
-                "stop"
-            ):  # off the loop: the stop waits for the playbin's NULL
+            if params.get("stop"):  # off the loop: the stop waits for the playbin's NULL
                 await asyncio.to_thread(playback_health.stop_sound)
                 return {"playing": False}
             path = params.get("file")
@@ -1546,10 +1475,7 @@ class LocalStream:
                         code=-32602,
                     )
                 antennas_raw = item.get("antennas")
-                if (
-                    not isinstance(antennas_raw, (list, tuple))
-                    or len(antennas_raw) != 2
-                ):
+                if not isinstance(antennas_raw, (list, tuple)) or len(antennas_raw) != 2:
                     raise JsonRpcError(
                         "micro frames need 'antennas' as [right, left]",
                         reason="invalid_params",
@@ -1611,9 +1537,7 @@ class LocalStream:
             # (the companion's review, 2026-10-06).
             library = await asyncio.to_thread(play_emotion.emotions_library)
             if not isinstance(name, str) or name not in library.list_moves():
-                raise JsonRpcError(
-                    f"unknown cue {name!r}", reason="unknown_cue", code=-32602
-                )
+                raise JsonRpcError(f"unknown cue {name!r}", reason="unknown_cue", code=-32602)
             move = play_emotion.EmotionQueueMove(name, library)
             manager.queue_move(move)
             # its length, so the companion counts it as his own motion, not a touch
@@ -1629,7 +1553,6 @@ class LocalStream:
             hold, or {release: true}, ends the dance (moves.py's release_hold).
             """
             return await self._queue_dance(params)
-
 
         rpc.mount(settings_app)
         self._rpc = rpc
@@ -1689,10 +1612,7 @@ class LocalStream:
             while self._preroll:
                 frame = self._preroll.popleft()
                 timestamp = self._preroll_times.popleft()
-                if (
-                    anchor - timestamp > PREROLL_SECONDS
-                    or now - timestamp > PREROLL_BUFFER_SECONDS
-                ):
+                if anchor - timestamp > PREROLL_SECONDS or now - timestamp > PREROLL_BUFFER_SECONDS:
                     continue
                 try:
                     await self.handler.receive(frame)
@@ -1727,20 +1647,15 @@ class LocalStream:
             if self._stop_event.is_set():
                 return
             if not has_hf_realtime_target():
-                self._set_backend_connection_state(
-                    "waiting_for_config", f"{HF_REALTIME_WS_URL_ENV} is not configured."
-                )
                 await self._sleep_until_gate_changes(0.5)
                 continue
 
-            self._set_backend_connection_state("connecting")
             preroll_watch = asyncio.ensure_future(self._settle_preroll_on_connect())
             try:
                 await self.handler.start_up()
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                self._set_backend_connection_state("disconnected", e)
                 logger.warning(
                     "Backend failed to start: %s. retrying in %.1f seconds.",
                     e,
@@ -1750,7 +1665,6 @@ class LocalStream:
             else:
                 if self._stop_event.is_set():
                     return
-                self._set_backend_connection_state("disconnected")
                 logger.info(
                     "Backend session ended. retrying in %.1f seconds.",
                     self._backend_retry_delay,
@@ -1797,9 +1711,6 @@ class LocalStream:
         self._init_settings_ui_if_needed()
 
         if not has_hf_realtime_target():
-            self._set_backend_connection_state(
-                "waiting_for_config", f"{HF_REALTIME_WS_URL_ENV} is not configured."
-            )
             logger.error(
                 "%s not found. Set it in the app .env before starting the Hugging Face backend.",
                 HF_REALTIME_WS_URL_ENV,
@@ -1820,16 +1731,12 @@ class LocalStream:
             self._tasks = [handler_task]
             await asyncio.gather(
                 asyncio.sleep(1),  # give the pipelines time to start
-                asyncio.to_thread(
-                    apply_audio_startup_config, self._robot, logger=logger
-                ),
+                asyncio.to_thread(apply_audio_startup_config, self._robot, logger=logger),
             )
             self._tasks += [
                 asyncio.create_task(self.record_loop(), name="stream-record-loop"),
                 asyncio.create_task(self.play_loop(), name="stream-play-loop"),
-                asyncio.create_task(
-                    self.playback_watchdog_loop(), name="playback-watchdog"
-                ),
+                asyncio.create_task(self.playback_watchdog_loop(), name="playback-watchdog"),
                 asyncio.create_task(self.playback_guard_loop(), name="playback-guard"),
                 asyncio.create_task(self.send_watch_loop(), name="send-watch"),
             ]
@@ -1915,9 +1822,7 @@ class LocalStream:
             rms = 0.0
         self._last_frame_at = now
         self._recent_frames.append((now, rms))
-        while (
-            self._recent_frames and now - self._recent_frames[0][0] > _HEALTH_WINDOW_S
-        ):
+        while self._recent_frames and now - self._recent_frames[0][0] > _HEALTH_WINDOW_S:
             self._recent_frames.popleft()
         return level
 
@@ -1948,9 +1853,7 @@ class LocalStream:
                         requested = element.get_property("device")
                         current = element.get_property("current-device")
             except Exception:
-                logger.debug(
-                    "audio_health: could not read the capture element", exc_info=True
-                )
+                logger.debug("audio_health: could not read the capture element", exc_info=True)
         return {
             "capture": self._capture_on,
             "muted": self._mic_muted,
@@ -1990,9 +1893,7 @@ class LocalStream:
                 _flush_appsrc(appsrc)
             elif hasattr(audio, "clear_player") and callable(audio.clear_player):
                 audio.clear_player()
-            elif hasattr(audio, "clear_output_buffer") and callable(
-                audio.clear_output_buffer
-            ):
+            elif hasattr(audio, "clear_output_buffer") and callable(audio.clear_output_buffer):
                 # Older SDK without clear_player(); best-effort.
                 audio.clear_output_buffer()
         # Drain the handler's pending output in place — do NOT replace the
@@ -2114,9 +2015,7 @@ class LocalStream:
                 waited,
             )
             if self._rpc is not None:
-                self._rpc.broadcast_threadsafe(
-                    "conversation.backend_send", {"stalled": False}
-                )
+                self._rpc.broadcast_threadsafe("conversation.backend_send", {"stalled": False})
 
     async def send_watch_loop(self, interval_s: float = 1.0) -> None:
         """Each second, tell the companion while a frame's backend send has not returned.
@@ -2128,7 +2027,7 @@ class LocalStream:
             try:
                 await asyncio.wait_for(self._stop_event.wait(), timeout=interval_s)
                 return
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 pass
             since = self._send_since
             if since is None:
@@ -2167,9 +2066,7 @@ class LocalStream:
         def done(f: "asyncio.Future[Any]") -> None:
             self._background.discard(f)
             if not f.cancelled() and f.exception() is not None:
-                logger.warning(
-                    "%s failed", getattr(func, "__name__", func), exc_info=f.exception()
-                )
+                logger.warning("%s failed", getattr(func, "__name__", func), exc_info=f.exception())
 
         future.add_done_callback(done)
 
@@ -2179,7 +2076,7 @@ class LocalStream:
             handler = self.handler
             try:
                 handler_output = await asyncio.wait_for(handler.emit(), timeout=0.5)
-            except asyncio.TimeoutError:
+            except TimeoutError:
                 continue
 
             if isinstance(handler_output, AdditionalOutputs):

@@ -4,7 +4,6 @@ import pytest
 
 from reachy_mini_conversation_app import startup
 
-
 SETTINGS = [
     ("REACHY_MINI_SESSION_ON_START", "session_on_start", "closed"),
     ("REACHY_MINI_CAPTURE_ON_START", "capture_on_start", "off"),
@@ -13,14 +12,18 @@ SETTINGS = [
 
 
 @pytest.mark.parametrize("name, fn, off", SETTINGS)
-def test_unset_keeps_upstream(monkeypatch: pytest.MonkeyPatch, name: str, fn: str, off: str) -> None:
+def test_unset_keeps_upstream(
+    monkeypatch: pytest.MonkeyPatch, name: str, fn: str, off: str
+) -> None:
     """Upstream's behaviour when nothing is set."""
     monkeypatch.delenv(name, raising=False)
     assert getattr(startup, fn)() is True
 
 
 @pytest.mark.parametrize("name, fn, off", SETTINGS)
-def test_each_setting_turns_its_part_off(monkeypatch: pytest.MonkeyPatch, name: str, fn: str, off: str) -> None:
+def test_each_setting_turns_its_part_off(
+    monkeypatch: pytest.MonkeyPatch, name: str, fn: str, off: str
+) -> None:
     """The one word for each turns it off; case and spaces do not matter."""
     monkeypatch.setenv(name, f" {off.upper()} ")
     assert getattr(startup, fn)() is False

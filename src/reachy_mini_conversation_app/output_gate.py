@@ -15,11 +15,12 @@ kind, and a marked reply is never stored.
 """
 
 from __future__ import annotations
-import re
-import json
-from typing import Any, Final, Callable, Iterable
-from dataclasses import replace, dataclass
 
+import json
+import re
+from collections.abc import Callable, Iterable
+from dataclasses import dataclass, replace
+from typing import Any, Final
 
 # The audio cut (2026-10-16): a reply whose transcript is only stage directions
 # ("(stops talking)", "*sighs*"), tool-call markup leaked into text ("call:stay_quiet{}",
@@ -40,9 +41,7 @@ _UNDECIDED: Final[str] = "undecided"
 _STAGE: Final[str] = "stage direction"
 _CALL: Final[str] = "leaked tool call"
 _THINKING: Final[str] = "thinking"
-_TAG_WAIT: Final[str] = (
-    "finished tag"  # a finished tag ends the text so far: words may follow
-)
+_TAG_WAIT: Final[str] = "finished tag"  # a finished tag ends the text so far: words may follow
 _DIRECTION_MAX = 80  # characters inside a stage direction's brackets
 _UNDECIDED_MAX = 200  # past this much text, an unfinished shape is a reply
 _JSON_UNDECIDED_MAX = (
@@ -121,7 +120,8 @@ def _tag_tool(tag: str, tools: ToolNames | None) -> LeakTool | None:
 
 def _skip_ssml(text: str, i: int, tools: ToolNames | None) -> int:
     """Return the index past whitespace, stray ". ! , ;" and SSML-like tags that name no
-    tool: "<speak><stay_quiet/></speak>" is the tag alone (11-07, the review)."""
+    tool: "<speak><stay_quiet/></speak>" is the tag alone (11-07, the review).
+    """
     while True:
         i = _skip(text, i)
         ssml = _SSML.match(text, i) or _plain_tag(text, i, tools)
@@ -133,7 +133,8 @@ def _skip_ssml(text: str, i: int, tools: ToolNames | None) -> int:
 def _plain_tag(text: str, i: int, tools: ToolNames | None) -> re.Match[str] | None:
     """A tag at text[i] that names no tool and is no shape of its own, which wraps a call's
     markup (11-11: "<p> <interact> <call .../>"): "<p>", "</interact>", not "<think>" or
-    <call name="express"/>."""
+    <call name="express"/>.
+    """
     tag = _PLAIN_TAG.match(text, i)
     if not tag or _angle_at(text, i) is not None or _attr_tool(tag.group(), tools):
         return None
@@ -149,7 +150,8 @@ def _wrapped_calls(
     text: str, i: int, final: bool, tools: ToolNames | None
 ) -> tuple[str, int] | None:
     """Match delimiters at text[i] whose inside is only call shapes: (kind, end), undecided
-    while a call inside is still open, or None (words, or nothing yet)."""
+    while a call inside is still open, or None (words, or nothing yet).
+    """
     if tools is None or text.startswith("```", i):
         return None
     delim = next((d for d in _WRAP_DELIMS if text.startswith(d, i)), None)
@@ -257,11 +259,7 @@ def _calls(value: Any) -> list[dict[str, object]]:
     call's first; inside {"tool_calls": ...} a call with no arguments has null ones.
     """
     wrapped = isinstance(value, dict) and set(value) == {"tool_calls"}
-    items = (
-        value["tool_calls"]
-        if wrapped
-        else value if isinstance(value, list) else [value]
-    )
+    items = value["tool_calls"] if wrapped else value if isinstance(value, list) else [value]
     if not isinstance(items, list):
         return []
     calls: list[dict[str, object]] = []
@@ -349,7 +347,8 @@ def _tag_call_at(text: str, i: int, final: bool = False) -> tuple[str, int] | No
     A call whose arguments closed but whose tag never did ("<call:idle_do_nothing{reason:...}",
     2026-10-20) ends at its arguments: once words follow them, or at the end of the reply
     (`final`). Only "/>" or ">" right after the arguments close the tag, so a later ">" in
-    the spoken words is never taken for it (the review)."""
+    the spoken words is never taken for it (the review).
+    """
     opener = _TAG_CALL.match(text, i)
     if not opener:
         return None
@@ -362,9 +361,7 @@ def _tag_call_at(text: str, i: int, final: bool = False) -> tuple[str, int] | No
     if braced:
         after = text[j:].lstrip()
         if after.startswith(("/>", ">")):
-            return _CALL, j + (len(text) - j - len(after)) + (
-                2 if after[0] == "/" else 1
-            )
+            return _CALL, j + (len(text) - j - len(after)) + (2 if after[0] == "/" else 1)
         if after in ("", "/"):
             return (_CALL, j) if final else (_UNDECIDED, -1)
         return _CALL, j
@@ -417,7 +414,8 @@ def _attr_call_at(
     """Match a tag naming a tool in an attribute at text[i], to its "/>" or its closing tag.
 
     An open one is a call only when markup or arguments follow it, and waits while nothing
-    has; at the reply's end it is the tag alone."""
+    has; at the reply's end it is the tag alone.
+    """
     tag = _ATTR_TAG.match(text, i)
     if not tag or _SSML.match(text, i) or _attr_tool(tag.group(), tools) is None:
         return None  # <voice name="music"> is SSML
@@ -443,7 +441,8 @@ def _has_args(text: str, i: int) -> bool:
 
 def _named_call(name: str, tools: ToolNames | None) -> bool:
     """A bare name{...} is a call when the name has an underscore or is a registered tool:
-    "x{1}" in a reply is not (the review)."""
+    "x{1}" in a reply is not (the review).
+    """
     return "_" in name or (tools is not None and tools.find(_normal(name)) is not None)
 
 
@@ -548,11 +547,7 @@ def _shape_at(
         if close_at == -1:
             return _UNDECIDED, -1, None
         inner = text[i + 1 : close_at]
-        if (
-            inner.strip()
-            and len(inner) <= _DIRECTION_MAX
-            and not set(inner) & set("()[]*{}")
-        ):
+        if inner.strip() and len(inner) <= _DIRECTION_MAX and not set(inner) & set("()[]*{}"):
             return _STAGE, close_at + 1, None
     return None
 
@@ -598,12 +593,10 @@ def spoken_artifact(text: str, final: bool = False) -> str | None:
 # SSML-like markup the model writes around words (11-03 19:31: "<speak>I'd love to!</speak>",
 # copied reply to reply). The backend's voice reads it aloud, so it cannot be cut from audio
 # already spoken: it is counted, kept out of the stored transcript, and the model told once.
-_SSML = (
-    re.compile(  # a tag as written: no space after "<", attributes only as name="value"
-        r"</?(?:speak|prosody|break|emphasis|say-as|voice|phoneme|sub|audio|lang|mark)"
-        r"""(?:\s+[\w:-]+\s*=\s*(?:"[^"<>]{0,200}"|'[^'<>]{0,200}'))*\s*/?>""",
-        re.IGNORECASE,
-    )
+_SSML = re.compile(  # a tag as written: no space after "<", attributes only as name="value"
+    r"</?(?:speak|prosody|break|emphasis|say-as|voice|phoneme|sub|audio|lang|mark)"
+    r"""(?:\s+[\w:-]+\s*=\s*(?:"[^"<>]{0,200}"|'[^'<>]{0,200}'))*\s*/?>""",
+    re.IGNORECASE,
 )
 
 
@@ -634,11 +627,12 @@ def without_calls(text: str, tools: ToolNames | None = None) -> str:
     kept = "".join(out)
     if kept != text:  # a reply a call leaked from keeps no wrapper of it: "<p> <interact>"
         kept = _PLAIN_TAG.sub(
-            lambda m: m.group() if _tag_tool(m.group(), tools) or _attr_tool(m.group(), tools) else "",
+            lambda m: (
+                m.group() if _tag_tool(m.group(), tools) or _attr_tool(m.group(), tools) else ""
+            ),
             kept,
         )
     return re.sub(r"\s{2,}", " ", kept).strip()
-
 
 
 _TAG_START = re.compile(r"<[A-Za-z_|/]")  # "a < b" is a comparison
@@ -669,9 +663,12 @@ def ends_in_open_call(text: str, tools: ToolNames | None = None) -> bool:
                     pass
                 elif text[i] == "<" and not _TAG_START.match(text, i):
                     pass  # "I <3 you", "a < b": no tag starts there (the review of 99feb02)
-                elif rest[:1] == "`" and not rest.startswith("```"):
-                    pass
-                elif rest[:1] == "c" and "call:".startswith(rest):
+                elif (
+                    rest[:1] == "`"
+                    and not rest.startswith("```")
+                    or rest[:1] == "c"
+                    and "call:".startswith(rest)
+                ):
                     pass
                 elif (py := _PY_CALL.match(text, i)) and _words_in_brackets(text[py.end() + 1 :]):
                     pass  # "dance(s" is a word, as `_shape_at` judges a closed one
@@ -682,6 +679,7 @@ def ends_in_open_call(text: str, tools: ToolNames | None = None) -> bool:
                 continue
         i += 1
     return False
+
 
 # --- the gate ------------------------------------------------------------------------
 
@@ -776,7 +774,8 @@ class ToolNames:
         "expr" -> "express": a one-word name was released before its "{", 2026-10-20 22:59).
 
         Under _MIN_WAIT characters it never waits: "I" starts 133 of 659 replies in 10
-        days and would wait for idle_do_nothing (the replay, 2026-10-17)."""
+        days and would wait for idle_do_nothing (the replay, 2026-10-17).
+        """
         if len(normal) < _MIN_WAIT:
             return False
         return any(form != normal and form.startswith(normal) for form in self._forms)
@@ -820,7 +819,8 @@ def _ends_in_tool_tag(text: str, tools: ToolNames) -> bool:
     """Whether the text ends in a tool's bare tag, finished or still open ("<stay_qu").
 
     A finished one is judged on the whole reply, as words may follow it (the review), so
-    its audio waits the spoken-name hold."""
+    its audio waits the spoken-name hold.
+    """
     tail = text.rstrip(" \t\r\n.!,;")
     i = tail.rfind("<")
     while i != -1 and _SSML.fullmatch(tail, i) and _tag_tool(tail[i:], tools) is None:
@@ -981,7 +981,8 @@ def _object_args(body: str) -> dict[str, Any]:
 
 def _attr_express(text: str) -> dict[str, Any] | None:
     """The arguments of a tag naming express in an attribute (11-11 21:13): an args object,
-    else its other attributes."""
+    else its other attributes.
+    """
     for tag in _ATTR_TAG.finditer(text):
         attrs = [(k.lower(), d or q) for k, d, q in _ATTR.findall(tag.group(2))]
         if not any(k in _NAME_KEYS and v.strip().lower() == "express" for k, v in attrs):
@@ -995,7 +996,8 @@ def _attr_express(text: str) -> dict[str, Any] | None:
 
 def leaked_express(text: str) -> dict[str, Any] | None:
     """The arguments of the first express call written in `text` as a Python call, Gemma's
-    call markup or a tag naming it, as literals; None without one. Pure."""
+    call markup or a tag naming it, as literals; None without one. Pure.
+    """
     import ast
 
     m = _PY_EXPRESS.search(text)

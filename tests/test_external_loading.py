@@ -1,10 +1,10 @@
-import sys
-import json
 import importlib
+import json
+import sys
 import threading
-from types import ModuleType
-from pathlib import Path
 from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+from types import ModuleType
 
 import pytest
 
@@ -26,7 +26,9 @@ def _reload_core_tools() -> ModuleType:
     return core_tools_mod
 
 
-def test_external_profile_can_use_builtin_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_external_profile_can_use_builtin_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """External profile defaults can reference shared application tools."""
     profile_name = "ext_profile_test"
     external_profiles_root = tmp_path / "external_profiles"
@@ -127,7 +129,9 @@ def test_external_tools_can_be_loaded_without_external_profile(
     )
 
     monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "default")
-    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY)
+    monkeypatch.setattr(
+        config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY
+    )
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", external_tools_root)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", True)
     monkeypatch.setitem(sys.modules, "json", json)
@@ -139,7 +143,9 @@ def test_external_tools_can_be_loaded_without_external_profile(
     assert "reachy_mini_conversation_app._external_tools.json" in sys.modules
 
 
-def test_external_tools_fail_on_duplicate_tool_names(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_external_tools_fail_on_duplicate_tool_names(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Loading must fail if multiple tools declare the same Tool.name."""
     external_tools_root = tmp_path / "external_tools"
     external_tools_root.mkdir(parents=True)
@@ -163,7 +169,9 @@ def test_external_tools_fail_on_duplicate_tool_names(tmp_path: Path, monkeypatch
     (external_tools_root / "ext_dup_b.py").write_text(duplicate_tool_source, encoding="utf-8")
 
     monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "default")
-    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY)
+    monkeypatch.setattr(
+        config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY
+    )
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", external_tools_root)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", True)
 
@@ -176,7 +184,9 @@ def test_builtin_profile_can_load_shared_emotion_tool(
 ) -> None:
     """A built-in profile can enable the shared emotion tool from its profile document."""
     monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "default")
-    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY)
+    monkeypatch.setattr(
+        config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY
+    )
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
 
@@ -185,10 +195,14 @@ def test_builtin_profile_can_load_shared_emotion_tool(
     assert "play_emotion" in core_tools_mod.ALL_TOOLS
 
 
-def test_tool_registry_reloads_when_profile_changes(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_tool_registry_reloads_when_profile_changes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Runtime profile changes should refresh enabled tools without restarting Python."""
     monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "default")
-    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY)
+    monkeypatch.setattr(
+        config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY
+    )
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
 
@@ -215,7 +229,9 @@ def test_forced_tool_registry_reload_does_not_duplicate_shared_tool(
 ) -> None:
     """Reloading the registry should not duplicate an already imported shared tool."""
     monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "default")
-    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY)
+    monkeypatch.setattr(
+        config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY
+    )
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
 
@@ -231,7 +247,9 @@ def test_tool_registry_reads_wait_for_forced_reload(
 ) -> None:
     """Spec readers should observe one complete registry generation during reload."""
     monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "default")
-    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY)
+    monkeypatch.setattr(
+        config_mod.config, "PROFILES_DIRECTORY", config_mod.DEFAULT_PROFILES_DIRECTORY
+    )
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
     core_tools_mod = _reload_core_tools()
@@ -274,17 +292,23 @@ def test_tool_registry_reads_wait_for_forced_reload(
     assert spec_names == set(core_tools_mod.get_tools())
 
 
-def test_excluded_tools_never_reach_the_registry(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_excluded_tools_never_reach_the_registry(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """REACHY_MINI_EXCLUDED_TOOLS removes tools by name, system tools included (the companion, 2026-10-21)."""
     profile_name = "excluding_profile"
     external_profiles_root = tmp_path / "external_profiles"
-    write_profile(profile_name, external_profiles_root / profile_name, "hello", ["dance", "move_head"])
+    write_profile(
+        profile_name, external_profiles_root / profile_name, "hello", ["dance", "move_head"]
+    )
 
     monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", profile_name)
     monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", external_profiles_root)
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
-    monkeypatch.setattr(config_mod.config, "EXCLUDED_TOOLS", frozenset({"dance", "task_status", "task_cancel"}))
+    monkeypatch.setattr(
+        config_mod.config, "EXCLUDED_TOOLS", frozenset({"dance", "task_status", "task_cancel"})
+    )
 
     core_tools_mod = _reload_core_tools()
 
@@ -300,7 +324,9 @@ def test_excluded_tools_parse_from_a_comma_list(monkeypatch: pytest.MonkeyPatch)
     assert config_mod.excluded_tools() == frozenset()
 
 
-def test_the_time_tool_is_told_after_the_autoloaded_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_time_tool_is_told_after_the_autoloaded_tools(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """The time tool keeps the last place in the list, wherever the profile names it."""
     time_tool = "pollen_robotics_reachy_mini_time_tool__get_time"
     external_tools_root = tmp_path / "external_tools"
@@ -324,4 +350,8 @@ def test_the_time_tool_is_told_after_the_autoloaded_tools(tmp_path: Path, monkey
 
     core_tools_mod = _reload_core_tools()
 
-    assert [spec["name"] for spec in core_tools_mod.get_tool_specs()] == ["move_head", "ext_last", time_tool]
+    assert [spec["name"] for spec in core_tools_mod.get_tool_specs()] == [
+        "move_head",
+        "ext_last",
+        time_tool,
+    ]

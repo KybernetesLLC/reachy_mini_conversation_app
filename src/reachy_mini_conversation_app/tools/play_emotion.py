@@ -1,11 +1,11 @@
-import re
-import random
 import logging
+import random
+import re
 import unicodedata
-from typing import TYPE_CHECKING, Any, Dict, Callable, Awaitable
+from collections.abc import Awaitable, Callable
+from typing import TYPE_CHECKING, Any
 
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
-
 
 if TYPE_CHECKING:
     from reachy_mini.motion.recorded_move import RecordedMoves
@@ -15,6 +15,7 @@ logger = logging.getLogger(__name__)
 
 try:
     from reachy_mini.motion.recorded_move import RecordedMoves
+
     from reachy_mini_conversation_app.dance_emotion_moves import EmotionQueueMove
 
     EMOTION_AVAILABLE = True
@@ -184,7 +185,9 @@ _INTENT_TO_MOVES: dict[str, tuple[str, ...]] = {
     "dying": ("dying1",),
 }
 
-_ALLOWED_MOVE_NAMES: frozenset[str] = frozenset(_CURATED_DEFAULT_MOVES).union(*_INTENT_TO_MOVES.values())
+_ALLOWED_MOVE_NAMES: frozenset[str] = frozenset(_CURATED_DEFAULT_MOVES).union(
+    *_INTENT_TO_MOVES.values()
+)
 
 _KEYWORD_INTENTS: tuple[tuple[tuple[str, ...], str], ...] = (
     (("no", "sad"), "no_sad"),
@@ -242,7 +245,9 @@ def resolve_emotion_name(requested_emotion: object, available_emotions: list[str
 
 def random_curated_emotion(available_emotions: list[str]) -> str:
     """Choose a random emotion from the curated default pool when possible."""
-    curated_available = [emotion for emotion in _CURATED_DEFAULT_MOVES if emotion in available_emotions]
+    curated_available = [
+        emotion for emotion in _CURATED_DEFAULT_MOVES if emotion in available_emotions
+    ]
     if curated_available:
         return random.choice(curated_available)
     return random.choice(available_emotions)
@@ -271,7 +276,7 @@ class PlayEmotion(Tool):
     }
     _library: "RecordedMoves | None" = None
 
-    async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:
+    async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> dict[str, Any]:
         """Play a pre-recorded emotion."""
         if not EMOTION_AVAILABLE:
             return {"error": "Emotion system not available"}
@@ -290,7 +295,9 @@ class PlayEmotion(Tool):
 
             emotion_name = resolve_emotion_name(requested_emotion, emotion_names)
             if not emotion_name:
-                logger.info("play_emotion: %r did not resolve; using random curated", requested_emotion)
+                logger.info(
+                    "play_emotion: %r did not resolve; using random curated", requested_emotion
+                )
                 emotion_name = random_curated_emotion(emotion_names)
 
             movement_manager = deps.movement_manager

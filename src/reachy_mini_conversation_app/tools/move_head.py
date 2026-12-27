@@ -1,12 +1,12 @@
 import asyncio
 import logging
-from typing import Any, Dict, Tuple, Literal
+from typing import Any, Literal
 
 from reachy_mini.utils import create_head_pose
+
+from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
 from reachy_mini_conversation_app.moves import _turned
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
-from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
-
 
 logger = logging.getLogger(__name__)
 
@@ -34,7 +34,7 @@ class MoveHead(Tool):
     }
 
     # mapping: direction -> args for create_head_pose
-    DELTAS: Dict[str, Tuple[int, int, int, int, int, int]] = {
+    DELTAS: dict[str, tuple[int, int, int, int, int, int]] = {
         "left": (0, 0, 0, 0, 0, 40),
         "right": (0, 0, 0, 0, 0, -40),
         "up": (0, 0, 0, 0, -30, 0),
@@ -42,7 +42,7 @@ class MoveHead(Tool):
         "front": (0, 0, 0, 0, 0, 0),
     }
 
-    async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:
+    async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> dict[str, Any]:
         """Move head in a given direction."""
         direction_raw = kwargs.get("direction")
         if not isinstance(direction_raw, str):
@@ -79,10 +79,11 @@ class MoveHead(Tool):
             )
 
             done = movement_manager.queue_watched_move(goto_move)
-            movement_manager.set_moving_state(deps.motion_duration_s)
             # Look closer (11-09): return once the move has played or was dropped, so a picture
             # asked after it shows the new view; the deadline covers a queue that never plays.
-            played = await asyncio.to_thread(done.wait, deps.motion_duration_s + MOVE_WAIT_GRACE_SECONDS)
+            played = await asyncio.to_thread(
+                done.wait, deps.motion_duration_s + MOVE_WAIT_GRACE_SECONDS
+            )
             if not played:
                 logger.warning("move_head %s: the move did not play in time", direction)
             return {"status": f"looking {direction}"}
