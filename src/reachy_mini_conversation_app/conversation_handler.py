@@ -5,7 +5,6 @@ from reachy_companion.speech.speech_ports import (
     ConversationHandler,
     HandlerOutput,
     QueueItem,
-    drop_pending_responses,
 )
 
 __all__ = [
@@ -13,5 +12,4 @@ __all__ = [
     "ConversationHandler",
     "HandlerOutput",
     "QueueItem",
-    "drop_pending_responses",
 ]

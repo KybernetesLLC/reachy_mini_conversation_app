@@ -32,7 +32,6 @@ from reachy_mini_conversation_app.config import (
 )
 from reachy_mini_conversation_app.conversation_handler import (
     ConversationHandler,
-    drop_pending_responses,
 )
 from reachy_mini_conversation_app.moves import BODY_YAW_HIGH, BODY_YAW_LOW
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_float32, frame_rms
@@ -917,8 +916,8 @@ class LocalStream:
         """Drop the live realtime connection so start_up() returns.
 
         Also drops anything still queued for the response sender. The handler's
-        shutdown() drains output_queue but not pending_responses, and the sender
-        loop runs `while self.connection:` — so a close in the middle of a turn
+        shutdown() drains output_queue but not the reply queue, and the sender
+        runs while there is a connection — so a close in the middle of a turn
         leaves a response.create() sitting in the queue for the *next* session's
         sender to fire the moment it starts. The robot would speak unprompted
         after the microphone had been switched off and on again.
@@ -929,7 +928,7 @@ class LocalStream:
             raise
         except Exception as e:
             logger.debug("Handler shutdown ignored while closing the session: %s", e)
-        dropped = drop_pending_responses(self.handler.pending_responses)
+        dropped = self.handler.drop_waiting_replies()
         if dropped:
             logger.info("Dropped %d queued response(s) on session close.", dropped)
 

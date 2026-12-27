@@ -173,26 +173,28 @@ async def test_closing_and_opening_the_session_keeps_the_handler() -> None:
 
 
 @pytest.mark.asyncio
-async def test_closing_drops_responses_queued_for_the_next_session() -> None:
+async def test_closing_drops_responses_queued_for_the_next_session(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     """A close mid-turn must not leave a response.create() for the next session.
 
-    shutdown() drains output_queue and not pending_responses, and the sender loop
-    runs `while self.connection:`, so a queued item survives the close and the next
+    shutdown() drains output_queue and not the reply queue, and the sender
+    runs while there is a connection, so a queued item survives the close and the next
     session's sender fires it at once — the robot speaking unprompted after the
     microphone was switched off and on again.
     """
     stream = _gate_stream()
+    caplog.set_level(logging.INFO)
     stream.handler.shutdown = AsyncMock()
-    stream.handler.pending_responses = asyncio.Queue()
-    stream.handler.pending_responses.put_nowait({"response": {}})
-    stream.handler.pending_responses.put_nowait({"response": {}})
+    stream.handler.drop_waiting_replies = MagicMock(return_value=2)
     # No startup loop is running here; mark the gate parked directly (see the
     # identical comment in test_closing_and_opening_the_session_keeps_the_handler).
     stream._session_parked.set()
 
     await stream.close_session()
 
-    assert stream.handler.pending_responses.empty()
+    stream.handler.drop_waiting_replies.assert_called_once_with()
+    assert "Dropped 2 queued response(s) on session close." in caplog.text
 
 
 def test_status_payload_distinguishes_closed_on_purpose_from_broken() -> None:
@@ -923,11 +925,13 @@ class _FakeSessionHandler:
 
     def __init__(self) -> None:
         self.ports = speech_ports()
-        self.pending_responses: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self.connection: object | None = None
         self.received: list[tuple[int, Any]] = []
         self.started = asyncio.Event()
         self.stopped = asyncio.Event()
+
+    def drop_waiting_replies(self) -> int:
+        return 0
 
     async def start_up(self) -> None:
         self.connection = object()

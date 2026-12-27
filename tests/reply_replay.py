@@ -299,7 +299,7 @@ class Talk:
     async def close_session(self) -> None:
         """Close the session as the console does."""
         await self.handler.shutdown()
-        self.recording.add("dropped at close", drop_waiting_replies(self.handler))
+        self.recording.add("dropped at close", self.handler.drop_waiting_replies())
         await self.settle()
 
     async def lose_session(self) -> None:
@@ -435,11 +435,6 @@ def finished_response(
         usage=Fields(input_tokens=tokens, output_tokens=20, input_token_details=None),
         output=[Fields(id=f"said_{response}", type="message", content=parts)],
     )
-
-
-def drop_waiting_replies(handler: Any) -> int:
-    """Empty the handler's waiting requests, as the console does when it closes a session."""
-    return handler_module.drop_pending_responses(handler.pending_responses)
 
 
 def play(
