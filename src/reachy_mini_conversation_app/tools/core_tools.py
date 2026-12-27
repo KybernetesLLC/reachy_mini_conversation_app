@@ -12,7 +12,7 @@ from reachy_companion.speech.tool import (
 from reachy_companion.speech.tool_registry import ToolRegistry
 
 from reachy_mini_conversation_app.config import config
-from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME, read_profile
+from reachy_mini_conversation_app.profile_store import BASELINE_PROFILE_NAME, read_profile
 
 logger = logging.getLogger(__name__)
 
@@ -64,7 +64,7 @@ def _read_profile_tool_names(package_tool_names: Sequence[str]) -> list[str]:
     With AUTOLOAD_EXTERNAL_TOOLS, the tools of `package_tool_names` that the profile does not
     list follow the profile's.
     """
-    profile = config.REACHY_MINI_CUSTOM_PROFILE or DEFAULT_PROFILE_NAME
+    profile = config.REACHY_MINI_CUSTOM_PROFILE or BASELINE_PROFILE_NAME
     logger.info("Loading tools for profile: %s", profile)
     try:
         tool_names = list(read_profile(profile).default_tools)
