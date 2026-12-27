@@ -176,7 +176,7 @@ reachy-mini-conversation-app --no-camera
 
 ## LLM tools exposed to the assistant
 
-The default profile exposes these tools. Change a profile's tools in its `default_tools` in `profile.md`. A `profile_toolsets.json` override for the profile, when present, still wins over `default_tools`.
+The default profile exposes these tools. Change a profile's tools in its `default_tools` in `profile.md`.
 Every bundled profile enables `head_tracking` by default; a profile can still leave it out of its `default_tools`.
 
 | Tool | Action | Dependencies |
@@ -259,9 +259,8 @@ external_content/
 ├── external_profiles/
 │   └── my_profile/
 │       └── profile.md
-├── external_tools/
-│   └── my_custom_tool.py
-└── profile_toolsets.json
+└── external_tools/
+    └── my_custom_tool.py
 ```
 
 Environment variables:

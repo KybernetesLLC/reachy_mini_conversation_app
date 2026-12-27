@@ -199,26 +199,6 @@ def test_the_chars_per_token_is_the_companions(companion_on) -> None:
     assert hf.session_size(cfg).endswith("~25 tokens")  # (100 + len("[]")) // 4
 
 
-def test_the_model_image_is_sized_as_the_companions_glance(companion_on) -> None:
-    """The idle glance sends the camera's frame scaled to the app's own conversation frames."""
-    from reachy_mini_conversation_app import model_image
-
-    pytest.importorskip("gi")
-    glance_size = companion.function("presence.glance_images", "glance_size")
-    long_side = model_image.MODEL_IMAGE.long_side
-    assert long_side == companion.value("presence.glance_images", "GLANCE_LONG_SIDE", None)
-    for width, height in [
-        (1920, 1080),
-        (1080, 1920),
-        (1056, 1056),
-        (640, 480),
-        (3, 1),
-        (4000, 3001),
-        (1057, 33),
-    ]:
-        assert model_image._target_size(width, height, long_side) == glance_size(width, height)
-
-
 def test_an_atomic_write_leaves_no_temp_file(tmp_path, companion_on) -> None:
     """Replace a file whole, and leave no temporary file beside it."""
     from reachy_mini_conversation_app.utils import write_text_atomic

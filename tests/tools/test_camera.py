@@ -9,6 +9,7 @@ from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
+from reachy_companion.speech.tool_calls import FACT_KEYS
 
 from reachy_mini_conversation_app import model_image
 from reachy_mini_conversation_app.tools import camera as camera_mod
@@ -327,7 +328,7 @@ def test_jpeg_size_reads_the_frame_header() -> None:
 
 def test_the_frame_id_and_pose_reach_the_sight_note() -> None:
     """The companion keeps the picture once, at the grab: the Frame id tells its sight handler so."""
-    assert "frame_id" in camera_mod.FACT_KEYS and "pose" in camera_mod.FACT_KEYS
+    assert "frame_id" in FACT_KEYS and "pose" in FACT_KEYS
 
 
 def test_the_turn_end_cancels_the_tools_grabs(monkeypatch) -> None:

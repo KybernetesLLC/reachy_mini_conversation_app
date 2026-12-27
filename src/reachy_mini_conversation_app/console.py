@@ -351,7 +351,7 @@ class LocalStream:
     def _install_handler(self, handler: ConversationHandler) -> None:
         """Set the active handler and wire LocalStream-owned helpers into it."""
         self.handler = handler
-        self.handler._clear_queue = self.clear_audio_queue
+        self.handler.clear_queue = self.clear_audio_queue
         self._attach_observers_to_handler()
 
     def _attach_observers_to_handler(self) -> None:
@@ -837,8 +837,6 @@ class LocalStream:
         glance at a session's open, judged against the first reply (the cold-open
         brief, 2026-10-17).
         """
-        from reachy_mini_conversation_app.tools import camera as camera_tool
-
         if not self._backend_connected():
             return {"glanced": False, "reason": "no session"}
         deps = getattr(self.handler, "deps", None)
@@ -852,7 +850,7 @@ class LocalStream:
         session = getattr(self.handler, "connection", None)
         # A grab request to the companion (its unit 62b): no turn to end, so only its deadline
         # cancels it, and the session check below drops a frame for a closed session.
-        jpeg, luma, why_not, _answer = await camera_tool.fresh_jpeg("glance")
+        jpeg, luma, why_not, _answer = await self.handler.ports.camera.fresh_jpeg("glance")
         if jpeg is None:
             reason = why_not or "no frame"
             # Nothing reaches the model, so there is nothing to tell it; logged for the stats.
@@ -919,7 +917,7 @@ class LocalStream:
         """Drop the live realtime connection so start_up() returns.
 
         Also drops anything still queued for the response sender. The handler's
-        shutdown() drains output_queue but not _pending_responses, and the sender
+        shutdown() drains output_queue but not pending_responses, and the sender
         loop runs `while self.connection:` — so a close in the middle of a turn
         leaves a response.create() sitting in the queue for the *next* session's
         sender to fire the moment it starts. The robot would speak unprompted
@@ -931,11 +929,9 @@ class LocalStream:
             raise
         except Exception as e:
             logger.debug("Handler shutdown ignored while closing the session: %s", e)
-        pending = getattr(self.handler, "_pending_responses", None)
-        if pending is not None:
-            dropped = drop_pending_responses(pending)
-            if dropped:
-                logger.info("Dropped %d queued response(s) on session close.", dropped)
+        dropped = drop_pending_responses(self.handler.pending_responses)
+        if dropped:
+            logger.info("Dropped %d queued response(s) on session close.", dropped)
 
     def _backend_connection_status(self) -> dict[str, object]:
         """Return whether the backend is connected and whether a session is wanted."""
@@ -1088,7 +1084,7 @@ class LocalStream:
             text = str(params.get("text", "")).strip()
             if not text:
                 raise JsonRpcError("say requires 'text'", reason="invalid_params", code=-32602)
-            if not self.handler._is_connected():
+            if not self.handler.is_connected():
                 raise JsonRpcError("no active session", reason="not_running")
 
             async def _say() -> None:
@@ -1131,7 +1127,7 @@ class LocalStream:
             text = str(params.get("text", "")).strip()
             if not text:
                 raise JsonRpcError("type requires 'text'", reason="invalid_params", code=-32602)
-            if not self.handler._is_connected():
+            if not self.handler.is_connected():
                 raise JsonRpcError("no active session", reason="not_running")
 
             async def _type() -> None:
@@ -1143,7 +1139,7 @@ class LocalStream:
 
         @rpc.method("conversation.interrupt")  # type: ignore[untyped-decorator]
         async def _rpc_interrupt(_params: dict[str, object]) -> dict[str, object]:
-            if not self.handler._is_connected():
+            if not self.handler.is_connected():
                 raise JsonRpcError("no active session", reason="not_running")
 
             async def _interrupt() -> None:
@@ -1191,7 +1187,7 @@ class LocalStream:
             text = str(params.get("text") or "").strip()
             if not text:
                 return {"queued": False, "reason": "empty"}
-            if not self.handler._is_connected():
+            if not self.handler.is_connected():
                 return {"queued": False, "reason": "no session"}
 
             # now=True sends while the person is speaking (the mid-speech note test).
@@ -1269,7 +1265,7 @@ class LocalStream:
             if answered is not None:
                 rpc.broadcast_threadsafe("conversation.thought_reply", answered)
                 return {"queued": True}
-            if not self.handler._is_connected():
+            if not self.handler.is_connected():
                 return {"queued": False, "reason": "no session"}
             raw_turns = params.get("turns")
             turns = [

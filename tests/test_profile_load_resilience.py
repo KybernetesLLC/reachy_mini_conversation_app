@@ -62,7 +62,7 @@ def test_malformed_profile_document_falls_back_to_default(
     assert abandoned == "broken_profile"
     from reachy_mini_conversation_app.tools import core_tools
 
-    assert core_tools.ALL_TOOLS
+    assert core_tools.get_tools()
 
 
 def test_readable_profile_is_left_alone(
@@ -84,7 +84,7 @@ def test_readable_profile_is_left_alone(
     assert config_mod.config.REACHY_MINI_CUSTOM_PROFILE == "good_profile"
     from reachy_mini_conversation_app.tools import core_tools
 
-    assert "move_head" in core_tools.ALL_TOOLS
+    assert "move_head" in core_tools.get_tools()
 
 
 def test_failure_propagates_when_the_fallback_also_fails(

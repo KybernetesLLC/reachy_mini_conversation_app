@@ -28,6 +28,8 @@ from openai.types.realtime import (
     RealtimeToolsConfigParam,
 )
 from openai.types.realtime.realtime_audio_input_turn_detection_param import ServerVad
+from reachy_companion.speech.speech_ports import SpeechPorts
+from reachy_companion.speech.tool_calls import FACT_KEYS
 from typing_extensions import TypedDict
 from websockets.exceptions import ConnectionClosedError
 
@@ -43,6 +45,7 @@ from reachy_mini_conversation_app.config import (
 )
 from reachy_mini_conversation_app.conversation_handler import (
     ConversationHandler,
+    HandlerOutput,
     drop_pending_responses,
 )
 from reachy_mini_conversation_app.output_gate import (  # noqa: F401  (spoken_artifact: tests)
@@ -66,8 +69,7 @@ from reachy_mini_conversation_app.prompts import (
     get_thought_instructions,
     read_session_block,
 )
-from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16
-from reachy_mini_conversation_app.tools import camera as camera_tool
+from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16, wait_for_item
 from reachy_mini_conversation_app.tools import core_tools
 from reachy_mini_conversation_app.tools.background_tool_manager import (
     BackgroundToolManager,
@@ -178,7 +180,7 @@ FILLER_LINES = (
     "Just a second.",
 )
 FILLER_AFTER_S = 1.0  # a lookup tool still running this long gets a filler
-# A tool says what kind it is with its `kind` attribute (core_tools.Tool).
+# A tool says what kind it is with its `kind` attribute (speech/tool.py's Tool).
 
 
 def tool_kind(name: str, registry: dict[str, Any]) -> str:
@@ -431,8 +433,8 @@ def _tool_report_status_and_reason(
     """Map a finished call to the conversation.tool report's status + a short reason.
 
     A tool that refuses (the companion's stay_quiet, express, or a quiet-hours
-    gate) returns an ordinary successful result, not an error -- the generic
-    dispatcher in core_tools.py cannot tell a refusal from a success by itself.
+    gate) returns an ordinary successful result, not an error -- the generic dispatcher
+    (speech/tool_calls.py in the companion) cannot tell a refusal from a success by itself.
     A dict result is reported as `status: "refused"` when it has `"ok": False`
     or `"refused": True`. The short text is its "why", else its "reason" (""
     for `ok: False` with neither). An error still wins; a result without `ok`
@@ -462,9 +464,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     def __init__(
         self,
         deps: ToolDependencies,
+        ports: SpeechPorts,
     ):
         """Initialize the handler."""
-        super().__init__()
+        super().__init__(ports)
 
         self.deps = deps
 
@@ -486,12 +489,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._heard_item: str | None = None
 
         # Background tool manager
-        self.tool_manager = BackgroundToolManager()
+        self.tool_manager = BackgroundToolManager(ports.tools)
 
         # Response-in-progress guard: the Realtime API only allows one active
         # response per conversation at a time.  A dedicated worker task
         # (_response_sender_loop) dequeues and sends one request at a time
-        self._pending_responses: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
+        self.pending_responses: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
         self._response_done_event: asyncio.Event = asyncio.Event()
         self._response_done_event.set()
         self._response_started_or_rejected_event: asyncio.Event = asyncio.Event()
@@ -816,9 +819,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             tool_choice="auto",
         )
 
-    def _is_connected(self) -> bool:
+    def is_connected(self) -> bool:
         """Return whether the realtime connection is open."""
         return self.connection is not None
+
+    async def emit(self) -> HandlerOutput:
+        """Return the next queued output, or None when there is none."""
+        return await wait_for_item(self.output_queue)
 
     def get_current_voice(self) -> str:
         """Return the voice currently selected for this handler."""
@@ -864,7 +871,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         on its way), so the refusal is no error to show (11-03: five "[error]" lines). A follow-up
         whose create was sent and refused is not on its way (the review, 11-03).
         """
-        if self._followup_live or not self._pending_responses.empty():
+        if self._followup_live or not self.pending_responses.empty():
             logger.info("a reply the server refused: a reply is already on its way")
             return True
         if not (self._owed_outputs or self._turn_began_owing):
@@ -993,14 +1000,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """
         kept: list[dict[str, Any]] = [] if front is None else [front]
         dropped = 0
-        while not self._pending_responses.empty():
-            queued = self._pending_responses.get_nowait()
+        while not self.pending_responses.empty():
+            queued = self.pending_responses.get_nowait()
             if keep(queued):
                 kept.append(queued)
             else:
                 dropped += 1
         for queued in kept:
-            self._pending_responses.put_nowait(queued)
+            self.pending_responses.put_nowait(queued)
         if dropped:
             logger.info(
                 "response.create: merged %d queued create(s) into the one being sent",
@@ -1013,7 +1020,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         while no response is active or queued and nobody has started speaking; otherwise the
         moment has passed and nothing is asked. True when it was asked.
         """
-        busy = not self._response_done_event.is_set() or not self._pending_responses.empty()
+        busy = not self._response_done_event.is_set() or not self.pending_responses.empty()
         if busy or self._user_speaking:
             logger.info("Reply after a note not asked: the moment passed")
             return False
@@ -1025,7 +1032,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
         This method never blocks the caller.
         """
-        await self._pending_responses.put(kwargs)
+        await self.pending_responses.put(kwargs)
 
     # --- the audio cut (2026-10-16) -----------------------------------------------------
     #
@@ -1081,8 +1088,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # Flush only what this response put on the player: a cut of held audio alone
         # leaves the end of the previous reply playing. The console marks the flushed
         # reply as dropped (ReplyTracker.flushed), never unheard.
-        if self._gate_released and self._clear_queue:
-            self._clear_queue()
+        if self._gate_released and self.clear_queue:
+            self.clear_queue()
 
     def _gate_transcript(self, text: str, final: bool = False) -> None:
         """Judge the response's transcript so far: release on a reply, cut an artifact, else
@@ -1410,7 +1417,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             "ms": round(ms, 1),
             "result_bytes": result_bytes,
             # Every tool call in this app runs through BackgroundToolManager
-            # (core_tools.dispatch_tool_call has no other caller); always true today.
+            # (speech/tool_calls.call_tool has no other caller); always true today.
             "background": True,
             "session": self.connection is not None,
             "source": completed_tool.source,
@@ -1445,7 +1452,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         report is never sent twice, and a down supervisor's backlog is retried
         -- in order -- on the next tool call.
         """
-        observer = self._tool_call_observer
+        observer = self.observers.tool_call
         if observer is None:
             return
         while self._tool_report_queue:
@@ -1514,7 +1521,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._interrupted_id = self._live_response_id
         # The turn is over: a camera picture still being taken for it is canceled and never sent
         # (the companion's unit 62b, Requests.tla NoSendAfterCancel). The tool answers no picture.
-        camera_tool.cancel_grabs("the companion interrupted the reply")
+        self.ports.camera.cancel_grabs("the companion interrupted the reply")
         if self._response_done_event.is_set() or not self.connection:
             return
         self._dropping_cancelled = True
@@ -1543,7 +1550,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             },
         )
         self._mark_activity("typed")
-        self._emit_transcript("user", text, True)
+        self._emit_transcript("user", text, final=True)
         await self._safe_response_create()
 
     async def add_image(self, b64_jpeg: str) -> None:
@@ -1771,7 +1778,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """
         # Not airtight: _response_done_event is cleared on response.created, so between a
         # response.create being sent and response.created arriving this check still passes.
-        if not self._response_done_event.is_set() or not self._pending_responses.empty():
+        if not self._response_done_event.is_set() or not self.pending_responses.empty():
             return self._note_dropped("response active")
         return await self._send_note(text, session, item_id)
 
@@ -1911,9 +1918,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 logger.exception("thought %s: the reply could not be reported", thought_id)
         self._mark_activity("thought_done")
         line = thought_line(thought.sender, thought.text)
-        self._emit_transcript("user", line, True, thought=thought_id)
+        self._emit_transcript("user", line, final=True, thought=thought_id)
         if reply:
-            self._emit_transcript("assistant", reply, True, thought=thought_id)
+            self._emit_transcript("assistant", reply, final=True, thought=thought_id)
         # He is told the thought and his reply by the companion's "messages" part (route all,
         # Unit 6), built from the reply reported above; the app keeps no record of its own.
 
@@ -1928,7 +1935,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """
         while self.connection:
             try:
-                kwargs = await self._pending_responses.get()
+                kwargs = await self.pending_responses.get()
             except asyncio.CancelledError:
                 return
 
@@ -2189,7 +2196,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     logger.warning("Unexpected type for b64_im: %s", type(b64_im))
                     b64_im = str(b64_im)
                 sight_note = b64_im
-                sight_facts = {k: tool_result[k] for k in camera_tool.FACT_KEYS if k in tool_result}
+                sight_facts = {k: tool_result[k] for k in FACT_KEYS if k in tool_result}
                 question = (completed_tool.args or {}).get("question")
                 if isinstance(question, str):
                     sight_facts["question"] = question[:300]
@@ -2307,7 +2314,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._turn_response_created_at = None
         self._turn_first_audio_at = None
         self._gate_drop_held()
-        cut = self._clear_queue() if self._clear_queue else None
+        cut = self.clear_queue() if self.clear_queue else None
         if isinstance(cut, tuple) and cut[1] > 0.0:
             logger.info("barge-in: %.1f s of a %.1f s reply unplayed", cut[1], cut[0])
         left = cut[1] if isinstance(cut, tuple) else 0.0
@@ -2414,7 +2421,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             # again when it sees the gap, so a kept one would be voiced twice.
             self._clear_tracked()
             self._cut_mid_reply = False
-            dropped = drop_pending_responses(self._pending_responses)
+            dropped = drop_pending_responses(self.pending_responses)
             if dropped:
                 logger.info("Dropped %d queued response(s) from the last session.", dropped)
             if self._thoughts:
@@ -2651,7 +2658,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._emit_transcript(
                             "user",
                             transcript,
-                            True,
+                            final=True,
                             item_id=getattr(event, "item_id", None),
                         )
                         # after the transcript: the companion holds the turn before the report
@@ -2682,13 +2689,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             self._emit_transcript(
                                 "assistant",
                                 kept,
-                                True,
+                                final=True,
                                 artifact=self._gate_cut_kind,
                                 answers=self._answered(getattr(event, "response_id", None)),
                             )
                         else:  # played, but only markup: logged by the supervisor, never kept (the review)
                             self._emit_transcript(
-                                "assistant", said, True, artifact="leaked tool call"
+                                "assistant", said, final=True, artifact="leaked tool call"
                             )
                         self._scrub_leak(getattr(event, "item_id", None), said, kept)
                         self._response_transcript(event.transcript or "")
