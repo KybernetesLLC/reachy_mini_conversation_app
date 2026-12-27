@@ -18,6 +18,7 @@ from websockets.exceptions import ConnectionClosedError
 
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
 import reachy_mini_conversation_app.prompts as prompts_mod
+from reachy_mini_conversation_app import reply_gate
 from reachy_mini_conversation_app.config import config, get_default_voice
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
 from reachy_mini_conversation_app.instructions_writer import is_tail_item
@@ -35,7 +36,7 @@ from reachy_mini_conversation_app.streaming import AdditionalOutputs
 from reachy_mini_conversation_app.tools.background_tool_manager import ToolNotification
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 from reachy_mini_conversation_app.tools.tool_constants import ToolState
-from speech_support import speech_ports
+from speech_support import give_tools, speech_ports
 
 HF_DEFAULT_VOICE = get_default_voice()
 
@@ -208,7 +209,7 @@ def declared_kinds(monkeypatch: pytest.MonkeyPatch) -> None:
         name: SimpleNamespace(kind=kind, needs_response=True, leak_safe=False)
         for name, kind in kinds.items()
     }
-    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: registry)
+    give_tools(monkeypatch, registry)
 
 
 def _plain_handler() -> HuggingFaceRealtimeHandler:
@@ -2313,14 +2314,14 @@ async def test_a_done_of_the_nudge_is_handled_as_his_reply(
     handler.clear_queue = lambda: None
     conn = _ScrubConnection()
     after: list[Any] = []
-    real = handler._scrub_at_done
+    real = handler._leaks.scrub
 
     async def scrub(event: Any) -> None:
         handler.connection = conn
         handler._followup_live = True  # set late: the session start resets it
         await real(event)
 
-    monkeypatch.setattr(handler, "_scrub_at_done", scrub)
+    monkeypatch.setattr(handler._leaks, "scrub", scrub)
     monkeypatch.setattr(handler, "_after_reply", after.append)
     await handler._run_realtime_session()
 
@@ -2508,60 +2509,6 @@ def _reply_events(transcript: str, *, audio_first: bool) -> tuple[Any, ...]:
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    ("transcript", "kind"),
-    [
-        ("(stops talking)", "stage direction"),
-        ("call:stay_quiet{}", "leaked tool call"),
-        ("<call:stay_quiet/>", "leaked tool call"),
-        ("*sighs*", "stage direction"),
-    ],
-)
-@pytest.mark.parametrize("audio_first", [False, True])
-async def test_a_spoken_artifact_never_reaches_the_player(
-    monkeypatch: Any, caplog: Any, transcript: str, kind: str, audio_first: bool
-) -> None:
-    """None of an artifact's audio is queued, nothing is flushed, and the cut is logged."""
-    handler = _session_handler(monkeypatch, _reply_events(transcript, audio_first=audio_first))
-    cleared: list[bool] = []
-    handler.clear_queue = lambda: cleared.append(True)
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        await handler._run_realtime_session()
-
-    assert _frames(handler) == []
-    assert cleared == []  # nothing of it was released, so nothing else is flushed
-    cuts = [r.getMessage() for r in caplog.records if "spoken artifact cut" in r.getMessage()]
-    assert cuts == [f"spoken artifact cut ({kind}): {transcript!r}"]
-    assert all(
-        r.levelno == logging.WARNING
-        for r in caplog.records
-        if "spoken artifact cut" in r.getMessage()
-    )
-
-
-@pytest.mark.asyncio
-async def test_a_tag_call_split_across_deltas_is_cut(monkeypatch: Any) -> None:
-    """14:02:35, 2026-10-16: "<call:stay_quiet/>" slipped through; its first deltas wait."""
-    handler = _session_handler(
-        monkeypatch,
-        (
-            _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-            _said("<"),
-            _audio(1, 2),
-            _said("call:stay"),
-            _said("_quiet/>"),
-            _audio(3, 4),
-        ),
-    )
-    handler.clear_queue = lambda: None
-
-    await handler._run_realtime_session()
-
-    assert _frames(handler) == []
-
-
-@pytest.mark.asyncio
 async def test_a_leaked_tool_call_is_not_executed(monkeypatch: Any) -> None:
     """Spoken "call:stay_quiet{}" starts no tool."""
     handler = _session_handler(monkeypatch, _reply_events("call:stay_quiet{}", audio_first=False))
@@ -2600,15 +2547,15 @@ def _leak_session(
         {"type": "function", "name": name, "description": "", "parameters": {}} for name in tools
     ]
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: specs)
-    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: dict(tools))
+    give_tools(monkeypatch, dict(tools))
     handler.clear_queue = lambda: None
     return handler, tools
 
 
 async def _run_with_leaks(handler: HuggingFaceRealtimeHandler) -> None:
     await handler._run_realtime_session()
-    if handler._leak_tasks:
-        await asyncio.gather(*handler._leak_tasks)
+    await asyncio.sleep(0)  # the leaked calls' own tasks
+    await asyncio.sleep(0)
 
 
 @pytest.mark.asyncio
@@ -2642,290 +2589,6 @@ async def test_a_bare_leak_safe_name_is_cut_run_reported_and_marked(
 
 
 @pytest.mark.asyncio
-async def test_a_leaked_tool_that_is_not_leak_safe_is_cut_and_never_run(
-    monkeypatch: Any, caplog: Any
-) -> None:
-    handler, tools = _leak_session(monkeypatch, _reply_events("Web search.", audio_first=True))
-    reports = _capture_tool_reports(handler)
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert "leaked tool call: web_search (spoken name) cut; executed=False" in caplog.messages
-    assert tools["web_search"].runs == 0
-    assert [(r["name"], r["status"], r["source"]) for r in reports] == [
-        ("web_search", "cut", "leaked")
-    ]
-
-
-@pytest.mark.asyncio
-async def test_a_bare_one_word_call_streamed_in_pieces_is_never_heard(
-    monkeypatch: Any,
-) -> None:
-    """2026-10-20 22:59: "express{...}" was heard: "dance" went out before its "{"."""
-    said = "dance{x:1}"
-    events = (
-        _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-        _audio(1, 2),
-        _said("dan"),
-        _said("ce"),
-        _audio(3, 4),
-        _said("{x:1}"),
-        _FakeEvent("response.output_audio.done"),
-        _FakeEvent("response.output_audio_transcript.done", transcript=said),
-        _FakeEvent("response.done", response=SimpleNamespace(status="completed", output=[])),
-    )
-    handler, tools = _leak_session(monkeypatch, events)
-    reports = _capture_tool_reports(handler)
-
-    await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert [(r["name"], r["status"], r["source"]) for r in reports] == [("dance", "cut", "leaked")]
-
-
-def test_a_call_heard_before_the_gate_could_judge_it_is_reported_as_played(
-    monkeypatch: Any, caplog: Any
-) -> None:
-    """The gate's own count missed the 22:59 leaks: judged only after the audio went out."""
-    handler, _tools = _leak_session(monkeypatch, ())
-    reports = _capture_tool_reports(handler)
-    handler._gate_tools = hf_mod.ToolNames([("dance", False)])
-    handler._gate = "pass"
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        handler._gate_transcript("dance{x:1}", final=True)
-
-    assert "possible leaked tool call: dance (markup) played" in caplog.messages
-    assert [(r["name"], r["status"], r["source"]) for r in reports] == [
-        ("dance", "played", "leaked")
-    ]
-    assert handler._gate == "pass"
-
-
-@pytest.mark.asyncio
-async def test_a_single_plain_word_name_plays_whole_and_is_logged(
-    monkeypatch: Any, caplog: Any
-) -> None:
-    handler, tools = _leak_session(monkeypatch, _reply_events("Dance!", audio_first=False))
-    reports = _capture_tool_reports(handler)
-    seen: list[tuple[Any, ...]] = []
-    handler.set_transcript_observer(lambda *args: seen.append(args))
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        await _run_with_leaks(handler)
-
-    assert [list(array.reshape(-1)) for _rate, array in _frames(handler)] == [
-        [1, 2],
-        [3, 4],
-    ]
-    assert "possible leaked tool call: dance (plain word) played" in caplog.messages
-    assert tools["dance"].runs == 0
-    assert [(r["name"], r["status"], r["source"]) for r in reports] == [
-        ("dance", "played", "leaked")
-    ]
-    assert seen == [("assistant", "Dance!", True, None)]
-
-
-@pytest.mark.asyncio
-async def test_a_spoken_name_split_across_deltas_waits_for_the_whole_reply(
-    monkeypatch: Any,
-) -> None:
-    handler, tools = _leak_session(
-        monkeypatch,
-        (
-            _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-            _said("Stay"),
-            _audio(1, 2),
-            _said(" quiet."),
-            _audio(3, 4),
-            _FakeEvent("response.output_audio_transcript.done", transcript="Stay quiet."),
-            _FakeEvent("response.done", response=SimpleNamespace(status="completed", output=[])),
-        ),
-    )
-
-    await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert tools["stay_quiet"].runs == 1
-
-
-@pytest.mark.asyncio
-async def test_a_reply_with_no_transcript_done_is_logged_and_still_falls_back(
-    monkeypatch: Any, caplog: Any
-) -> None:
-    """Measuring (c): the response.done fallback logs once, and plays as it always did."""
-    handler, _tools = _leak_session(
-        monkeypatch,
-        (
-            _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-            _said("Hello there."),
-            _audio(1, 2),
-            _FakeEvent("response.done", response=SimpleNamespace(status="completed", output=[])),
-        ),
-    )
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        await _run_with_leaks(handler)
-
-    assert [list(array.reshape(-1)) for _rate, array in _frames(handler)] == [[1, 2]]
-    fallbacks = [
-        m for m in caplog.messages if m.startswith("output gate: reply judged at response.done")
-    ]
-    assert fallbacks == [
-        "output gate: reply judged at response.done with no transcript.done (12 chars, audio=True, gate=pass)"
-    ]
-
-
-@pytest.mark.asyncio
-async def test_a_reply_with_its_transcript_done_logs_no_fallback(
-    monkeypatch: Any, caplog: Any
-) -> None:
-    handler, _tools = _leak_session(monkeypatch, _reply_events("Hello there.", audio_first=True))
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        await _run_with_leaks(handler)
-
-    assert not [m for m in caplog.messages if m.startswith("output gate:")]
-
-
-@pytest.mark.asyncio
-async def test_a_sentence_that_starts_like_a_name_plays_whole(monkeypatch: Any) -> None:
-    handler, _tools = _leak_session(
-        monkeypatch,
-        (
-            _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-            _said("Stay"),
-            _audio(1, 2),
-            _said(" warm tonight."),
-            _audio(3, 4),
-            _FakeEvent("response.output_audio_transcript.done", transcript="Stay warm tonight."),
-            _FakeEvent("response.done", response=SimpleNamespace(status="completed", output=[])),
-        ),
-    )
-
-    await _run_with_leaks(handler)
-
-    assert [list(array.reshape(-1)) for _rate, array in _frames(handler)] == [
-        [1, 2],
-        [3, 4],
-    ]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("audio_first", [False, True])
-async def test_a_normal_reply_plays_in_full(
-    monkeypatch: Any, caplog: Any, audio_first: bool
-) -> None:
-    """A reply with a bracket later on is not an artifact: every frame reaches the player, in order."""
-    handler = _session_handler(
-        monkeypatch, _reply_events("Sure, (I think) yes.", audio_first=audio_first)
-    )
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        await handler._run_realtime_session()
-
-    frames = _frames(handler)
-    assert [list(array.reshape(-1)) for _rate, array in frames] == [[1, 2], [3, 4]]
-    assert not [r for r in caplog.records if "spoken artifact cut" in r.getMessage()]
-
-
-@pytest.mark.asyncio
-async def test_audio_before_the_transcript_is_held_then_released(
-    monkeypatch: Any,
-) -> None:
-    """Audio ahead of the first transcript delta waits; the delta that decides releases it."""
-    sizes: list[int] = []
-    handler: HuggingFaceRealtimeHandler
-    events = (
-        _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-        _audio(1, 2),
-        lambda: sizes.append(handler.output_queue.qsize()),  # held
-        _said("Sure"),
-        lambda: sizes.append(handler.output_queue.qsize()),  # released
-        _audio(3, 4),
-        lambda: sizes.append(handler.output_queue.qsize()),  # passes straight through
-    )
-    handler = _session_handler(monkeypatch, events)
-
-    await handler._run_realtime_session()
-
-    assert sizes == [0, 1, 2]
-
-
-@pytest.mark.asyncio
-async def test_the_timeout_releases_audio_when_no_transcript_arrives(
-    monkeypatch: Any,
-) -> None:
-    """With no transcript delta, held audio goes to the player after the hold timeout."""
-    monkeypatch.setattr(hf_mod, "SPOKEN_ARTIFACT_HOLD_S", 0.05)
-    sizes: list[int] = []
-    handler: HuggingFaceRealtimeHandler
-    events = (
-        _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-        _audio(1, 2),
-        lambda: sizes.append(handler.output_queue.qsize()),  # held
-        lambda: asyncio.sleep(0.15),
-        lambda: sizes.append(handler.output_queue.qsize()),  # released by the timeout
-        _audio(3, 4),
-        lambda: sizes.append(handler.output_queue.qsize()),  # passes straight through
-    )
-    handler = _session_handler(monkeypatch, events)
-
-    await handler._run_realtime_session()
-
-    assert sizes == [0, 1, 2]
-
-
-@pytest.mark.asyncio
-async def test_an_artifact_found_after_release_flushes_the_player(
-    monkeypatch: Any, caplog: Any
-) -> None:
-    """Audio released by the timeout, then a stage direction: the player is flushed, later audio dropped."""
-    monkeypatch.setattr(hf_mod, "SPOKEN_ARTIFACT_HOLD_S", 0.05)
-    handler = _session_handler(
-        monkeypatch,
-        (
-            _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-            _audio(1, 2),
-            lambda: asyncio.sleep(0.15),
-            _said("(stops talking)"),
-            _audio(3, 4),
-        ),
-    )
-    cleared: list[bool] = []
-    handler.clear_queue = lambda: cleared.append(True)
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        await handler._run_realtime_session()
-
-    assert cleared == [True]
-    assert [list(a.reshape(-1)) for _r, a in _frames(handler)] == [
-        [1, 2]
-    ]  # the fake flush drained nothing
-    assert "spoken artifact cut (stage direction): '(stops talking)'" in caplog.text
-
-
-@pytest.mark.asyncio
-async def test_the_done_transcript_decides_when_no_delta_came(monkeypatch: Any) -> None:
-    """A done-only backend: the terminal transcript cuts a stage direction still held."""
-    handler = _session_handler(
-        monkeypatch,
-        (
-            _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-            _audio(1, 2),
-            _FakeEvent("response.output_audio.done"),
-            _FakeEvent("response.output_audio_transcript.done", transcript="(stays silent)"),
-        ),
-    )
-
-    await handler._run_realtime_session()
-
-    assert _frames(handler) == []
-
-
-@pytest.mark.asyncio
 async def test_a_barge_in_drops_held_audio(monkeypatch: Any) -> None:
     """Audio still held when the user starts speaking is never released afterwards."""
     handler = _session_handler(
@@ -2949,7 +2612,7 @@ async def test_a_cut_reply_is_never_counted_unheard(monkeypatch: Any) -> None:
     """A cut reply is either never pushed or flushed like a barge-in: the unheard count stands."""
     from reachy_mini_conversation_app import playback_health as ph
 
-    monkeypatch.setattr(hf_mod, "SPOKEN_ARTIFACT_HOLD_S", 0.05)
+    monkeypatch.setattr(reply_gate, "HOLD_SECONDS", 0.05)
     tracker = ph.ReplyTracker(rebuilt_at=lambda: None)
     clock = {"now": 100.0}
 
@@ -3389,26 +3052,6 @@ async def test_the_session_size_line_is_the_one_the_companions_senses_page_parse
 
 
 @pytest.mark.asyncio
-async def test_an_open_call_with_no_transcript_done_is_judged_whole_and_cut(
-    monkeypatch: Any,
-) -> None:
-    """The review: response.done with no transcript.done judged the reply as unfinished."""
-    q = '<|"|>'
-    handler = _session_handler(
-        monkeypatch,
-        (
-            _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-            _said(f"<call:idle_do_nothing{{reason:{q}ok{q}}}"),
-            _audio(1, 2),
-            _FakeEvent("response.done", response=SimpleNamespace(metadata=None, usage=None)),
-        ),
-    )
-    handler.clear_queue = lambda: None
-    await handler._run_realtime_session()
-    assert _frames(handler) == []
-
-
-@pytest.mark.asyncio
 async def test_a_played_reply_of_only_markup_reaches_the_supervisor_marked(
     monkeypatch: Any,
 ) -> None:
@@ -3422,36 +3065,6 @@ async def test_a_played_reply_of_only_markup_reaches_the_supervisor_marked(
     )
     await handler._run_realtime_session()
     assert seen == [("assistant", "Hello there.", "leaked tool call")]
-
-
-def test_a_retired_leak_safe_name_stays_known_to_the_gate() -> None:
-    """idle_do_nothing left the tool list on 2026-10-21; a leaked one is still cut as a safe name."""
-    names = hf_mod.gate_tool_names(
-        [{"name": "stay_quiet"}], {"stay_quiet": SimpleNamespace(leak_safe=True)}
-    )
-    assert names.find("idle_do_nothing") is not None
-    assert names.find("stay_quiet") is not None
-
-
-def test_a_loaded_tool_keeps_its_own_entry_over_a_retired_one() -> None:
-    """A retired name that is loaded again is listed once, from the registry."""
-    names = hf_mod.gate_tool_names([{"name": "idle_do_nothing"}], {})
-    assert names.find("idle_do_nothing") is not None
-
-
-@pytest.mark.asyncio
-async def test_a_leaked_retired_name_is_cut_and_never_run_or_reported(
-    monkeypatch: Any,
-) -> None:
-    """The review of 2026-10-21: run against a missing tool, it was reported as a failed call."""
-    handler = _plain_handler()
-    reports: list[dict[str, Any]] = []
-    monkeypatch.setattr(handler, "_report_tool_call", reports.append)
-    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {})
-
-    await handler._run_leaked_tool("idle_do_nothing")
-
-    assert reports == []
 
 
 _PENDING = "Cannot generate a response while function call outputs are pending."
@@ -3474,7 +3087,7 @@ async def test_a_reply_the_server_refused_for_an_owed_output_is_sent_once_it_is_
         AsyncMock(return_value=SimpleNamespace(tool_id="express-1")),
     )
     quiet_tool = SimpleNamespace(needs_response=False, leak_safe=False)
-    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"express": quiet_tool})
+    give_tools(monkeypatch, {"express": quiet_tool})
     done = ToolNotification(
         id="c1",
         tool_name="express",
@@ -3533,7 +3146,7 @@ async def test_a_tool_with_no_output_owed_and_no_refusal_sends_no_extra_reply(
         AsyncMock(return_value=SimpleNamespace(tool_id="express-1")),
     )
     quiet_tool = SimpleNamespace(needs_response=False, leak_safe=False)
-    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"express": quiet_tool})
+    give_tools(monkeypatch, {"express": quiet_tool})
     done = ToolNotification(
         id="c1",
         tool_name="express",
@@ -4050,7 +3663,7 @@ async def test_a_tool_cancelled_with_its_session_sends_nothing_into_the_next(
     monkeypatch.setattr(hf_mod, "get_profile_instructions", lambda: "test")
     monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default)
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
-    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"express": _SlowExpress()})
+    give_tools(monkeypatch, {"express": _SlowExpress()})
     handler = _plain_handler()
     # The manager runs its calls through the registry the ports give it.
     handler.tool_manager._registry_source = lambda: ToolRegistry([_SlowExpress()])
@@ -4075,246 +3688,6 @@ async def test_a_tool_cancelled_with_its_session_sends_nothing_into_the_next(
     assert [(r["name"], r["status"], r["session"]) for r in reports] == [
         ("express", "cancelled", False)
     ]
-
-
-# --- a tool call spoken as JSON (the 10-23 recall leak) ------------------------------
-#
-# 2026-10-23 11:13:21: Gemma spoke a recall call as pretty-printed JSON; the gate knew only
-# call markup, so it was heard and recall never ran.
-JSON_RECALL = (
-    "{\n"
-    '  "tool_calls": [\n'
-    "    {\n"
-    '      "function": "recall",\n'
-    '      "parameters": {\n'
-    '        "query": "how Matt and Alli met Tony and Roseanne"\n'
-    "      }\n"
-    "    }\n"
-    "  ]\n"
-    "}"
-)
-JSON_RECALL_ONE_LINE = '{"tool_calls": [{"function": "recall", "parameters": {"query": "how Matt and Alli met Tony and Roseanne"}}]}'
-
-
-def _streamed(*deltas: str, audio_between: bool = True) -> tuple[Any, ...]:
-    """One response whose transcript arrives in `deltas`, with audio after each."""
-    body: list[Any] = []
-    for n, delta in enumerate(deltas):
-        body.append(_said(delta))
-        if audio_between:
-            body.append(_audio(n, n))
-    return (
-        _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-        *body,
-        _FakeEvent("response.output_audio.done"),
-        _FakeEvent("response.output_audio_transcript.done", transcript="".join(deltas)),
-        _FakeEvent("response.done", response=SimpleNamespace(status="completed", output=[])),
-    )
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("text", [JSON_RECALL, JSON_RECALL_ONE_LINE])
-@pytest.mark.parametrize("audio_first", [False, True])
-async def test_a_json_tool_calls_leak_is_cut_from_speech(
-    monkeypatch: Any, caplog: Any, text: str, audio_first: bool
-) -> None:
-    handler, tools = _leak_session(monkeypatch, _reply_events(text, audio_first=audio_first))
-    reports = _capture_tool_reports(handler)
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert "leaked tool call: recall (json) cut; executed=False" in caplog.messages
-    assert tools["recall"].runs == 0  # recall is not leak_safe: cut, never run
-    assert [(r["name"], r["status"], r["source"]) for r in reports] == [("recall", "cut", "leaked")]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "deltas",
-    [
-        # mid-key and mid-string
-        (
-            '{"tool_ca',
-            'lls": [{"func',
-            'tion": "rec',
-            'all", "parameters": {"query": "how Matt an',
-            'd Alli met Tony and Roseanne"}}]}',
-        ),
-        # the pretty-printed form, split at and across its newlines
-        tuple(line + "\n" for line in JSON_RECALL.split("\n")[:-1]) + ("}",),
-        (
-            "{",
-            "\n  ",
-            '"tool_calls": [\n    {\n      "fun',
-            'ction": "recall",\n      "param',
-            JSON_RECALL[JSON_RECALL.index('eters"') :],
-        ),
-    ],
-)
-async def test_a_json_tool_call_split_across_deltas_is_cut(
-    monkeypatch: Any, deltas: tuple[str, ...]
-) -> None:
-    assert "".join(deltas) in (JSON_RECALL, JSON_RECALL_ONE_LINE)
-    handler, tools = _leak_session(monkeypatch, _streamed(*deltas))
-    reports = _capture_tool_reports(handler)
-
-    await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert tools["recall"].runs == 0
-    assert [(r["name"], r["status"], r["source"]) for r in reports] == [("recall", "cut", "leaked")]
-
-
-@pytest.mark.asyncio
-async def test_a_bare_json_function_object_is_cut(monkeypatch: Any, caplog: Any) -> None:
-    text = '{"name": "dance", "arguments": {"move": "wiggle"}}'  # listed with the markup shapes before 10-23
-    handler, tools = _leak_session(monkeypatch, _reply_events(text, audio_first=True))
-    reports = _capture_tool_reports(handler)
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert "leaked tool call: dance (json) cut; executed=False" in caplog.messages
-    assert tools["dance"].runs == 0
-    assert [(r["name"], r["status"], r["source"]) for r in reports] == [("dance", "cut", "leaked")]
-
-
-@pytest.mark.asyncio
-async def test_a_leaked_json_call_to_a_leak_safe_tool_runs_like_markup(
-    monkeypatch: Any, caplog: Any
-) -> None:
-    text = '{"tool_calls": [{"function": "stay_quiet", "parameters": {"reason": "not addressed to me"}}]}'
-    handler, tools = _leak_session(monkeypatch, _reply_events(text, audio_first=True))
-    reports = _capture_tool_reports(handler)
-    start_tool = AsyncMock()
-    monkeypatch.setattr(type(handler.tool_manager), "start_tool", start_tool)
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert "leaked tool call: stay_quiet (json) cut; executed=True" in caplog.messages
-    assert tools["stay_quiet"].runs == 1
-    start_tool.assert_not_awaited()
-    assert [(r["name"], r["status"], r["source"]) for r in reports] == [
-        ("stay_quiet", "ok", "leaked")
-    ]
-
-
-@pytest.mark.asyncio
-async def test_each_json_call_in_a_list_goes_through_the_leaked_call_path(
-    monkeypatch: Any, caplog: Any
-) -> None:
-    text = (
-        '{"tool_calls": [{"function": "stay_quiet", "parameters": {}}, '
-        '{"function": "teleport", "parameters": {}}, {"name": "dance", "arguments": "{}"}]}'
-    )
-    handler, tools = _leak_session(monkeypatch, _reply_events(text, audio_first=True))
-    reports = _capture_tool_reports(handler)
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert (tools["stay_quiet"].runs, tools["dance"].runs) == (1, 0)
-    assert sorted((r["name"], r["status"]) for r in reports) == [
-        ("dance", "cut"),
-        ("stay_quiet", "ok"),
-    ]
-
-
-@pytest.mark.asyncio
-async def test_an_unknown_json_tool_is_cut_but_not_run(monkeypatch: Any, caplog: Any) -> None:
-    text = '{"tool_calls": [{"function": "teleport", "parameters": {"to": "Paris"}}]}'
-    handler, tools = _leak_session(monkeypatch, _reply_events(text, audio_first=True))
-    reports = _capture_tool_reports(handler)
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert all(tool.runs == 0 for tool in tools.values())
-    assert reports == []  # as with markup: an unregistered name is cut, with no tool to report
-    assert any(m.startswith("spoken artifact cut (leaked tool call)") for m in caplog.messages)
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "deltas",
-    [
-        ("the set {a, b}", " has two members."),
-        ("{a, b}", " is a set."),
-        ("{", "a, b} is a set."),
-        ('{"quoted"', " is how you write it."),
-    ],
-)
-async def test_speech_with_braces_that_is_not_a_tool_call_is_spoken(
-    monkeypatch: Any, deltas: tuple[str, ...]
-) -> None:
-    handler, tools = _leak_session(monkeypatch, _streamed(*deltas))
-    reports = _capture_tool_reports(handler)
-
-    await _run_with_leaks(handler)
-
-    assert len(_frames(handler)) == len(deltas)
-    assert reports == []
-    # Released as soon as it cannot be a call, not at the end of the reply:
-    first = "".join(deltas)[: len(deltas[0]) + (2 if deltas[0] == "{" else 0)]
-    assert hf_mod.judge(first, handler._gate_tools).action == "play"
-
-
-@pytest.mark.asyncio
-async def test_markup_leaks_still_behave_as_before(monkeypatch: Any, caplog: Any) -> None:
-    """Markup with braces in it stays markup: the JSON rule does not take it."""
-    text = '<call:recall{query:<|"|>Tony<|"|>}/>'
-    handler, tools = _leak_session(monkeypatch, _reply_events(text, audio_first=True))
-    reports = _capture_tool_reports(handler)
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert "leaked tool call: recall (markup) cut; executed=False" in caplog.messages
-    assert tools["recall"].runs == 0
-    assert [(r["name"], r["source"]) for r in reports] == [("recall", "leaked")]
-
-
-@pytest.mark.asyncio
-async def test_a_json_call_that_closes_after_the_timer_released_its_audio_flushes_the_player(
-    monkeypatch: Any, caplog: Any
-) -> None:
-    """The review of 9ec8ab9: audio released by the 0.3 s hold, then the object closes as a call."""
-    monkeypatch.setattr(hf_mod, "SPOKEN_ARTIFACT_HOLD_S", 0.05)
-    handler, tools = _leak_session(
-        monkeypatch,
-        (
-            _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-            _said('{\n  "tool_calls": [{"function": "rec'),
-            _audio(1, 2),
-            lambda: asyncio.sleep(0.15),
-            _said('all", "parameters": {"query": "Tony"}}]\n}'),
-            _audio(3, 4),
-            _FakeEvent("response.output_audio.done"),
-            _FakeEvent("response.done", response=SimpleNamespace(status="completed", output=[])),
-        ),
-    )
-    reports = _capture_tool_reports(handler)
-    cleared: list[bool] = []
-    handler.clear_queue = lambda: cleared.append(True)
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        await _run_with_leaks(handler)
-
-    assert cleared == [True]
-    assert [list(a.reshape(-1)) for _r, a in _frames(handler)] == [
-        [1, 2]
-    ]  # the fake flush drained nothing
-    assert "leaked tool call: recall (json) cut; executed=False" in caplog.messages
-    assert tools["recall"].runs == 0
-    assert [(r["name"], r["status"], r["source"]) for r in reports] == [("recall", "cut", "leaked")]
 
 
 def test_a_dropped_conversation_is_told_from_this_mornings_numbers() -> None:
@@ -4528,24 +3901,6 @@ async def test_a_reply_after_a_note_is_asked_only_while_nothing_else_speaks() ->
     assert await handler.request_reply() is False
 
 
-def test_a_tagged_reply_is_counted_and_the_model_told_once_a_session() -> None:
-    """11-03 19:31: four "<speak>" replies in a row, each copying the last."""
-    from reachy_mini_conversation_app import huggingface_realtime as hr
-
-    cls = next(c for c in vars(hr).values() if isinstance(c, type) and hasattr(c, "_ssml_spoken"))
-    h = cls.__new__(cls)
-    notes: list[str] = []
-    h.add_note = lambda text, now=False: notes.append(text)
-    h.connection = object()
-    assert h._ssml_spoken("<speak>I'd love to!</speak>") == "I'd love to!"
-    assert h._ssml_spoken("<speak>Oh, you're right!</speak>") == "Oh, you're right!"
-    assert h._ssml_spoken("Plain words.") == "Plain words."
-    assert notes == [cls.SSML_NOTE] and h._ssml_replies == 2
-    h.connection = object()  # a new session: told again if it happens again
-    h._ssml_spoken("<speak>Hi</speak>")
-    assert len(notes) == 2
-
-
 @pytest.mark.asyncio
 async def test_a_refusal_after_the_owed_output_landed_still_gets_one_reply_and_no_error(
     monkeypatch: Any, caplog: pytest.LogCaptureFixture
@@ -4561,7 +3916,7 @@ async def test_a_refusal_after_the_owed_output_landed_still_gets_one_reply_and_n
         AsyncMock(return_value=SimpleNamespace(tool_id="express-1")),
     )
     quiet_tool = SimpleNamespace(needs_response=False, leak_safe=False)
-    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"express": quiet_tool})
+    give_tools(monkeypatch, {"express": quiet_tool})
     done = ToolNotification(
         id="c1",
         tool_name="express",
@@ -4970,53 +4325,6 @@ async def test_a_cut_reply_does_not_cross_a_close_and_reopen(monkeypatch: Any) -
     asked.assert_not_awaited()
 
 
-# The bare tag (11-07): "<stay_quiet/>" was sent to the voice 17 times in one morning and
-# heard as a chuckle. Its audio is never released, and a spoken name waits for its verdict.
-@pytest.mark.asyncio
-@pytest.mark.parametrize("audio_first", [False, True])
-async def test_a_bare_tag_is_cut_with_no_audio_released(
-    monkeypatch: Any, caplog: Any, audio_first: bool
-) -> None:
-    handler, tools = _leak_session(
-        monkeypatch, _reply_events("<stay_quiet/>", audio_first=audio_first)
-    )
-    cleared: list[bool] = []
-    handler.clear_queue = lambda: cleared.append(True)
-
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert cleared == []
-    assert "leaked tool call: stay_quiet (markup) cut; executed=True" in caplog.messages
-    assert tools["stay_quiet"].runs == 1
-
-
-@pytest.mark.asyncio
-async def test_a_bare_tag_split_across_deltas_is_held_then_cut(
-    monkeypatch: Any,
-) -> None:
-    handler, _tools = _leak_session(
-        monkeypatch,
-        (
-            _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-            _said("<sta"),
-            _audio(1, 2),
-            _said("y_quiet/>"),
-            _audio(3, 4),
-            _FakeEvent("response.output_audio_transcript.done", transcript="<stay_quiet/>"),
-        ),
-    )
-    cleared: list[bool] = []
-    handler.clear_queue = lambda: cleared.append(True)
-
-    await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert cleared == []
-    assert _tools["stay_quiet"].runs == 1
-
-
 @pytest.mark.asyncio
 async def test_a_bare_tag_then_words_in_the_next_delta_is_spoken_whole(
     monkeypatch: Any,
@@ -5042,205 +4350,6 @@ async def test_a_bare_tag_then_words_in_the_next_delta_is_spoken_whole(
     assert len(_frames(handler)) == 2
     assert tools["stay_quiet"].runs == 0
     assert seen == [("assistant", "Sure, it leaves at three.", True, None)]
-
-
-@pytest.mark.asyncio
-async def test_a_lone_bare_tag_whose_verdict_comes_after_the_short_hold_is_never_voiced(
-    monkeypatch: Any,
-) -> None:
-    """08:55:14: a bare tag's transcript.done came 0.95 s after its first audio."""
-    monkeypatch.setattr(hf_mod, "SPOKEN_ARTIFACT_HOLD_S", 0.05)
-    handler, tools = _leak_session(
-        monkeypatch,
-        (
-            _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-            _said("<stay_quiet/>"),
-            _audio(1, 2),
-            lambda: asyncio.sleep(0.15),
-            _FakeEvent("response.output_audio_transcript.done", transcript="<stay_quiet/>"),
-        ),
-    )
-    cleared: list[bool] = []
-    handler.clear_queue = lambda: cleared.append(True)
-
-    await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert cleared == []
-    assert tools["stay_quiet"].runs == 1
-
-
-@pytest.mark.asyncio
-async def test_a_spoken_name_is_never_voiced_when_its_verdict_comes_after_the_short_hold(
-    monkeypatch: Any,
-) -> None:
-    """08:33:49: "Stay quiet." is decided only by transcript.done, which follows its audio."""
-    monkeypatch.setattr(hf_mod, "SPOKEN_ARTIFACT_HOLD_S", 0.05)
-    handler, _tools = _leak_session(
-        monkeypatch,
-        (
-            _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-            _said("Stay quiet."),
-            _audio(1, 2),
-            lambda: asyncio.sleep(0.15),
-            _audio(3, 4),
-            _FakeEvent("response.output_audio.done"),
-            _FakeEvent("response.output_audio_transcript.done", transcript="Stay quiet."),
-        ),
-    )
-    cleared: list[bool] = []
-    handler.clear_queue = lambda: cleared.append(True)
-
-    await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert cleared == []
-
-
-@pytest.mark.asyncio
-async def test_the_spoken_name_hold_is_bounded(monkeypatch: Any) -> None:
-    """A reply that stays "Stay" with no verdict plays after SPOKEN_NAME_HOLD_S."""
-    monkeypatch.setattr(hf_mod, "SPOKEN_ARTIFACT_HOLD_S", 0.05)
-    monkeypatch.setattr(hf_mod, "SPOKEN_NAME_HOLD_S", 0.2)
-    sizes: list[int] = []
-    handler: HuggingFaceRealtimeHandler
-    events = (
-        _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-        _said("Stay"),
-        _audio(1, 2),
-        lambda: asyncio.sleep(0.1),
-        lambda: sizes.append(handler.output_queue.qsize()),  # past the short hold: held
-        lambda: asyncio.sleep(0.2),
-        lambda: sizes.append(handler.output_queue.qsize()),  # past the bound: released
-    )
-    handler, _tools = _leak_session(monkeypatch, events)
-
-    await _run_with_leaks(handler)
-
-    assert sizes == [0, 1]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "text", ["Sure.", "Stay calm, it's fine", "I'll stay quiet while you two talk."]
-)
-async def test_ordinary_replies_are_released_at_once(monkeypatch: Any, text: str) -> None:
-    sizes: list[int] = []
-    handler: HuggingFaceRealtimeHandler
-    events = (
-        _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-        _said(text),
-        _audio(1, 2),
-        lambda: sizes.append(handler.output_queue.qsize()),
-        _FakeEvent("response.output_audio_transcript.done", transcript=text),
-    )
-    handler, _tools = _leak_session(monkeypatch, events)
-
-    await _run_with_leaks(handler)
-
-    assert sizes == [1]
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("transcript", ["<stay quiet/>", "<speak><stay_quiet/></speak>"])
-async def test_a_spaced_or_ssml_wrapped_tool_tag_is_cut_with_no_audio(
-    monkeypatch: Any, transcript: str
-) -> None:
-    handler, tools = _leak_session(monkeypatch, _reply_events(transcript, audio_first=False))
-    cleared: list[bool] = []
-    handler.clear_queue = lambda: cleared.append(True)
-
-    await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert cleared == []
-    assert tools["stay_quiet"].runs == 1
-
-
-@pytest.mark.asyncio
-async def test_a_tag_call_then_words_in_the_next_delta_is_spoken_whole(
-    monkeypatch: Any,
-) -> None:
-    text = "<call:stay_quiet/> Sure, it leaves at three."
-    handler, tools = _leak_session(
-        monkeypatch,
-        (
-            _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-            _said("<call:stay_quiet/>"),
-            _audio(1, 2),
-            _said(" Sure, it leaves at three."),
-            _audio(3, 4),
-            _FakeEvent("response.output_audio_transcript.done", transcript=text),
-        ),
-    )
-    seen: list[tuple[Any, ...]] = []
-    handler.set_transcript_observer(lambda *args: seen.append(args))
-
-    await _run_with_leaks(handler)
-
-    assert len(_frames(handler)) == 2
-    assert tools["stay_quiet"].runs == 0
-    assert seen == [("assistant", "Sure, it leaves at three.", True, None)]
-
-
-@pytest.mark.asyncio
-async def test_a_lone_tag_call_whose_verdict_comes_after_the_short_hold_is_never_voiced(
-    monkeypatch: Any,
-) -> None:
-    """08:42:55: "<call:stay_quiet/>"'s transcript.done came 0.42 s after its first audio."""
-    monkeypatch.setattr(hf_mod, "SPOKEN_ARTIFACT_HOLD_S", 0.05)
-    handler, tools = _leak_session(
-        monkeypatch,
-        (
-            _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-            _said("<call:stay_quiet/>"),
-            _audio(1, 2),
-            lambda: asyncio.sleep(0.15),
-            _FakeEvent(
-                "response.output_audio_transcript.done",
-                transcript="<call:stay_quiet/>",
-            ),
-        ),
-    )
-    cleared: list[bool] = []
-    handler.clear_queue = lambda: cleared.append(True)
-
-    await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert cleared == []
-    assert tools["stay_quiet"].runs == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "transcript",
-    [
-        "<call:stay_quiet></call>",
-        '<call:stay_quiet{reason:<|"|>side talk<|"|>}/>',
-        '<call:stay_quiet{reason:<|"|>' + "side talk " * 22 + '<|"|>}/>',
-    ],
-)
-async def test_a_finished_tag_call_of_any_form_is_never_voiced(
-    monkeypatch: Any, transcript: str
-) -> None:
-    monkeypatch.setattr(hf_mod, "SPOKEN_ARTIFACT_HOLD_S", 0.05)
-    handler, tools = _leak_session(
-        monkeypatch,
-        (
-            _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-            _said(transcript),
-            _audio(1, 2),
-            lambda: asyncio.sleep(0.15),
-            _FakeEvent("response.output_audio_transcript.done", transcript=transcript),
-        ),
-    )
-    cleared: list[bool] = []
-    handler.clear_queue = lambda: cleared.append(True)
-    await _run_with_leaks(handler)
-    assert _frames(handler) == []
-    assert cleared == []
-    assert tools["stay_quiet"].runs == 1
 
 
 def test_the_session_config_keeps_when_the_companions_block_was_read(monkeypatch: Any) -> None:
@@ -5340,10 +4449,10 @@ async def test_an_interrupt_drops_reply_audio_still_held() -> None:
     handler = _plain_handler()
     handler.connection = AsyncMock()
     handler._response_done_event.clear()
-    handler._gate_start()
-    handler._gate_audio((handler.SAMPLE_RATE, np.array([[1, 2]], dtype=np.int16)))
+    handler._gate.response_created()
+    handler._gate.take_sound((handler.SAMPLE_RATE, np.array([[1, 2]], dtype=np.int16)))
     await handler.cancel_response()
-    handler._gate_release("pass")
+    handler._gate.response_done()
     assert _frames(handler) == []
     handler.connection.response.cancel.assert_awaited_once()
 
@@ -5524,70 +4633,6 @@ async def test_a_cancelled_reply_that_promised_a_lookup_gets_no_nudge(
     assert _kinds(sent) == []
 
 
-# 11-08 08:37:56: plain-text reasoning, its header split across deltas. Invented text.
-@pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "deltas",
-    [
-        ("<thou", "ght\nThink", "ing Pro", "cess:\n1. Current state: ", "asked about soup."),
-        ("Thin", "king", " Process", ":", "\n1. Current state: asked about soup."),
-        ("**Th", "ought Pro", "cess**", "\nThey asked about soup."),
-    ],
-)
-async def test_plain_reasoning_split_across_deltas_is_cut_and_marked(
-    monkeypatch: Any, deltas: tuple[str, ...]
-) -> None:
-    handler, _ = _leak_session(monkeypatch, _streamed(*deltas))
-    seen: list[tuple[Any, ...]] = []
-    handler.set_transcript_observer(lambda *args: seen.append(args))
-
-    await _run_with_leaks(handler)
-
-    assert _frames(handler) == []
-    assert seen == [("assistant", "".join(deltas), True, "thinking")]
-
-
-@pytest.mark.asyncio
-async def test_a_reply_that_starts_like_a_header_plays_whole(monkeypatch: Any) -> None:
-    deltas = ("Thinking", " of pancakes", ", honestly.")
-    handler, _ = _leak_session(monkeypatch, _streamed(*deltas))
-
-    await _run_with_leaks(handler)
-
-    assert len(_frames(handler)) == len(deltas)
-
-
-@pytest.mark.asyncio
-async def test_reasoning_found_after_the_hold_released_its_audio_flushes_the_player(
-    monkeypatch: Any,
-) -> None:
-    """ "<" holds, the timeout releases its audio, then the thought marker cuts and flushes.
-
-    "<" could start "<call:", so it waits the spoken-name hold too."""
-    monkeypatch.setattr(hf_mod, "SPOKEN_ARTIFACT_HOLD_S", 0.05)
-    monkeypatch.setattr(hf_mod, "SPOKEN_NAME_HOLD_S", 0.05)
-    handler = _session_handler(
-        monkeypatch,
-        (
-            _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
-            _said("<"),
-            _audio(1, 2),
-            lambda: asyncio.sleep(0.15),
-            _said("thought\nThinking Process:"),
-            _audio(3, 4),
-        ),
-    )
-    cleared: list[bool] = []
-    handler.clear_queue = lambda: cleared.append(True)
-
-    await handler._run_realtime_session()
-
-    assert cleared == [True]
-    assert [list(a.reshape(-1)) for _r, a in _frames(handler)] == [
-        [1, 2]
-    ]  # released before the cut; the fake flush drained nothing, later audio dropped
-
-
 # --- the leaked reply's scrub (11-11: a leak kept in the backend's history brings the next) ---
 
 
@@ -5610,11 +4655,6 @@ class _ScrubConnection:
         self.sent.append(("delete", kw["item_id"]))
 
 
-async def _scrubbed(handler: HuggingFaceRealtimeHandler) -> None:
-    """Wait for the scrubs the handler started."""
-    await asyncio.gather(*list(handler._leak_tasks))
-
-
 def _scrub_done(*ids: str, tag: Any = None) -> Any:
     """A response.done listing assistant message items `ids` (and a function call)."""
     output = [SimpleNamespace(type="message", id=i) for i in ids]
@@ -5622,47 +4662,6 @@ def _scrub_done(*ids: str, tag: Any = None) -> Any:
     return _FakeEvent(
         "response.done", response=SimpleNamespace(metadata=tag, output=output, status="completed")
     )
-
-
-@pytest.mark.asyncio
-async def test_a_reply_with_markup_is_deleted_at_its_end_and_nothing_put_back() -> None:
-    """LeakScrub.tla, design atdonedel: a put-back created unheard words after a barge-in."""
-    handler = _plain_handler()
-    handler.connection = conn = _ScrubConnection()
-    handler._prune.items["it1"] = 1.0
-    handler._gate_text = '<tool_code> express(feeling="happy") </tool_code> Fun!'
-    await handler._scrub_at_done(_scrub_done("it1"))
-    assert conn.sent == [("delete", "it1")]
-    assert "it1" not in handler._prune.items  # the pruner never deletes it again
-
-
-@pytest.mark.asyncio
-async def test_a_cut_reply_is_deleted_too() -> None:
-    handler = _plain_handler()
-    handler.connection = conn = _ScrubConnection()
-    handler._gate_cut_kind, handler._gate_text = "leaked tool call", "<call:recall{}/>"
-    await handler._scrub_at_done(_scrub_done("it2"))
-    assert conn.sent == [("delete", "it2")]
-
-
-@pytest.mark.asyncio
-async def test_a_clean_reply_and_an_out_of_band_one_stay() -> None:
-    handler = _plain_handler()
-    handler.connection = conn = _ScrubConnection()
-    handler._gate_text = "Hello there."
-    await handler._scrub_at_done(_scrub_done("it3"))
-    handler._gate_text = "<tool_code> x() </tool_code> Hi."
-    handler._gate_cut_kind = "leaked tool call"
-    await handler._scrub_at_done(_scrub_done("it4", tag={"companion": "greeting"}))
-    assert conn.sent == []
-
-
-@pytest.mark.asyncio
-async def test_the_session_end_scrubs_nothing() -> None:
-    handler = _plain_handler()
-    handler.connection = None
-    handler._gate_cut_kind = "leaked tool call"
-    await handler._scrub_at_done(_scrub_done("it5"))  # no connection, nothing to send to
 
 
 @pytest.mark.asyncio
@@ -5680,9 +4679,29 @@ async def test_a_session_deletes_a_leaked_reply_before_the_response_is_done(
     async def scrub(event: Any) -> None:
         order.append(("scrub", handler._response_done_event.is_set()))
 
-    monkeypatch.setattr(handler, "_scrub_at_done", scrub)
+    monkeypatch.setattr(handler._leaks, "scrub", scrub)
     await handler._run_realtime_session()
     assert order == [("scrub", False)]
+
+
+@pytest.mark.asyncio
+async def test_a_clean_reply_and_an_out_of_band_one_stay(monkeypatch: Any) -> None:
+    """Neither is deleted: one has no markup, and the other was never in the talk."""
+    clean = _reply_events("Hello there.", audio_first=False)
+    greeting = {"companion": "greeting"}
+    outside = [
+        _FakeEvent("response.created", response=SimpleNamespace(metadata=greeting)),
+        *_reply_events("<tool_code> x() </tool_code> Hi.", audio_first=False)[1:-1],
+        _scrub_done("it4", tag=greeting),
+    ]
+    handler = _session_handler(monkeypatch, (*clean[:-1], _scrub_done("it3"), *outside))
+    handler.clear_queue = lambda: None
+    scrub = AsyncMock()
+    monkeypatch.setattr(handler._leaks, "scrub", scrub)
+
+    await handler._run_realtime_session()
+
+    scrub.assert_not_awaited()
 
 
 @pytest.mark.asyncio
@@ -5707,132 +4726,6 @@ async def test_a_delete_of_a_gone_item_wakes_no_waiting_response(monkeypatch: An
 
 
 @pytest.mark.asyncio
-async def test_a_leaked_express_runs_with_its_feeling(monkeypatch: Any) -> None:
-    """Its face shows the feeling the reply wrote (11-11)."""
-    handler = _plain_handler()
-    handler.connection = _ScrubConnection()
-    ran: list = []
-
-    async def express(deps: Any, **kw: Any) -> dict:
-        ran.append(kw)
-        return {"ok": True}
-
-    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"express": express})
-    said = '<tool_code> express(feeling="happy", intensity=0.6) </tool_code> Fun!'
-    handler._scrub_leak("it6", said, "Fun!")
-    await _scrubbed(handler)
-    assert ran == [{"feeling": "happy", "intensity": 0.6}]
-
-
-@pytest.mark.asyncio
-async def test_the_2113_interact_reply_runs_express_and_is_deleted(
-    monkeypatch: Any, caplog: Any
-) -> None:
-    """11-11 21:13: the alarm named "interact" and the reply was spoken; now it is cut, its
-    express runs with the feeling it wrote, and it leaves the backend's history."""
-    handler = _plain_handler()
-    handler.connection = conn = _ScrubConnection()
-    ran: list = []
-
-    async def express(deps: Any, **kw: Any) -> dict:
-        ran.append(kw)
-        return {"ok": True}
-
-    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"express": express})
-    said = '<p> <interact> <call name="express" args="{feeling: \'curiosity\', intensity: 0.4}"/>'
-    verdict = hf_mod.judge(said, hf_mod.ToolNames([("express", False)]), final=True)
-    assert verdict.tool == "express"
-    handler._gate_cut_kind, handler._gate_text = verdict.kind, said
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        handler._scrub_leak("it10", said, "")
-    await _scrubbed(handler)
-    await handler._scrub_at_done(_scrub_done("it10"))
-    assert ran == [{"feeling": "curiosity", "intensity": 0.4}]
-    assert conn.sent == [("delete", "it10")]
-    assert "does not know" not in caplog.text
-
-
-@pytest.mark.asyncio
-@pytest.mark.parametrize("tail", ["", " That was fun!"])
-async def test_the_2113_shape_streamed_is_cut_before_any_audio_and_runs_express_once(
-    monkeypatch: Any, tail: str
-) -> None:
-    """The review of 1ccb9f8, 6: the live shape through _gate_transcript one character at a
-    time, alone and followed by words, with audio held from the start."""
-    handler = _plain_handler()
-    handler.connection = _ScrubConnection()
-    handler.clear_queue = lambda: None
-    handler._gate_tools = hf_mod.ToolNames([("express", False), ("music", False)])
-    ran: list = []
-
-    async def express(deps: Any, **kw: Any) -> dict:
-        ran.append(kw)
-        return {"ok": True}
-
-    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"express": express})
-    said = (
-        '<p> <interact> <call name="express" args="{feeling: \'curiosity\', intensity: 0.4}"/>'
-        + tail
-    )
-    handler._gate_start()
-    handler._gate_audio((24000, np.array([1, 2], dtype=np.int16)))
-    for k in range(1, len(said) + 1):
-        handler._gate_transcript(said[:k])
-        assert _frames(handler) == [], said[:k]
-    handler._gate_transcript(said, final=True)
-    handler._gate_audio((24000, np.array([3, 4], dtype=np.int16)))
-    assert _frames(handler) == []
-    assert handler._gate_cut_kind == "leaked tool call"
-    handler._scrub_leak("it14", said, said)
-    await _scrubbed(handler)
-    assert ran == [{"feeling": "curiosity", "intensity": 0.4}]
-
-
-@pytest.mark.asyncio
-async def test_a_reply_with_markup_the_gate_passed_raises_the_alarm(caplog: Any) -> None:
-    """11-11: <tool_code> led 22 replies before anyone knew; now the first one says so."""
-    handler = _plain_handler()
-    handler.connection = _ScrubConnection()
-    reports = _capture_tool_reports(handler)
-    said = "<new_wrapper> something(1) </new_wrapper> Hello."
-    with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
-        handler._scrub_leak("it7", said, said)
-    assert "reply markup the gate does not know: new_wrapper" in caplog.text
-    assert [r["status"] for r in reports] == ["unrecognised shape"]
-    clean = _plain_handler()
-    clean_reports = _capture_tool_reports(clean)
-    clean._scrub_leak("it8", "Hello there.", "Hello there.")
-    assert clean_reports == []
-
-
-@pytest.mark.asyncio
-async def test_markup_after_the_release_is_still_scrubbed() -> None:
-    """LeakScrub.tla: with no transcript.done, markup that came after the gate released the
-    reply went unseen, so the reply stayed in the talk."""
-    handler = _plain_handler()
-    handler.connection = conn = _ScrubConnection()
-    handler._gate = "pass"
-    handler._gate_transcript("Sure, here it is. <tool_code> express() </tool_code>")
-    await handler._scrub_at_done(_scrub_done("it9"))
-    assert conn.sent == [("delete", "it9")]
-
-
-@pytest.mark.asyncio
-async def test_a_reply_cancelled_inside_a_tag_is_scrubbed() -> None:
-    """The 11-11 review, F3: a barge-in mid-tag leaves an unclosed fragment, which
-    `without_calls` keeps, so the heard part stayed in the talk tag and all."""
-    handler = _plain_handler()
-    handler.connection = conn = _ScrubConnection()
-    handler._gate = "pass"
-    handler._gate_transcript("Sure. <tool_code> express(")
-    await handler._scrub_at_done(_scrub_done("it10"))
-    assert conn.sent == [("delete", "it10")]
-    handler._gate_transcript("I like music (jazz")  # an open bracket in words stays
-    await handler._scrub_at_done(_scrub_done("it11"))
-    assert conn.sent == [("delete", "it10")]
-
-
-@pytest.mark.asyncio
 async def test_markup_in_deltas_after_the_release_is_scrubbed_in_a_session(
     monkeypatch: Any,
 ) -> None:
@@ -5850,13 +4743,13 @@ async def test_markup_in_deltas_after_the_release_is_scrubbed_in_a_session(
     handler = _session_handler(monkeypatch, events)
     handler.clear_queue = lambda: None
     conn = _ScrubConnection()
-    real = handler._scrub_at_done
+    real = handler._leaks.scrub
 
     async def scrub(event: Any) -> None:
         handler.connection = conn
         await real(event)
 
-    monkeypatch.setattr(handler, "_scrub_at_done", scrub)
+    monkeypatch.setattr(handler._leaks, "scrub", scrub)
     await handler._run_realtime_session()
     assert _no_tails(conn.sent) == [("delete", "it12")]
 
@@ -5875,13 +4768,13 @@ async def test_a_session_reply_ending_in_an_open_tag_is_scrubbed(monkeypatch: An
     handler = _session_handler(monkeypatch, events)
     handler.clear_queue = lambda: None
     conn = _ScrubConnection()
-    real = handler._scrub_at_done
+    real = handler._leaks.scrub
 
     async def scrub(event: Any) -> None:
         handler.connection = conn
         await real(event)
 
-    monkeypatch.setattr(handler, "_scrub_at_done", scrub)
+    monkeypatch.setattr(handler._leaks, "scrub", scrub)
     await handler._run_realtime_session()
     assert _no_tails(conn.sent) == [("delete", "it13")]
 

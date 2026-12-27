@@ -48,18 +48,11 @@ from reachy_mini_conversation_app.conversation_handler import (
     HandlerOutput,
     drop_pending_responses,
 )
-from reachy_mini_conversation_app.output_gate import (  # noqa: F401  (spoken_artifact: tests)
+from reachy_mini_conversation_app.leaked_markup import LeakedMarkup, leakable_names
+from reachy_mini_conversation_app.output_gate import (
     CUT,
     CUT_AND_EXECUTE,
-    PLAY,
-    PLAY_AND_LOG,
-    UNDECIDED,
-    ToolNames,
-    Verdict,
-    ends_in_open_call,
     judge,
-    leaked_express,
-    spoken_artifact,
     without_calls,
     without_ssml,
 )
@@ -69,6 +62,7 @@ from reachy_mini_conversation_app.prompts import (
     get_thought_instructions,
     read_session_block,
 )
+from reachy_mini_conversation_app.reply_gate import ReplyGate
 from reachy_mini_conversation_app.response_requests import (
     ANNOUNCEMENT,
     FILLER_TAG,
@@ -106,28 +100,10 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-# Markup the gate does not know (11-11): an angle tag of a plain name, or a call wrapper's name.
-UNKNOWN_MARKUP = re.compile(
-    r"<\s*/?\s*([A-Za-z_]{3,20})\s*/?\s*>|\b(tool_code|tool_call|function_call)\b", re.I
-)
-
 _RESPONSE_DONE_TIMEOUT: Final[float] = 30.0
 _RESPONSE_REJECTION_RETRY_DELAY: Final[float] = 0.5
 MID_REPLY_LEFT_S = 0.5  # a barge-in this far from his reply's end cut it mid-way
 _OWED_OUTPUT_TIMEOUT: float = _RESPONSE_DONE_TIMEOUT  # longest hold of an in-band create
-# Tools taken off the list whose leaked names the gate still cuts, as leak-safe (2026-10-21: idle_do_nothing
-# left the list, but the model leaked it 8 times in the week before and may say it from habit).
-RETIRED_LEAK_SAFE = ("idle_do_nothing",)
-
-
-def gate_tool_names(tool_specs: list[ToolSpec], registry: dict[str, Any]) -> ToolNames:
-    """Build the output gate's names: the session's tools, leak_safe from each tool's class, then the retired ones."""
-    loaded = [
-        (spec["name"], bool(getattr(registry.get(spec["name"]), "leak_safe", False)))
-        for spec in tool_specs
-    ]
-    names = {name for name, _ in loaded}
-    return ToolNames(loaded + [(name, True) for name in RETIRED_LEAK_SAFE if name not in names])
 
 
 def to_realtime_tools_config(tool_specs: list[ToolSpec]) -> RealtimeToolsConfigParam:
@@ -331,19 +307,6 @@ def context_dropped(base: int | None, peak: int | None, tokens: int) -> bool:
     return tokens < peak - CONTEXT_DROP_TOKENS and tokens <= base + CONTEXT_DROP_TOKENS
 
 
-# The audio cut (2026-10-16): the output gate (output_gate.py) judges each reply's
-# transcript as it streams; audio that arrives first is held for at most
-# SPOKEN_ARTIFACT_HOLD_S, then released.
-SPOKEN_ARTIFACT_HOLD_S = 0.3
-# A reply that is so far a tool's bare tag ("<stay_quiet/>", "<sta") or its name in words
-# that is cut when said alone ("Stay quiet.", "Stay") is judged only on its whole
-# transcript, as words may follow; transcript.done comes after the audio, so it is held
-# to this bound instead (11-07). On 11-07 a bare tag's transcript.done came 0.11-0.95 s
-# after its first audio; three spoken-name leaks on 11-04 and 11-05 were cut 0.37-0.48 s
-# after theirs, past the short hold.
-SPOKEN_NAME_HOLD_S = 1.5
-
-
 # The tool-call-log brief (2026-10-11): one /rpc notification per finished (or
 # refused) tool call -- console.py's _dispatch_tool_call sends it as
 # "conversation.tool" -- so the supervisor can keep a durable record
@@ -542,25 +505,19 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # reports, drained through console.py's /rpc dispatch (see set_tool_call_observer).
         self._tool_report_queue: deque[dict[str, Any]] = deque(maxlen=TOOL_REPORT_QUEUE_MAX)
         self._tool_reports_dropped = 0
-        # The audio cut: this response's gate ("pass", "hold", "open" or "cut"), its
-        # transcript so far, audio held back, whether any was released, and the timer.
-        self._gate = "pass"
-        self._gate_text = ""
-        self._gate_held: list[tuple[int, NDArray[np.int16]]] = []
-        self._gate_released = False
-        self._gate_name_wait = False  # undecided on a spoken name: the longer hold
-        self._gate_held_at = 0.0
-        self._gate_timer: asyncio.Task[None] | None = None
-        # The output gate's tool names (the live registry, at each session open), the
-        # kind of this response's cut (the transcript notification's mark), and the
-        # leaked calls of leak_safe tools still running.
-        self._gate_tools = ToolNames()
-        self._gate_cut_kind: str | None = None
-        # Whether this response's transcript.done came, and whether it had any audio: the
-        # response.done fallback is logged when a reply had none (the owner, 2026-10-17).
-        self._gate_transcript_done = False
-        self._gate_had_audio = False
-        self._leak_tasks: set[asyncio.Task[None]] = set()
+        self._leaks = LeakedMarkup(
+            deps,
+            self._prune,
+            tools=ports.tools,
+            connection=lambda: self.connection,
+            report=self._report_tool_call,
+            add_note=self.add_note,
+        )
+        self._gate = ReplyGate(
+            self._leaks,
+            play=lambda frame: self.output_queue.put_nowait(frame),
+            flush=self._flush_player,
+        )
 
     @staticmethod
     def _sanitize_tool_result_for_model(
@@ -978,275 +935,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """
         await self.pending_responses.put(kwargs)
 
-    # --- the audio cut (2026-10-16) -----------------------------------------------------
-    #
-    # States: "hold" (a response started, nothing decided: audio waits), "open" (released
-    # by the timeout, still undecided: audio plays, a late artifact flushes it), "pass"
-    # (a reply, or no response being tracked: audio plays) and "cut" (audio dropped).
-
-    def _gate_cancel_timer(self) -> None:
-        if self._gate_timer is not None and not self._gate_timer.done():
-            self._gate_timer.cancel()
-        self._gate_timer = None
-
-    def _gate_start(self) -> None:
-        """Hold a new response's audio until its transcript decides."""
-        self._gate_cancel_timer()
-        self._gate = "hold"
-        self._gate_text = ""
-        self._gate_cut_kind = None
-        self._gate_transcript_done = False
-        self._gate_had_audio = False
-        self._gate_held = []
-        self._gate_released = False
-        self._gate_name_wait = False
-
-    def _gate_release(self, state: str) -> None:
-        """Queue the held audio in order, in one synchronous burst, and move to ``state``."""
-        self._gate_cancel_timer()
-        if self._gate_held:
-            logger.debug(
-                "reply audio held %.0f ms before its transcript decided",
-                (time.monotonic() - self._gate_held_at) * 1000,
-            )
-            self._gate_released = True
-        for frame in self._gate_held:
-            self.output_queue.put_nowait(frame)
-        self._gate_held = []
-        self._gate = state
-
-    def _gate_drop_held(self) -> None:
-        """Drop audio not yet released (a barge-in or a closed session): it is never played."""
-        self._gate_cancel_timer()
-        self._gate_held = []
-
-    def _gate_cut(self, verdict: Verdict) -> None:
-        kind = verdict.kind or "leaked tool call"
-        logger.warning("spoken artifact cut (%s): %r", kind, self._gate_text.strip())
-        self._gate_cut_kind = kind
-        for call in verdict.calls:
-            self._gate_leak(call)
-        self._gate_cancel_timer()
-        self._gate_held = []
-        self._gate = "cut"
-        # Flush only what this response put on the player: a cut of held audio alone
-        # leaves the end of the previous reply playing. The console marks the flushed
-        # reply as dropped (ReplyTracker.flushed), never unheard.
-        if self._gate_released and self.clear_queue:
-            self.clear_queue()
-
-    def _gate_transcript(self, text: str, final: bool = False) -> None:
-        """Judge the response's transcript so far: release on a reply, cut an artifact, else
-        wait. `final` is the whole transcript: a bare tool name is judged only on it.
-        """
-        if self._gate == "cut":
-            return
-        self._gate_text = text  # after the release too: the scrub reads it at response.done (11-11)
-        if self._gate == "pass" and not final:
-            return
-        verdict = judge(text, self._gate_tools, final=final)
-        self._gate_name_wait = verdict.waits_on_name
-        if verdict.action == PLAY_AND_LOG:
-            for call in verdict.calls:
-                self._gate_leak(call)
-        elif self._gate == "pass" and verdict.action in (CUT, CUT_AND_EXECUTE):
-            # Already heard, so too late to cut: counted as played, never run (10-20 22:59:
-            # a bare express{...} left no gate event at all).
-            for heard in verdict.calls:
-                self._gate_leak(
-                    Verdict(
-                        PLAY_AND_LOG,
-                        kind=heard.kind,
-                        tool=heard.tool,
-                        shape=heard.shape,
-                    )
-                )
-        if self._gate not in ("hold", "open"):
-            return
-        if verdict.action in (CUT, CUT_AND_EXECUTE):
-            self._gate_cut(verdict)
-        elif verdict.action != UNDECIDED:
-            self._gate_release("pass")
-
-    SSML_NOTE = (
-        "Your last reply was wrapped in markup such as <speak>...</speak>, and your voice read "
-        "the tags aloud as words. Write plain spoken words only, never tags."
-    )
-
-    def _ssml_spoken(self, text: str) -> str:
-        """A reply's transcript without SSML-like tags. A tagged reply is counted and logged;
-        the first in a session also gets a note to the model, so it stops copying its own
-        tagged replies (11-03 19:31, four in a row). The audio was already spoken.
-        """
-        cleaned, n = without_ssml(text)
-        if not n:
-            return text
-        self._ssml_replies = getattr(self, "_ssml_replies", 0) + 1
-        logger.warning("SSML markup spoken in a reply: %d tag(s); %d tagged reply(s) so far",
-                       n, self._ssml_replies)  # fmt: skip
-        session = id(self.connection)
-        if getattr(self, "_ssml_noted", None) != session:
-            self._ssml_noted = session
-            self.add_note(self.SSML_NOTE)
-        return cleaned
-
-    def _gate_leak(self, verdict: Verdict) -> None:
-        """Log one leaked call, report it (source "leaked"), and run it if leak_safe."""
-        name = verdict.tool or ""
-        if verdict.action == PLAY_AND_LOG:
-            logger.warning("possible leaked tool call: %s (%s) played", name, verdict.shape)
-            self._report_tool_call(self._leak_report(name, "played"))
-            return
-        executed = verdict.action == CUT_AND_EXECUTE
-        logger.warning("leaked tool call: %s (%s) cut; executed=%s", name, verdict.shape, executed)
-        if not executed:
-            self._report_tool_call(self._leak_report(name, "cut"))
-            return
-        task = asyncio.create_task(self._run_leaked_tool(name))
-        self._leak_tasks.add(task)
-        task.add_done_callback(self._leak_tasks.discard)
-
-    def _scrub_leak(self, item_id: str | None, said: str, kept: str) -> None:
-        """At a reply's transcript: run a leaked express, or raise the alarm on markup the gate
-        passed. The scrub itself waits for the response's end (`_scrub_at_done`).
-        """
-        if not self._gate_cut_kind and kept == said:
-            self._unknown_markup(said)
-            return
-        self._run_leaked_express(said)
-
-    async def _scrub_at_done(self, event: Any) -> None:
-        """Take a reply with markup out of the backend's history at its response.done (11-11,
-        docs/formal/conversation LeakScrub.tla, design `atdonedel`): Gemma copies its own recent
-        replies, so one kept leak brings the next. Only deletes, by the ids response.done lists:
-        putting the clean words back created words nobody heard after a barge-in, and doubled a
-        reply on a deferred route. Sent before the next response.create can be, so the delete is
-        not deferred into it. An out-of-band response (the greeting, a filler) is in no history.
-        Judged from the response's own text, so a reply with no transcript.done is scrubbed too.
-        Ids only are logged.
-        """
-        conn = self.connection
-        if conn is None or not is_in_band(event):
-            return
-        text = self._gate_text or ""
-        marked = text and (
-            without_calls(text, self._gate_tools) != text
-            or ends_in_open_call(text, self._gate_tools)
-        )
-        if not (self._gate_cut_kind or marked):
-            return
-        response = getattr(event, "response", None)
-        ids = [
-            i for item in (getattr(response, "output", None) or [])
-            if getattr(item, "type", None) == "message" and (i := getattr(item, "id", None))
-        ]  # fmt: skip
-        for item_id in ids:
-            try:
-                await conn.conversation.item.delete(item_id=item_id)
-                self._prune.forget(item_id)
-                logger.info("leaked reply %s scrubbed from the talk", item_id)
-            except Exception:
-                logger.exception("leaked reply %s: not scrubbed", item_id)
-
-    def _unknown_markup(self, said: str) -> None:
-        """Raise the alarm on a reply that carries markup the gate passed (11-11: a new shape
-        led 22 replies with no gate line). Only the tags' own names are logged.
-        """
-        tags = sorted({m.group(1) or m.group(2) for m in UNKNOWN_MARKUP.finditer(said)})
-        if not tags:
-            return
-        logger.warning("reply markup the gate does not know: %s", ", ".join(tags))
-        self._report_tool_call(self._leak_report(tags[0], "unrecognised shape"))
-
-    def _run_leaked_express(self, said: str) -> None:
-        """Run an express call the model wrote as text, with its arguments (11-11): it has no
-        call_id, so nothing goes back to the server; express checks its own arguments.
-        """
-        args = leaked_express(said)
-        tool = core_tools.get_tools().get("express") if args else None
-        if tool is None:
-            return
-
-        async def run() -> None:
-            started, status, error = time.monotonic(), "ok", None
-            try:
-                await tool(self.deps, **args)
-            except Exception as exc:  # a report, never a crash
-                status, error = "error", f"{type(exc).__name__}: {exc}"
-                logger.warning("leaked express: failed: %s", error)
-            logger.info("leaked express: run from the reply's text (%s)", status)
-            self._report_tool_call(
-                self._leak_report("express", status, (time.monotonic() - started) * 1000, error)
-            )
-
-        task = asyncio.create_task(run())
-        self._leak_tasks.add(task)
-        task.add_done_callback(self._leak_tasks.discard)
-
-    def _leak_report(
-        self, name: str, status: str, ms: float = 0.0, error: str | None = None
-    ) -> dict[str, Any]:
-        return {
-            "name": name,
-            "args": {},
-            "status": status,
-            "error": error,
-            "ms": round(ms, 1),
-            "result_bytes": 0,
-            "background": False,
-            "session": self.connection is not None,
-            "source": "leaked",
-            "turn_id": None,
-        }
-
-    async def _run_leaked_tool(self, name: str) -> None:
-        """Run a leak_safe tool the model wrote as text, locally: it has no call_id, so
-        nothing goes back to the server.
-        """
-        tool = core_tools.get_tools().get(name)
-        if tool is None and name in RETIRED_LEAK_SAFE:
-            logger.debug("leaked tool call: %s is retired; cut, not run", name)
-            return
-        started = time.monotonic()
-        status, error = "ok", None
-        try:
-            if tool is None:
-                raise LookupError(f"unknown tool: {name}")
-            await tool(self.deps)
-        except Exception as exc:  # a report, never a crash
-            status, error = "error", f"{type(exc).__name__}: {exc}"
-            logger.warning("leaked tool call: %s failed: %s", name, error)
-        self._report_tool_call(
-            self._leak_report(name, status, (time.monotonic() - started) * 1000, error)
-        )
-
-    def _gate_audio(self, frame: tuple[int, NDArray[np.int16]]) -> None:
-        self._gate_had_audio = True
-        if self._gate == "cut":
-            return
-        if self._gate == "hold":
-            if not self._gate_held:
-                self._gate_held_at = time.monotonic()
-                self._gate_cancel_timer()
-                self._gate_timer = asyncio.create_task(self._gate_timeout())
-            self._gate_held.append(frame)
-            return
-        self.output_queue.put_nowait(frame)
-        if self._gate == "open":
-            self._gate_released = True
-
-    async def _gate_timeout(self) -> None:
-        await asyncio.sleep(SPOKEN_ARTIFACT_HOLD_S)
-        if self._gate == "hold" and self._gate_name_wait:
-            await asyncio.sleep(max(0.0, SPOKEN_NAME_HOLD_S - SPOKEN_ARTIFACT_HOLD_S))
-        if self._gate == "hold":
-            logger.info(
-                "reply audio released after %.0f ms with no verdict (%d chars)",
-                (time.monotonic() - self._gate_held_at) * 1000,
-                len(self._gate_text),
-            )
-            self._gate_timer = None  # this task: not cancelled by the release
-            self._gate_release("open")
+    def _flush_player(self) -> object:
+        """Empty the sound waiting to play, and return what the app says of it (`clear_queue`)."""
+        return self.clear_queue() if self.clear_queue else None
 
     # --- reliable search (the companion, 2026-10-09) ------------------------------------
 
@@ -1266,7 +957,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """Remember a finished response that was heard, for its tools' follow-up."""
         done_id = response_id(event)
         # A cut response was never heard: its tools keep their follow-up.
-        if self._resp_spoke and self._gate != "cut" and done_id is not None:
+        if self._resp_spoke and not self._gate.is_cut and done_id is not None:
             self._spoken_responses.append(done_id)
 
     def _spoke_and_only_gestured(self, completed_tool: ToolNotification) -> bool:
@@ -1461,7 +1152,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         tools get no follow-up reply, done or not. With no response live there is nothing
         to cancel: a cancel then could only land on the next reply.
         """
-        self._gate_drop_held()
+        self._gate.drop_held()
         self._interrupted_id = self._live_response_id
         # The turn is over: a camera picture still being taken for it is canceled and never sent
         # (the companion's unit 62b, Requests.tla NoSendAfterCancel). The tool answers no picture.
@@ -1842,11 +1533,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         )
         written = without_ssml(written)[0].strip()
         reply: str | None = None
-        verdict = judge(written, self._gate_tools, final=True)
+        verdict = judge(written, self._gate.names, final=True)
         if verdict.action in (CUT, CUT_AND_EXECUTE):
             why: str | None = f"gate: {verdict.kind or 'leaked tool call'}"
         else:
-            reply = without_calls(written, self._gate_tools).strip() or None
+            reply = without_calls(written, self._gate.names).strip() or None
             why = None if reply else ("gate: leaked tool call" if written else "no text")
         logger.info("thought %s answered: %s", thought_id, f"{len(reply)} chars" if reply else why)
         if not written:
@@ -2255,8 +1946,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._last_speech_at = time.monotonic()
         self._mark_activity("user_speech_started", getattr(event, "item_id", None))
         self._turn_marks.speech_started()
-        self._gate_drop_held()
-        cut = self.clear_queue() if self.clear_queue else None
+        self._gate.drop_held()
+        cut = self._flush_player()
         if isinstance(cut, tuple) and cut[1] > 0.0:
             logger.info("barge-in: %.1f s of a %.1f s reply unplayed", cut[1], cut[0])
         left = cut[1] if isinstance(cut, tuple) else 0.0
@@ -2316,7 +2007,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             "Tools to be used in conversation: %s",
             [tool["name"] for tool in tool_specs],
         )
-        self._gate_tools = gate_tool_names(tool_specs, core_tools.get_tools())
+        self._gate.session_opened(
+            leakable_names([spec["name"] for spec in tool_specs], self.ports.tools())
+        )
         connect_kwargs: dict[str, Any] = {}
         if self._realtime_connect_query:
             connect_kwargs["extra_query"] = self._realtime_connect_query
@@ -2447,7 +2140,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             self._followup_pending, self._followup_live = False, True
                         self._mark_answers(event)  # before the latency marker below is set
                         self._response_started()
-                        self._gate_start()
+                        self._gate.response_created()
                         self._out_text = ""
                         thought = response_tag(event) == THOUGHT_TAG
                         self._mark_activity("response_created")
@@ -2463,7 +2156,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                                 self._dropped_deltas,
                             )
                             self._dropped_deltas = 0
-                        await self._scrub_at_done(event)  # before a sender can wake (11-11)
+                        if is_in_band(event) and self._gate.is_marked:
+                            await self._leaks.scrub(event)  # before a sender can wake
                         thought = response_tag(event) == THOUGHT_TAG
                         if thought:  # its note, too, goes before a sender can wake
                             await self._thought_done(event)
@@ -2487,28 +2181,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         )
                         usage = getattr(getattr(event, "response", None), "usage", None)
                         self._log_usage(usage)
-                        if not self._gate_had_audio and not thought:
+                        if not self._gate.has_sound and not thought:
                             # A reply with no audio (tool-only): the companion's say waits on
                             # a transcript, so it learns at once that none is coming.
                             self._mark_activity("response_done_silent")
                         if is_in_band(event):
                             self._after_reply(usage)
-                        if not self._gate_transcript_done and (
-                            self._gate_text or self._gate_had_audio
-                        ):
-                            # Parsed by counting: keep the wording. Measuring only; the
-                            # fallback below is unchanged.
-                            logger.warning(
-                                "output gate: reply judged at response.done with no transcript.done "
-                                "(%d chars, audio=%s, gate=%s)",
-                                len(self._gate_text),
-                                self._gate_had_audio,
-                                self._gate,
-                            )
-                        # With no transcript.done this is the whole reply: judged as final (the review).
-                        self._gate_transcript(self._gate_text, final=not self._gate_transcript_done)
-                        if self._gate == "hold":  # no transcript at all: a reply, not an artifact
-                            self._gate_release("pass")
+                        self._gate.response_done()
                         # Before the first await: a finished tool waits on this response's done.
                         self._record_spoken_response(event)
                         await self._response_finished(event)
@@ -2588,21 +2267,18 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     if event.type == "response.output_audio_transcript.delta":
                         if getattr(event, "delta", ""):
                             self._response_spoke()
-                        self._gate_transcript(self._gate_text + (getattr(event, "delta", "") or ""))
+                        self._gate.add_words(getattr(event, "delta", "") or "")
 
                     if event.type == "response.output_audio_transcript.done":
                         self._mark_activity("assistant_transcript_done")
-                        self._gate_transcript_done = True
-                        self._gate_transcript(event.transcript or "", final=True)
+                        self._gate.take_transcript(event.transcript or "")
                         logger.debug(f"Assistant transcript: {event.transcript}")
                         await self.output_queue.put(
                             AdditionalOutputs({"role": "assistant", "content": event.transcript})
                         )
-                        said = event.transcript or ""
-                        said = self._ssml_spoken(said)  # 11-03: "<speak>" read aloud
-                        kept = (
-                            said if self._gate_cut_kind else without_calls(said, self._gate_tools)
-                        )  # 2026-10-20
+                        said = self._leaks.without_tags(event.transcript or "")
+                        was_cut = self._gate.cut_kind is not None
+                        kept = said if was_cut else without_calls(said, self._gate.names)
                         if kept or not said:
                             # rule 5: the item it answered, by this response's own id; after a
                             # barge-in the text is what was generated, not all of it played
@@ -2610,14 +2286,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                                 "assistant",
                                 kept,
                                 final=True,
-                                artifact=self._gate_cut_kind,
+                                artifact=self._gate.cut_kind,
                                 answers=self._answered(getattr(event, "response_id", None)),
                             )
                         else:  # played, but only markup: logged by the supervisor, never kept (the review)
                             self._emit_transcript(
                                 "assistant", said, final=True, artifact="leaked tool call"
                             )
-                        self._scrub_leak(getattr(event, "item_id", None), said, kept)
+                        self._leaks.act_on(said, is_marked=was_cut or kept != said)
                         self._response_transcript(event.transcript or "")
 
                     # Handle audio delta
@@ -2633,7 +2309,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._note_first_audio(getattr(event, "response_id", None))
                         self._response_spoke()
                         self._turn_marks.sound_came()
-                        self._gate_audio((self.SAMPLE_RATE, decoded_pcm))
+                        self._gate.take_sound((self.SAMPLE_RATE, decoded_pcm))
                     # ---- tool-calling plumbing ----
                     if event.type == "response.function_call_arguments.done":
                         self._mark_activity("tool_call_received")
@@ -2705,8 +2381,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     self._session_creates,
                 )
                 # Audio still held belongs to a response this session will not finish.
-                self._gate_drop_held()
-                self._gate = "pass"
+                self._gate.session_closed()
 
                 # Stop the response sender worker.
                 if response_sender_task is not None:
