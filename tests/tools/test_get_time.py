@@ -1,10 +1,10 @@
 """Tests of the tool that tells the time."""
 
 import asyncio
-from typing import Any
 from datetime import UTC, datetime, timedelta
-from zoneinfo import ZoneInfo, available_timezones
+from typing import Any
 from unittest.mock import MagicMock
+from zoneinfo import ZoneInfo, available_timezones
 
 import pytest
 from hypothesis import given, settings
@@ -15,7 +15,6 @@ from reachy_mini_conversation_app.tools import (
 )
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 
-
 MOMENT = datetime(2026, 7, 1, 12, tzinfo=UTC)
 HOUSEHOLD_ZONE = ZoneInfo("America/New_York")
 ZONE_NAMES = st.sampled_from(sorted(available_timezones()))
@@ -24,9 +23,14 @@ KNOWN_NAMES = {name.lower() for name in available_timezones()}
 MOMENTS = st.datetimes(datetime(2000, 1, 1), datetime(2037, 1, 1), timezones=st.just(UTC))
 
 
-def _tell(timezone_name: str = "", compare_name: str = "", moment: datetime = MOMENT) -> dict[str, Any]:
+def _tell(
+    timezone_name: str = "", compare_name: str = "", moment: datetime = MOMENT
+) -> dict[str, Any]:
     return get_time.tell_time(
-        moment, timezone_name=timezone_name, compare_name=compare_name, household_zone=HOUSEHOLD_ZONE
+        moment,
+        timezone_name=timezone_name,
+        compare_name=compare_name,
+        household_zone=HOUSEHOLD_ZONE,
     )
 
 
@@ -50,7 +54,9 @@ def test_any_timezone_gives_its_own_time_for_the_same_moment(moment: datetime, n
 
 @settings(deadline=None)
 @given(moment=MOMENTS, first=ZONE_NAMES, second=ZONE_NAMES)
-def test_the_difference_is_the_negative_of_the_reverse(moment: datetime, first: str, second: str) -> None:
+def test_the_difference_is_the_negative_of_the_reverse(
+    moment: datetime, first: str, second: str
+) -> None:
     """Swapping the two timezones changes only the sign."""
     forward = _tell(first, second, moment)
     back = _tell(second, first, moment)
@@ -60,7 +66,11 @@ def test_the_difference_is_the_negative_of_the_reverse(moment: datetime, first: 
 
 
 @settings(deadline=None)
-@given(name=st.text(min_size=1).filter(lambda text: text.strip() and text.strip().lower() not in KNOWN_NAMES))
+@given(
+    name=st.text(min_size=1).filter(
+        lambda text: text.strip() and text.strip().lower() not in KNOWN_NAMES
+    )
+)
 def test_an_unknown_timezone_gives_an_error_in_words(name: str) -> None:
     """Any other text is an error answer from the tool, never an exception."""
     for answer in (_call(timezone=name), _call(compare_timezone=name)):
@@ -68,7 +78,9 @@ def test_an_unknown_timezone_gives_an_error_in_words(name: str) -> None:
         assert "unknown timezone" in str(answer["error"])
 
 
-@pytest.mark.parametrize("name", ["Mars/Olympus_Mons", "Canada", "../etc/passwd", "/etc/passwd", "a\0b", "x" * 5000])
+@pytest.mark.parametrize(
+    "name", ["Mars/Olympus_Mons", "Canada", "../etc/passwd", "/etc/passwd", "a\0b", "x" * 5000]
+)
 def test_a_name_the_database_cannot_hold_gives_an_error_in_words(name: str) -> None:
     """Folders, paths, null bytes and long names are error answers too."""
     assert list(_call(timezone=name)) == ["error"]
@@ -89,7 +101,9 @@ def test_no_timezone_gives_the_households() -> None:
     }
 
 
-def test_the_tool_uses_the_households_timezone_when_none_is_given(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_tool_uses_the_households_timezone_when_none_is_given(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """A call with no arguments is answered in the household's timezone."""
     monkeypatch.setattr(get_time, "HOUSEHOLD_ZONE", ZoneInfo("Asia/Tokyo"))
 

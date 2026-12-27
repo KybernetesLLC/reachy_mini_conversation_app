@@ -1,27 +1,26 @@
-import os
 import math
-import time
+import os
 import threading
+import time
+from collections.abc import Callable
 from pathlib import Path
 from unittest.mock import MagicMock
-from collections.abc import Callable
 
 import numpy as np
 import pytest
 from hypothesis import given, settings
 from hypothesis import strategies as st
-
 from reachy_mini.utils import create_head_pose
-from reachy_mini_conversation_app import moves, companion
+
+from reachy_mini_conversation_app import companion, moves
+from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
 from reachy_mini_conversation_app.moves import (
-    HoldPoseMove,
     BreathingMove,
+    HoldPoseMove,
     MovementManager,
     PoseSequenceMove,
-    LoopFrequencyStats,
     clone_full_body_pose,
 )
-from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
 
 
 class _FakeMove:
@@ -60,7 +59,7 @@ def test_stop_can_skip_neutral_reset(monkeypatch: pytest.MonkeyPatch) -> None:
     manager.start()
     assert started.wait(timeout=1.0)
 
-    manager.stop(reset_to_neutral=False)
+    manager.stop()
 
     assert manager._thread is None
     robot.goto_target.assert_not_called()
@@ -75,18 +74,6 @@ def test_clone_full_body_pose_is_a_deep_copy() -> None:
     assert clone[0][0, 0] != 999.0
     assert clone[1] == (1.0, 2.0)
     assert clone[2] == 3.0
-
-
-def test_loop_frequency_stats_reset_keeps_last_potential() -> None:
-    """Reset clears accumulators but preserves last/potential frequency."""
-    stats = LoopFrequencyStats(mean=5.0, m2=2.0, min_freq=1.0, count=10, last_freq=59.0, potential_freq=61.0)
-    stats.reset()
-    assert stats.mean == 0.0
-    assert stats.m2 == 0.0
-    assert stats.count == 0
-    assert stats.min_freq == float("inf")
-    assert stats.last_freq == 59.0
-    assert stats.potential_freq == 61.0
 
 
 def test_breathing_move_interpolates_then_breathes() -> None:
@@ -159,7 +146,13 @@ _LOGGED_HOLDS = [
 
 @pytest.mark.parametrize("body0,body1,head0,head1,pitch0,pitch1,seconds", _LOGGED_HOLDS)
 def test_a_logged_hold_solves_at_every_step(
-    body0: float, body1: float, head0: float, head1: float, pitch0: float, pitch1: float, seconds: float
+    body0: float,
+    body1: float,
+    head0: float,
+    head1: float,
+    pitch0: float,
+    pitch1: float,
+    seconds: float,
 ) -> None:
     """Each 10 ms step of a hold changing the world head by over 180 degrees stays within IK reach."""
     from reachy_mini.kinematics import AnalyticalKinematics
@@ -433,32 +426,12 @@ def _move() -> BreathingMove:
     )
 
 
-def test_the_idle_sway_is_calm_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Breathing move uses calm defaults when environment variables are unset."""
-    for name in ("REACHY_BREATHING_ANTENNA_DEG", "REACHY_BREATHING_ANTENNA_HZ", "REACHY_BREATHING_Z_MM"):
-        monkeypatch.delenv(name, raising=False)
+def test_the_idle_sway_is_calm() -> None:
+    """The breathing move's sway is small and slow."""
     move = _move()
     assert move.antenna_sway_amplitude == pytest.approx(math.radians(5.0))
     assert move.antenna_frequency == pytest.approx(0.25)
     assert move.breathing_z_amplitude == pytest.approx(0.003)
-
-
-def test_the_sway_can_be_tuned_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Breathing move reads tuning parameters from environment variables."""
-    monkeypatch.setenv("REACHY_BREATHING_ANTENNA_DEG", "8")
-    monkeypatch.setenv("REACHY_BREATHING_ANTENNA_HZ", "0.2")
-    monkeypatch.setenv("REACHY_BREATHING_Z_MM", "0")
-    move = _move()
-    assert move.antenna_sway_amplitude == pytest.approx(math.radians(8.0))
-    assert move.antenna_frequency == pytest.approx(0.2)
-    assert move.breathing_z_amplitude == 0.0
-
-
-@pytest.mark.parametrize("bad", ["", "lots", "-3", "nan", "inf"])
-def test_a_bad_value_falls_back_to_the_default(monkeypatch: pytest.MonkeyPatch, bad: str) -> None:
-    """Invalid environment values (empty, non-numeric, negative, non-finite) fall back to defaults."""
-    monkeypatch.setenv("REACHY_BREATHING_ANTENNA_DEG", bad)
-    assert _move().antenna_sway_amplitude == pytest.approx(math.radians(5.0))
 
 
 # --- the companion's facing (decision 026) ------------------------------------
@@ -482,7 +455,9 @@ def test_breathing_holds_the_body_where_it_began() -> None:
         body_yaw=0.4,
     )
     head0, _, yaw0 = move.evaluate(0.0)
-    np.testing.assert_allclose(head0, create_head_pose(0, 0, 0, 0, 0, 0.4, degrees=False), atol=1e-9)
+    np.testing.assert_allclose(
+        head0, create_head_pose(0, 0, 0, 0, 0, 0.4, degrees=False), atol=1e-9
+    )
     assert yaw0 == pytest.approx(0.4)
     head5, _, yaw5 = move.evaluate(5.0)
     assert yaw5 == pytest.approx(0.4)
@@ -519,7 +494,9 @@ def test_a_new_turn_starts_from_where_the_body_is() -> None:
 def _robot(body_yaw: float = 0.0) -> MagicMock:
     robot = MagicMock()
     robot.get_current_joint_positions.return_value = ([body_yaw] + [0.0] * 6, [-0.1745, 0.1745])
-    robot.get_current_head_pose.return_value = create_head_pose(0, 0, 0, 0, 0, body_yaw, degrees=False)
+    robot.get_current_head_pose.return_value = create_head_pose(
+        0, 0, 0, 0, 0, body_yaw, degrees=False
+    )
     return robot
 
 
@@ -600,13 +577,15 @@ def test_start_commands_the_robots_present_pose_not_neutral() -> None:
         assert first["body_yaw"] == pytest.approx(0.5)
         assert first["antennas"] == pytest.approx((-0.1745, 0.1745))
     finally:
-        manager.stop(reset_to_neutral=False)
+        manager.stop()
 
 
 # --- the companion's wake from the fold ---------------------------------------
 
 # The supervisor's folded pose (reachy-companion body.py, Pose.FOLDED).
-_FOLD_HEAD = create_head_pose(x=-0.021, y=0, z=-0.044, roll=0, pitch=0.426, yaw=0, degrees=False, mm=False)
+_FOLD_HEAD = create_head_pose(
+    x=-0.021, y=0, z=-0.044, roll=0, pitch=0.426, yaw=0, degrees=False, mm=False
+)
 _FOLD_ANTENNAS = (-3.05, 3.05)
 
 
@@ -618,7 +597,9 @@ def test_the_ease_out_of_the_fold_is_slow_and_ends_inside_the_settle() -> None:
     about 2.9 rad. The ease is capped below the supervisor's 3 s
     press-settle window.
     """
-    move = BreathingMove(interpolation_start_pose=_FOLD_HEAD, interpolation_start_antennas=_FOLD_ANTENNAS)
+    move = BreathingMove(
+        interpolation_start_pose=_FOLD_HEAD, interpolation_start_antennas=_FOLD_ANTENNAS
+    )
     assert 2.0 <= move.interpolation_duration <= 2.5
 
 
@@ -633,7 +614,9 @@ def test_a_short_ease_keeps_the_old_one_second() -> None:
 
 def test_the_ease_starts_and_ends_at_rest() -> None:
     """Min-jerk, not a straight line: no jump in speed when it begins or ends."""
-    move = BreathingMove(interpolation_start_pose=_FOLD_HEAD, interpolation_start_antennas=_FOLD_ANTENNAS)
+    move = BreathingMove(
+        interpolation_start_pose=_FOLD_HEAD, interpolation_start_antennas=_FOLD_ANTENNAS
+    )
     d = move.interpolation_duration
     step = d / 100
     start = move.evaluate(0.0)[1]
@@ -699,7 +682,9 @@ def test_a_queued_move_runs_while_a_pose_is_held_and_the_hold_comes_back() -> No
     """2026-10-06 07:10: move_head right returned 'looking right' three times and
     nothing moved, because the ENGAGED hold never ends and the queue waits."""
     manager, t = _held_manager()
-    look = GotoQueueMove(target_head_pose=create_head_pose(0, 0, 0, 0, 0, -30, degrees=True), duration=1.0)
+    look = GotoQueueMove(
+        target_head_pose=create_head_pose(0, 0, 0, 0, 0, -30, degrees=True), duration=1.0
+    )
     manager._handle_command("queue_move", look, t + 0.1)
     manager._update_primary_motion(t + 0.2)
     assert manager.state.current_move is look
@@ -714,7 +699,9 @@ def test_a_queued_move_runs_while_a_pose_is_held_and_the_hold_comes_back() -> No
 
 def test_a_new_hold_or_a_release_replaces_the_one_set_aside() -> None:
     manager, t = _held_manager()
-    look = GotoQueueMove(target_head_pose=create_head_pose(0, 0, 0, 0, 0, -30, degrees=True), duration=1.0)
+    look = GotoQueueMove(
+        target_head_pose=create_head_pose(0, 0, 0, 0, 0, -30, degrees=True), duration=1.0
+    )
     manager._handle_command("queue_move", look, t + 0.1)
     manager._update_primary_motion(t + 0.2)
     manager._handle_command("release_hold", None, t + 0.3)
@@ -761,7 +748,6 @@ def test_a_recorded_move_turns_with_the_body_it_starts_on() -> None:
     assert yaw == pytest.approx(0.7, abs=1e-6)  # the head turns with the body
 
 
-
 # --- the companion's micro-moves as one queued move (2026-10-10) ------------------------
 
 
@@ -804,7 +790,9 @@ def test_a_sequence_sets_the_hold_aside_and_the_hold_comes_back() -> None:
     manager._update_primary_motion(0.0)
     assert manager.is_holding()
 
-    manager.play_sequence([(_pose(0.03), (0.0, 0.2), 0.0, 0.2, 0.0), (_pose(0.0), (0.0, 0.0), 0.0, 0.2, 0.0)])
+    manager.play_sequence(
+        [(_pose(0.03), (0.0, 0.2), 0.0, 0.2, 0.0), (_pose(0.0), (0.0, 0.0), 0.0, 0.2, 0.0)]
+    )
     manager._poll_signals(0.5)
     manager._update_primary_motion(0.5)
     assert isinstance(manager.state.current_move, PoseSequenceMove)
@@ -990,7 +978,9 @@ def test_manager_hands_the_breathing_feel_to_the_current_and_to_a_new_breathing_
 def _idle_manager_breathing(manager: MovementManager) -> BreathingMove:
     """Idle the manager past its inactivity delay and return the BreathingMove it starts."""
     manager.current_robot.get_current_joint_positions.return_value = ([0.0] * 7, (0.0, 0.0))
-    manager.current_robot.get_current_head_pose.return_value = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
+    manager.current_robot.get_current_head_pose.return_value = create_head_pose(
+        0, 0, 0, 0, 0, 0, degrees=True
+    )
     now = manager._now()
     manager.state.last_activity_time = now - 100.0
     manager._manage_breathing(now)
@@ -1072,7 +1062,9 @@ def test_breathing_pitch_ease_starts_from_rest() -> None:
 def test_a_depth_change_near_a_peak_moves_no_further_than_the_default_motion_per_tick() -> None:
     """Depth eases in: z and the antennas step no more than the unscaled motion's own largest step."""
 
-    def series(move: BreathingMove, start: float, end: float, switch_at: float | None, to: float) -> tuple[list, list]:
+    def series(
+        move: BreathingMove, start: float, end: float, switch_at: float | None, to: float
+    ) -> tuple[list, list]:
         zs, ants, t = [], [], start
         while t <= end + 1e-9:
             if switch_at is not None and t >= switch_at:
@@ -1101,7 +1093,9 @@ def test_a_depth_change_near_a_peak_moves_no_further_than_the_default_motion_per
 def test_a_set_that_lands_after_a_breathing_move_is_queued_still_reaches_it() -> None:
     manager = MovementManager(MagicMock())
     manager.current_robot.get_current_joint_positions.return_value = ([0.0] * 7, (0.0, 0.0))
-    manager.current_robot.get_current_head_pose.return_value = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
+    manager.current_robot.get_current_head_pose.return_value = create_head_pose(
+        0, 0, 0, 0, 0, 0, degrees=True
+    )
     now = manager._now()
     manager.state.last_activity_time = now - 100.0
     manager._manage_breathing(now)  # queues the move
@@ -1121,6 +1115,7 @@ def test_a_body_yaw_past_the_limits_is_held_there_and_the_head_turns_back_with_i
     import math
 
     from reachy_mini.utils import create_head_pose
+
     from reachy_mini_conversation_app.moves import _within_body_range
 
     head = create_head_pose(0, 0, 0, 0, 0, math.radians(167), degrees=False)
@@ -1140,9 +1135,10 @@ def test_a_body_yaw_past_the_limits_is_held_there_and_the_head_turns_back_with_i
 def test_the_body_limits_follow_the_companions_facing_settings(tmp_path: Path) -> None:
     """One number on the robot: BODY_YAW_LOW and BODY_YAW_HIGH are the companion's facing.TURN_RIGHT_DEG
     and TURN_LEFT_DEG (ticket 217), read once at import. A fresh interpreter sees each case: a companion
-    with other limits, one with a limit outside the range, and none to import (the app's defaults)."""
-    import sys
+    with other limits, one with a limit outside the range, and none to import (the app's defaults).
+    """
     import subprocess
+    import sys
 
     (tmp_path / "app_tools").mkdir()
     package = tmp_path / "src" / "reachy_companion"
@@ -1151,17 +1147,23 @@ def test_the_body_limits_follow_the_companions_facing_settings(tmp_path: Path) -
     (package / "perception" / "__init__.py").write_text("")
 
     def limits(left: float | None, right: float | None) -> tuple[float, float]:
-        env = {k: v for k, v in os.environ.items() if k != companion.TOOLS_ENV} | {"PYTHONDONTWRITEBYTECODE": "1"}
+        env = {k: v for k, v in os.environ.items() if k != companion.TOOLS_ENV} | {
+            "PYTHONDONTWRITEBYTECODE": "1"
+        }
         # The child imports the same moves.py as this process, not the one a venv's editable path names.
         src = str(Path(companion.__file__).resolve().parents[1])
-        env["PYTHONPATH"] = os.pathsep.join([src, *([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])])
+        env["PYTHONPATH"] = os.pathsep.join(
+            [src, *([env["PYTHONPATH"]] if env.get("PYTHONPATH") else [])]
+        )
         facing = package / "perception" / "facing.py"
         facing.unlink(missing_ok=True)
         if left is not None:
             facing.write_text(f"TURN_LEFT_DEG = {left!r}\nTURN_RIGHT_DEG = {right!r}\n")
         env[companion.TOOLS_ENV] = str(tmp_path / "app_tools")
         code = "from reachy_mini_conversation_app import moves; print(moves.BODY_YAW_LOW, moves.BODY_YAW_HIGH)"
-        out = subprocess.run([sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True)
+        out = subprocess.run(
+            [sys.executable, "-c", code], env=env, capture_output=True, text=True, check=True
+        )
         low, high = out.stdout.split()
         return float(low), float(high)
 
@@ -1172,12 +1174,15 @@ def test_the_body_limits_follow_the_companions_facing_settings(tmp_path: Path) -
 
 
 @pytest.mark.parametrize("start, limit", [(140.0, 106.0), (-150.0, -115.0)])
-def test_a_body_already_past_the_limit_steps_inward_without_a_jump(start: float, limit: float) -> None:
+def test_a_body_already_past_the_limit_steps_inward_without_a_jump(
+    start: float, limit: float
+) -> None:
     """A body read past the limit at start (or left there): each send moves it at most the turn
     speed, head and body together, and it stays at the limit once there."""
     import math
 
     from reachy_mini.utils import create_head_pose
+
     from reachy_mini_conversation_app.moves import BODY_INWARD_STEP
 
     robot = MagicMock()
@@ -1253,7 +1258,9 @@ def test_a_watched_move_is_released_once_it_has_played() -> None:
     import threading
 
     manager = _watching_manager()
-    look = GotoQueueMove(target_head_pose=create_head_pose(0, 0, 0, 0, -30, 0, degrees=True), duration=1.0)
+    look = GotoQueueMove(
+        target_head_pose=create_head_pose(0, 0, 0, 0, -30, 0, degrees=True), duration=1.0
+    )
     done = threading.Event()
     t0 = manager._now()
     manager._handle_command("queue_watched", (look, done), t0)
@@ -1270,11 +1277,15 @@ def test_a_watched_move_a_hold_drops_is_released() -> None:
     import threading
 
     manager = _watching_manager()
-    look = GotoQueueMove(target_head_pose=create_head_pose(0, 0, 0, 0, -30, 0, degrees=True), duration=1.0)
+    look = GotoQueueMove(
+        target_head_pose=create_head_pose(0, 0, 0, 0, -30, 0, degrees=True), duration=1.0
+    )
     done = threading.Event()
     t0 = manager._now()
     manager._handle_command("queue_watched", (look, done), t0)
-    manager._handle_command("hold_pose", (create_head_pose(0, 0, 0, 0, 0, 0, degrees=True), (0.0, 0.0), 1.0), t0)
+    manager._handle_command(
+        "hold_pose", (create_head_pose(0, 0, 0, 0, 0, 0, degrees=True), (0.0, 0.0), 1.0), t0
+    )
     manager._update_primary_motion(t0)
     assert done.is_set()
 
@@ -1283,11 +1294,15 @@ def _adopted(manager: MovementManager, at_yaw: float, clock: list[float]) -> Mag
     """Hand the manager a new link on a robot found at `at_yaw`, with its clock held at clock[0]."""
     robot = manager.current_robot
     robot.get_current_joint_positions.return_value = ([at_yaw] + [0.0] * 6, [0.3, -0.3])
-    robot.get_current_head_pose.return_value = create_head_pose(0, 0, 0, 0, 0, at_yaw, degrees=False)
+    robot.get_current_head_pose.return_value = create_head_pose(
+        0, 0, 0, 0, 0, at_yaw, degrees=False
+    )
     manager._now = lambda: clock[0]  # type: ignore[method-assign]
     client = MagicMock()
     adopted = manager.adopt_client(client)
-    assert robot.client is not client and not adopted.is_set()  # the control loop alone puts it in place
+    assert (
+        robot.client is not client and not adopted.is_set()
+    )  # the control loop alone puts it in place
     manager._poll_signals(clock[0])
     assert robot.client is client and adopted.is_set()
     return robot
@@ -1334,7 +1349,11 @@ class _LinkedRobot:
 
 
 def _turned_pose(yaw_degrees: float, antenna: float = 0.0) -> tuple:
-    return create_head_pose(0, 0, 0, 0, 0, yaw_degrees), (antenna, -antenna), math.radians(yaw_degrees)
+    return (
+        create_head_pose(0, 0, 0, 0, 0, yaw_degrees),
+        (antenna, -antenna),
+        math.radians(yaw_degrees),
+    )
 
 
 def test_the_first_pose_on_a_new_link_is_beside_the_robots_own() -> None:
@@ -1381,7 +1400,9 @@ def test_a_hold_or_a_listening_change_while_catching_up_brings_no_jump() -> None
         manager._poll_signals(clock[0])
         manager._update_primary_motion(clock[0])
         head_now, antennas_now, yaw_now = manager._get_primary_pose(clock[0])
-        manager._issue_control_command(head_now, manager._calculate_blended_antennas(antennas_now), yaw_now)
+        manager._issue_control_command(
+            head_now, manager._calculate_blended_antennas(antennas_now), yaw_now
+        )
         clock[0] += 1.0 / moves.CONTROL_LOOP_FREQUENCY_HZ
         if not manager._is_catching_up and tick > 60:
             break
@@ -1391,7 +1412,9 @@ def test_a_hold_or_a_listening_change_while_catching_up_brings_no_jump() -> None
 @settings(max_examples=60, deadline=None)
 @given(
     st.lists(
-        st.tuples(st.floats(-110, 100), st.floats(-3, 3), st.booleans(), st.integers(1, 25)), min_size=1, max_size=8
+        st.tuples(st.floats(-110, 100), st.floats(-3, 3), st.booleans(), st.integers(1, 25)),
+        min_size=1,
+        max_size=8,
     )
 )
 def test_whatever_is_asked_while_catching_up_no_part_exceeds_its_speed(asked: list[tuple]) -> None:
@@ -1410,7 +1433,9 @@ def test_whatever_is_asked_while_catching_up_no_part_exceeds_its_speed(asked: li
 
 def test_a_new_link_without_a_readable_pose_does_not_end_the_control_loop() -> None:
     manager = MovementManager(_robot())
-    manager.current_robot.get_current_head_pose.side_effect = AssertionError("No head pose received yet.")
+    manager.current_robot.get_current_head_pose.side_effect = AssertionError(
+        "No head pose received yet."
+    )
     adopted = manager.adopt_client(MagicMock())
     manager._poll_signals(manager._now())
     assert adopted.is_set()

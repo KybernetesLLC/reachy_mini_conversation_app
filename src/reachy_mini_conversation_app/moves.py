@@ -11,7 +11,7 @@ Design overview
 Threading model
 - A dedicated worker thread owns all real-time state and issues `set_target`
   commands.
-- Other threads communicate via a command queue (enqueue moves, mark activity,
+- Other threads communicate via a command queue (enqueue moves,
   toggle listening).
 
 Units and frames
@@ -24,68 +24,81 @@ Safety
 """
 
 from __future__ import annotations
-import math
-import time
+
 import logging
+import math
 import threading
-from queue import Empty, Queue
-from typing import Any, Dict, Tuple
+import time
 from collections import deque
 from dataclasses import dataclass
+from queue import Empty, Queue
+from typing import Any
 
 import numpy as np
 from numpy.typing import NDArray
-
 from reachy_mini import ReachyMini
-from reachy_mini.utils import create_head_pose
-from reachy_mini.motion.move import Move
 from reachy_mini.io.ws_client import WSClient
+from reachy_mini.motion.move import Move
+from reachy_mini.utils import create_head_pose
 from reachy_mini.utils.interpolation import (
     InterpolationTechnique,
-    time_trajectory,
     distance_between_poses,
     linear_pose_interpolation,
+    time_trajectory,
 )
-from reachy_mini_conversation_app import companion
-from reachy_mini_conversation_app.utils import env_number, finite_number
 
+from reachy_mini_conversation_app import companion
+from reachy_mini_conversation_app.utils import finite_number
 
 logger = logging.getLogger(__name__)
 
 # Configuration constants
 CONTROL_LOOP_FREQUENCY_HZ = 60.0
-HOLD_RETURN_SECONDS = (
-    0.8  # the companion: back to a hold a move set aside  # Hz - Target frequency for the movement control loop
-)
+HOLD_RETURN_SECONDS = 0.8  # the companion: back to a hold a move set aside  # Hz - Target frequency for the movement control loop
 
 # Type definitions
-FullBodyPose = Tuple[NDArray[np.float32], Tuple[float, float], float]  # (head_pose_4x4, antennas, body_yaw)
+FullBodyPose = tuple[
+    NDArray[np.float32], tuple[float, float], float
+]  # (head_pose_4x4, antennas, body_yaw)
 
 
 # The body's turn limits, from the companion's facing.py (this app's own as the fallback): the
 # defaults of the two commanded limits, the range a setting may take, and the turn speed.
 TURN_LEFT_DEFAULT_DEG = float(companion.value("perception.facing", "TURN_LEFT_DEFAULT_DEG", 106.0))
-TURN_RIGHT_DEFAULT_DEG = float(companion.value("perception.facing", "TURN_RIGHT_DEFAULT_DEG", 115.0))
+TURN_RIGHT_DEFAULT_DEG = float(
+    companion.value("perception.facing", "TURN_RIGHT_DEFAULT_DEG", 115.0)
+)
 TURN_RANGE_DEG = tuple(companion.value("perception.facing", "TURN_RANGE_DEG", (10.0, 160.0)))
 TURN_SPEED = float(companion.value("perception.facing", "TURN_SPEED", math.radians(20.0)))
 
 
 def _body_limit(name: str, value: float, default: float) -> float:
     """A commanded body limit in degrees: ``value``, read from the companion's facing.py (its settings,
-    ``[facing]``), or ``default`` (with one warning) when it is outside the range."""
+    ``[facing]``), or ``default`` (with one warning) when it is outside the range.
+    """
     if not TURN_RANGE_DEG[0] <= value <= TURN_RANGE_DEG[1]:
-        logger.warning("facing.%s=%s is not %.0f to %.0f degrees; using %s", name, value, *TURN_RANGE_DEG, default)
+        logger.warning(
+            "facing.%s=%s is not %.0f to %.0f degrees; using %s",
+            name,
+            value,
+            *TURN_RANGE_DEG,
+            default,
+        )
         return default
     return value
 
 
-def _body_limits() -> Tuple[float, float]:
+def _body_limits() -> tuple[float, float]:
     """The commanded body limits (lowest, highest, radians); positive yaw is his left."""
     left = _body_limit(
-        "TURN_LEFT_DEG", float(companion.value("perception.facing", "TURN_LEFT_DEG", TURN_LEFT_DEFAULT_DEG)), TURN_LEFT_DEFAULT_DEG
+        "TURN_LEFT_DEG",
+        float(companion.value("perception.facing", "TURN_LEFT_DEG", TURN_LEFT_DEFAULT_DEG)),
+        TURN_LEFT_DEFAULT_DEG,
     )
     right = _body_limit(
-        "TURN_RIGHT_DEG", float(companion.value("perception.facing", "TURN_RIGHT_DEG", TURN_RIGHT_DEFAULT_DEG)), TURN_RIGHT_DEFAULT_DEG
+        "TURN_RIGHT_DEG",
+        float(companion.value("perception.facing", "TURN_RIGHT_DEG", TURN_RIGHT_DEFAULT_DEG)),
+        TURN_RIGHT_DEFAULT_DEG,
     )
     return math.radians(-right), math.radians(left)
 
@@ -101,10 +114,11 @@ BODY_INWARD_STEP = TURN_SPEED / CONTROL_LOOP_FREQUENCY_HZ
 
 def _within_body_range(
     head: NDArray[np.float64], body_yaw: float, last_sent: float | None = None
-) -> Tuple[NDArray[np.float64], float]:
+) -> tuple[NDArray[np.float64], float]:
     """Hold the body within its limits; the head turns back by the same amount, so a recorded move
     keeps its head-to-body shape (an emotion's +62 on a body at +105). When `last_sent` is past a
-    limit the body steps inward from there, whatever the target, so it never jumps."""
+    limit the body steps inward from there, whatever the target, so it never jumps.
+    """
     clipped = min(max(float(body_yaw), BODY_YAW_LOW), BODY_YAW_HIGH)
     if last_sent is not None and last_sent > BODY_YAW_HIGH:
         clipped = max(clipped, last_sent - BODY_INWARD_STEP)
@@ -195,7 +209,7 @@ class BreathingMove(Move):  # type: ignore
     def __init__(
         self,
         interpolation_start_pose: NDArray[np.float32],
-        interpolation_start_antennas: Tuple[float, float],
+        interpolation_start_antennas: tuple[float, float],
         interpolation_duration: float | None = None,
         body_yaw: float = 0.0,
     ):
@@ -220,7 +234,9 @@ class BreathingMove(Move):  # type: ignore
         self.start_body_yaw = float(body_yaw)
         if interpolation_duration is None:
             interpolation_duration = ease_seconds(
-                _turned(np.asarray(interpolation_start_pose, dtype=np.float64), -self.start_body_yaw),
+                _turned(
+                    np.asarray(interpolation_start_pose, dtype=np.float64), -self.start_body_yaw
+                ),
                 self.interpolation_start_antennas,
                 self.neutral_head_pose,
                 self.neutral_antennas,
@@ -230,9 +246,9 @@ class BreathingMove(Move):  # type: ignore
         # Breathing parameters
         # The owner, 2026-09-30: a calmer idle, so the motor loop's brief stalls
         # (one per presence check) do not show as a stutter in a wide, fast sway.
-        self.breathing_z_amplitude = env_number("REACHY_BREATHING_Z_MM", 3.0) / 1000.0
-        self.antenna_sway_amplitude = np.deg2rad(env_number("REACHY_BREATHING_ANTENNA_DEG", 5.0))
-        self.antenna_frequency = env_number("REACHY_BREATHING_ANTENNA_HZ", 0.25)
+        self.breathing_z_amplitude = 3.0 / 1000.0
+        self.antenna_sway_amplitude = np.deg2rad(5.0)
+        self.antenna_frequency = 0.25
         self.breathing_frequency = 0.1  # Hz (6 breaths per minute)
 
         # The companion's mood (task 8.2): read each cycle (the movement
@@ -273,7 +289,9 @@ class BreathingMove(Move):  # type: ignore
         if t <= self._yaw_t0:
             return self._yaw_from
         s = min(1.0, (t - self._yaw_t0) / self._yaw_duration)
-        return self._yaw_from + (self._yaw_to - self._yaw_from) * time_trajectory(s, InterpolationTechnique.MIN_JERK)
+        return self._yaw_from + (self._yaw_to - self._yaw_from) * time_trajectory(
+            s, InterpolationTechnique.MIN_JERK
+        )
 
     def turn_body(self, yaw: float, duration: float, t: float) -> None:
         """Turn the body and the breathing head to `yaw`, starting at move time `t`.
@@ -300,7 +318,9 @@ class BreathingMove(Move):  # type: ignore
             self._depth_now, self._depth_velocity, float(self.depth_scale), dt
         )
 
-    def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
+    def evaluate(
+        self, t: float
+    ) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
         """Evaluate breathing move at time t.
 
         Stateful (phases, pitch ease): call it from one thread, with t not going backwards.
@@ -313,9 +333,13 @@ class BreathingMove(Move):  # type: ignore
             # world frame, turned with the body as it was when breathing began:
             # take that turn out, interpolate, and put the present turn back.
             # Min-jerk, so the ease starts and ends at rest (the companion).
-            interpolation_t = time_trajectory(t / self.interpolation_duration, InterpolationTechnique.MIN_JERK)
+            interpolation_t = time_trajectory(
+                t / self.interpolation_duration, InterpolationTechnique.MIN_JERK
+            )
             start = _turned(self.interpolation_start_pose, -self.start_body_yaw)
-            head_pose = _turned(linear_pose_interpolation(start, self._phase1_target(), interpolation_t), yaw)
+            head_pose = _turned(
+                linear_pose_interpolation(start, self._phase1_target(), interpolation_t), yaw
+            )
 
             # Interpolate antennas
             antennas_interp = (
@@ -341,14 +365,31 @@ class BreathingMove(Move):  # type: ignore
             self._last_breath_t = t
 
             # Gentle z-axis breathing
-            z_offset = self.breathing_z_amplitude * self._depth_now * np.sin(2 * np.pi * self._breath_phase)
+            z_offset = (
+                self.breathing_z_amplitude
+                * self._depth_now
+                * np.sin(2 * np.pi * self._breath_phase)
+            )
             head_pose = _turned(
-                create_head_pose(x=0, y=0, z=z_offset, roll=0, pitch=self._pitch_now, yaw=0, degrees=False, mm=False),
+                create_head_pose(
+                    x=0,
+                    y=0,
+                    z=z_offset,
+                    roll=0,
+                    pitch=self._pitch_now,
+                    yaw=0,
+                    degrees=False,
+                    mm=False,
+                ),
                 yaw,
             )
 
             # Antenna sway (opposite directions)
-            antenna_sway = self.antenna_sway_amplitude * self._depth_now * np.sin(2 * np.pi * self._antenna_phase)
+            antenna_sway = (
+                self.antenna_sway_amplitude
+                * self._depth_now
+                * np.sin(2 * np.pi * self._antenna_phase)
+            )
             antennas = np.array([antenna_sway, -antenna_sway], dtype=np.float64)
 
         # Return in official Move interface format: (head_pose, antennas_array, body_yaw)
@@ -357,7 +398,7 @@ class BreathingMove(Move):  # type: ignore
 
 # One frame of a pose sequence: head pose (4x4), antennas [right, left], body yaw,
 # seconds to ease in, seconds to hold.
-SequenceFrame = Tuple[NDArray[np.float64], Tuple[float, float], float, float, float]
+SequenceFrame = tuple[NDArray[np.float64], tuple[float, float], float, float, float]
 
 
 class PoseSequenceMove(Move):  # type: ignore
@@ -372,7 +413,7 @@ class PoseSequenceMove(Move):  # type: ignore
     def __init__(
         self,
         frames: list[SequenceFrame],
-        start: Tuple[NDArray[np.float64], Tuple[float, float], float],
+        start: tuple[NDArray[np.float64], tuple[float, float], float],
     ) -> None:
         """Initialize from the frames and the pose the sequence starts from."""
         self.frames = frames
@@ -383,7 +424,9 @@ class PoseSequenceMove(Move):  # type: ignore
         """The sum of every frame's ease and hold."""
         return float(sum(move + pause for _, _, _, move, pause in self.frames))
 
-    def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
+    def evaluate(
+        self, t: float
+    ) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
         """Return the pose at time t: easing into a frame, holding it, or the last frame."""
         head_from, antennas_from, yaw_from = self.start
         elapsed = 0.0
@@ -392,7 +435,8 @@ class PoseSequenceMove(Move):  # type: ignore
                 u = (t - elapsed) / move
                 return (
                     linear_pose_interpolation(head_from, head, u),
-                    (1 - u) * np.asarray(antennas_from, dtype=np.float64) + u * np.asarray(antennas, dtype=np.float64),
+                    (1 - u) * np.asarray(antennas_from, dtype=np.float64)
+                    + u * np.asarray(antennas, dtype=np.float64),
                     (1 - u) * yaw_from + u * yaw,
                 )
             elapsed += move
@@ -410,9 +454,9 @@ class HoldPoseMove(Move):  # type: ignore
     def __init__(
         self,
         target_head_pose: NDArray[np.float32],
-        target_antennas: Tuple[float, float],
+        target_antennas: tuple[float, float],
         interpolation_start_pose: NDArray[np.float32],
-        interpolation_start_antennas: Tuple[float, float],
+        interpolation_start_antennas: tuple[float, float],
         interpolation_duration: float = 1.0,
         target_body_yaw: float = 0.0,
         interpolation_start_body_yaw: float = 0.0,
@@ -442,7 +486,9 @@ class HoldPoseMove(Move):  # type: ignore
         """Duration property required by official Move interface."""
         return float("inf")  # Holds the target pose forever, until released
 
-    def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
+    def evaluate(
+        self, t: float
+    ) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
         """Evaluate the hold at time t: interpolating, then exactly the target pose."""
         if t < self.interpolation_duration:
             interpolation_t = t / self.interpolation_duration
@@ -496,25 +542,6 @@ class MovementState:
         self.last_activity_time = time.monotonic()
 
 
-@dataclass
-class LoopFrequencyStats:
-    """Track rolling loop frequency statistics."""
-
-    mean: float = 0.0
-    m2: float = 0.0
-    min_freq: float = float("inf")
-    count: int = 0
-    last_freq: float = 0.0
-    potential_freq: float = 0.0
-
-    def reset(self) -> None:
-        """Reset accumulators while keeping the last potential frequency."""
-        self.mean = 0.0
-        self.m2 = 0.0
-        self.min_freq = float("inf")
-        self.count = 0
-
-
 class MovementManager:
     """Coordinate sequential moves and robot output at 100 Hz.
 
@@ -523,7 +550,7 @@ class MovementManager:
       `set_target` exactly once per tick.
     - Start an idle `BreathingMove` after `idle_inactivity_delay` when not
       listening and no moves are queued.
-    - Expose thread-safe APIs so other threads can enqueue moves or mark activity
+    - Expose thread-safe APIs so other threads can enqueue moves
       without touching internal state.
 
     Timing:
@@ -566,22 +593,22 @@ class MovementManager:
         self._thread: threading.Thread | None = None
         self._is_listening = False
         self._last_commanded_pose: FullBodyPose = clone_full_body_pose(self.state.last_primary_pose)
-        self._listening_antennas: Tuple[float, float] = self._last_commanded_pose[1]
+        self._listening_antennas: tuple[float, float] = self._last_commanded_pose[1]
         self._antenna_unfreeze_blend = 1.0
         self._antenna_blend_duration = 0.4  # seconds to blend back after listening
         self._last_listening_blend_time = self._now()
         self._breathing_active = False  # true when breathing move is running or queued
         # The companion (R-39): a hold set aside by a queued move, as (head pose,
         # antennas, body yaw), held again once the queue drains.
-        self._held_aside: tuple[NDArray[np.float64], Tuple[float, float], float] | None = None
+        self._held_aside: tuple[NDArray[np.float64], tuple[float, float], float] | None = None
         # The body yaw a recorded move is turned by while it plays (None: not turned).
         self._move_yaw_offset: float | None = None
         # The companion (decision 026): a turn asked for while no breathing is
         # current, as (yaw, duration); applied when breathing next becomes current.
-        self._pending_turn: Tuple[float, float] | None = None
+        self._pending_turn: tuple[float, float] | None = None
         # The mood's breathing feel (rate, depth, pitch offset): current for a
         # BreathingMove now, and for the next one.
-        self.breathing_feel: Tuple[float, float, float] = (1.0, 1.0, 0.0)
+        self.breathing_feel: tuple[float, float, float] = (1.0, 1.0, 0.0)
         self._listening_debounce_s = 0.15
         self._last_listening_toggle_time = self._now()
         # A listening change inside the debounce, applied once it has passed (the companion,
@@ -595,14 +622,12 @@ class MovementManager:
         self._is_catching_up = False
 
         # Cross-thread signalling
-        self._command_queue: "Queue[Tuple[str, Any]]" = Queue()
+        self._command_queue: Queue[tuple[str, Any]] = Queue()
 
         self._shared_state_lock = threading.Lock()
         self._shared_last_activity_time = self.state.last_activity_time
         self._shared_is_listening = self._is_listening
         self._status_lock = threading.Lock()
-        self._freq_stats = LoopFrequencyStats()
-        self._freq_snapshot = LoopFrequencyStats()
 
     def play_sequence(self, frames: list[SequenceFrame]) -> None:
         """Queue a pose sequence starting from the last commanded pose; thread-safe."""
@@ -637,7 +662,7 @@ class MovementManager:
     def hold_pose(
         self,
         target_head_pose: NDArray[np.float32],
-        target_antennas: Tuple[float, float],
+        target_antennas: tuple[float, float],
         duration: float,
         body_yaw: float | None = None,
         only_over_a_hold: bool = False,
@@ -674,7 +699,7 @@ class MovementManager:
         """
         self._command_queue.put(("set_breathing", (rate_scale, depth_scale, pitch_offset)))
 
-    def apply_breathing_feel(self, move: "BreathingMove") -> None:
+    def apply_breathing_feel(self, move: BreathingMove) -> None:
         """Give `move` the stored breathing feel."""
         move.rate_scale, move.depth_scale, move.pitch_offset = self.breathing_feel
 
@@ -702,7 +727,11 @@ class MovementManager:
 
     def _only_a_hold_plays(self) -> bool:
         """A hold is the current move, nothing waits behind it and nothing is set aside."""
-        return isinstance(self.state.current_move, HoldPoseMove) and not self.move_queue and self._held_aside is None
+        return (
+            isinstance(self.state.current_move, HoldPoseMove)
+            and not self.move_queue
+            and self._held_aside is None
+        )
 
     def is_holding(self) -> bool:
         """Return True while a HoldPoseMove is the current or a queued move, or set aside."""
@@ -711,14 +740,6 @@ class MovementManager:
         if isinstance(self.state.current_move, HoldPoseMove):
             return True
         return any(isinstance(move, HoldPoseMove) for move in tuple(self.move_queue))
-
-    def set_moving_state(self, duration: float) -> None:
-        """Mark the robot as actively moving for the provided duration.
-
-        Legacy hook used by goto helpers to keep inactivity and breathing logic
-        aware of manual motions. Thread-safe via the command queue.
-        """
-        self._command_queue.put(("set_moving_state", duration))
 
     def adopt_client(self, client: WSClient) -> threading.Event:
         """Command the robot through `client` from the next tick, starting from his present pose.
@@ -794,7 +815,9 @@ class MovementManager:
             move = PoseSequenceMove(frames, start)
             self.move_queue.append(move)
             self.state.update_activity()
-            logger.info("Playing a pose sequence of %d frames over %.2fs", len(move.frames), move.duration)
+            logger.info(
+                "Playing a pose sequence of %d frames over %.2fs", len(move.frames), move.duration
+            )
             return
         if command == "queue_watched":
             move, done = payload
@@ -910,15 +933,6 @@ class MovementManager:
             self.breathing_feel = (rate, depth, pitch)
             if isinstance(self.state.current_move, BreathingMove):
                 self.apply_breathing_feel(self.state.current_move)
-        elif command == "set_moving_state":
-            try:
-                duration = float(payload)
-            except (TypeError, ValueError):
-                logger.warning("Invalid moving state duration: %s", payload)
-                return
-            self.state.update_activity()
-        elif command == "mark_activity":
-            self.state.update_activity()
         elif command == "set_listening":
             desired_state = bool(payload)
             now = self._now()
@@ -993,7 +1007,9 @@ class MovementManager:
                 # Any real move cancels breathing mode flag
                 self._breathing_active = isinstance(self.state.current_move, BreathingMove)
                 if isinstance(self.state.current_move, BreathingMove):
-                    self.apply_breathing_feel(self.state.current_move)  # a set may have landed while queued
+                    self.apply_breathing_feel(
+                        self.state.current_move
+                    )  # a set may have landed while queued
                 if self._breathing_active and self._pending_turn is not None:
                     self.state.current_move.turn_body(*self._pending_turn, 0.0)
                     self._pending_turn = None
@@ -1035,7 +1051,9 @@ class MovementManager:
             self._breathing_active = False
             logger.debug("Stopping breathing due to new move activity")
 
-        if self.state.current_move is not None and not isinstance(self.state.current_move, BreathingMove):
+        if self.state.current_move is not None and not isinstance(
+            self.state.current_move, BreathingMove
+        ):
             self._breathing_active = False
 
     def _get_primary_pose(self, current_time: float) -> FullBodyPose:
@@ -1097,7 +1115,9 @@ class MovementManager:
                 done.set()
         self._watched = kept
 
-    def _calculate_blended_antennas(self, target_antennas: Tuple[float, float]) -> Tuple[float, float]:
+    def _calculate_blended_antennas(
+        self, target_antennas: tuple[float, float]
+    ) -> tuple[float, float]:
         """Blend target antennas with listening freeze state and update blending.
 
         A held pose's own antennas are commanded directly, bypassing the
@@ -1162,7 +1182,7 @@ class MovementManager:
         )
 
     def _issue_control_command(
-        self, head: NDArray[np.float32], antennas: Tuple[float, float], body_yaw: float
+        self, head: NDArray[np.float32], antennas: tuple[float, float], body_yaw: float
     ) -> None:
         """Send the pose to the robot with throttled error logging."""
         head, antennas, body_yaw = self._catch_up((head, antennas, body_yaw))
@@ -1185,59 +1205,9 @@ class MovementManager:
             with self._status_lock:
                 self._last_commanded_pose = clone_full_body_pose((head, antennas, body_yaw))
 
-    def _update_frequency_stats(
-        self,
-        loop_start: float,
-        prev_loop_start: float,
-        stats: LoopFrequencyStats,
-    ) -> LoopFrequencyStats:
-        """Update frequency statistics based on the current loop start time."""
-        period = loop_start - prev_loop_start
-        if period > 0:
-            stats.last_freq = 1.0 / period
-            stats.count += 1
-            delta = stats.last_freq - stats.mean
-            stats.mean += delta / stats.count
-            stats.m2 += delta * (stats.last_freq - stats.mean)
-            stats.min_freq = min(stats.min_freq, stats.last_freq)
-        return stats
-
-    def _schedule_next_tick(self, loop_start: float, stats: LoopFrequencyStats) -> Tuple[float, LoopFrequencyStats]:
-        """Compute sleep time to maintain target frequency and update potential freq."""
-        computation_time = self._now() - loop_start
-        stats.potential_freq = 1.0 / computation_time if computation_time > 0 else float("inf")
-        sleep_time = max(0.0, self.target_period - computation_time)
-        return sleep_time, stats
-
-    def _record_frequency_snapshot(self, stats: LoopFrequencyStats) -> None:
-        """Store a thread-safe snapshot of current frequency statistics."""
-        with self._status_lock:
-            self._freq_snapshot = LoopFrequencyStats(
-                mean=stats.mean,
-                m2=stats.m2,
-                min_freq=stats.min_freq,
-                count=stats.count,
-                last_freq=stats.last_freq,
-                potential_freq=stats.potential_freq,
-            )
-
-    def _maybe_log_frequency(self, loop_count: int, print_interval_loops: int, stats: LoopFrequencyStats) -> None:
-        """Emit frequency telemetry when enough loops have elapsed."""
-        if loop_count % print_interval_loops != 0 or stats.count == 0:
-            return
-
-        variance = stats.m2 / stats.count if stats.count > 0 else 0.0
-        lowest = stats.min_freq if stats.min_freq != float("inf") else 0.0
-        logger.debug(
-            "Loop freq - avg: %.2fHz, variance: %.4f, min: %.2fHz, last: %.2fHz, potential: %.2fHz, target: %.1fHz",
-            stats.mean,
-            variance,
-            lowest,
-            stats.last_freq,
-            stats.potential_freq,
-            self.target_frequency,
-        )
-        stats.reset()
+    def _sleep_seconds(self, loop_start: float) -> float:
+        """Return the seconds to sleep so the next tick starts one period after this one."""
+        return max(0.0, self.target_period - (self._now() - loop_start))
 
     def start(self, hold_still: bool = False) -> None:
         """Start the worker thread that drives the 100 Hz control loop.
@@ -1277,7 +1247,9 @@ class MovementManager:
         try:
             pose = self._present_pose()
         except Exception as e:  # isolation boundary: a bad read must not end the control loop
-            logger.debug("Could not read the robot's pose; catching up from the last one sent: %s", e)
+            logger.debug(
+                "Could not read the robot's pose; catching up from the last one sent: %s", e
+            )
             return
         with self._status_lock:
             self._last_commanded_pose = clone_full_body_pose(pose)
@@ -1300,19 +1272,13 @@ class MovementManager:
             self._last_commanded_pose = clone_full_body_pose(pose)
         self._listening_antennas = pose[1]
 
-    def stop(self, reset_to_neutral: bool = True) -> None:
-        """Request the worker thread to stop and wait for it to exit.
-
-        Optionally resets the robot to a neutral position after stopping.
-        """
+    def stop(self) -> None:
+        """Request the worker thread to stop and wait for it to exit."""
         if self._thread is None or not self._thread.is_alive():
             logger.debug("Move worker not running; stop() ignored")
             return
 
-        if reset_to_neutral:
-            logger.info("Stopping movement manager and resetting to neutral position...")
-        else:
-            logger.info("Stopping movement manager...")
+        logger.info("Stopping movement manager...")
 
         # Clear any queued moves and stop current move
         self.clear_move_queue()
@@ -1324,79 +1290,12 @@ class MovementManager:
             self._thread = None
         logger.debug("Move worker stopped")
 
-        if not reset_to_neutral:
-            return
-
-        # Reset to neutral position using goto_target (same approach as wake_up)
-        try:
-            neutral_head_pose = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
-            neutral_antennas = [-0.1745, 0.1745]  # ~10° offset to reduce shaking
-            neutral_body_yaw = 0.0
-
-            # Use goto_target directly on the robot
-            self.current_robot.goto_target(
-                head=neutral_head_pose,
-                antennas=neutral_antennas,
-                duration=2.0,
-                body_yaw=neutral_body_yaw,
-            )
-
-            logger.info("Reset to neutral position completed")
-
-        except Exception as e:
-            logger.error(f"Failed to reset to neutral position: {e}")
-
-    def get_status(self) -> Dict[str, Any]:
-        """Return a lightweight status snapshot for observability."""
-        with self._status_lock:
-            pose_snapshot = clone_full_body_pose(self._last_commanded_pose)
-            freq_snapshot = LoopFrequencyStats(
-                mean=self._freq_snapshot.mean,
-                m2=self._freq_snapshot.m2,
-                min_freq=self._freq_snapshot.min_freq,
-                count=self._freq_snapshot.count,
-                last_freq=self._freq_snapshot.last_freq,
-                potential_freq=self._freq_snapshot.potential_freq,
-            )
-
-        head_matrix = pose_snapshot[0].tolist() if pose_snapshot else None
-        antennas = pose_snapshot[1] if pose_snapshot else None
-        body_yaw = pose_snapshot[2] if pose_snapshot else None
-
-        return {
-            "queue_size": len(self.move_queue),
-            "is_listening": self._is_listening,
-            "breathing_active": self._breathing_active,
-            "last_commanded_pose": {
-                "head": head_matrix,
-                "antennas": antennas,
-                "body_yaw": body_yaw,
-            },
-            "loop_frequency": {
-                "last": freq_snapshot.last_freq,
-                "mean": freq_snapshot.mean,
-                "min": freq_snapshot.min_freq,
-                "potential": freq_snapshot.potential_freq,
-                "samples": freq_snapshot.count,
-            },
-        }
-
     def working_loop(self) -> None:
         """Run the primary-move control loop with a single set_target() call per tick."""
         logger.debug("Starting enhanced movement control loop (100Hz)")
 
-        loop_count = 0
-        prev_loop_start = self._now()
-        print_interval_loops = max(1, int(self.target_frequency * 2))
-        freq_stats = self._freq_stats
-
         while not self._stop_event.is_set():
             loop_start = self._now()
-            loop_count += 1
-
-            if loop_count > 1:
-                freq_stats = self._update_frequency_stats(loop_start, prev_loop_start, freq_stats)
-            prev_loop_start = loop_start
 
             # 1) Poll external commands
             self._poll_signals(loop_start)
@@ -1414,12 +1313,8 @@ class MovementManager:
             self._issue_control_command(head, antennas_cmd, body_yaw)
 
             # 6) Adaptive sleep to align to next tick, then publish shared state
-            sleep_time, freq_stats = self._schedule_next_tick(loop_start, freq_stats)
+            sleep_time = self._sleep_seconds(loop_start)
             self._publish_shared_state()
-            self._record_frequency_snapshot(freq_stats)
-
-            # 7) Periodic telemetry on loop frequency
-            self._maybe_log_frequency(loop_count, print_interval_loops, freq_stats)
 
             if sleep_time > 0:
                 time.sleep(sleep_time)

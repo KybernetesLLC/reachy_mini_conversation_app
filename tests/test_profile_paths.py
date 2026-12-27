@@ -3,11 +3,10 @@ from pathlib import Path
 
 import pytest
 
-import reachy_mini_conversation_app.config as config_mod
-import reachy_mini_conversation_app.prompts as prompts_mod
 import reachy_mini_conversation_app.profile_store as profile_store_mod
-from reachy_mini_conversation_app.config import DEFAULT_PROFILES_DIRECTORY, config
+import reachy_mini_conversation_app.prompts as prompts_mod
 from profile_files import write_profile
+from reachy_mini_conversation_app.config import DEFAULT_PROFILES_DIRECTORY, config
 from reachy_mini_conversation_app.profile_store import read_profile_from_directory
 
 
@@ -26,7 +25,9 @@ def test_default_session_instructions_load_from_default_profile(
     """The no-profile session prompt should come from the built-in default profile."""
     monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", None)
 
-    expected = read_profile_from_directory("default", DEFAULT_PROFILES_DIRECTORY / "default").instructions
+    expected = read_profile_from_directory(
+        "default", DEFAULT_PROFILES_DIRECTORY / "default"
+    ).instructions
 
     assert prompts_mod.get_profile_instructions() == expected
 
@@ -56,7 +57,9 @@ def test_session_instructions_fall_back_to_default_for_incomplete_profile(
     monkeypatch.setattr(config, "PROFILES_DIRECTORY", tmp_path)
     monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", "incomplete_prompt")
 
-    expected = read_profile_from_directory("default", DEFAULT_PROFILES_DIRECTORY / "default").instructions
+    expected = read_profile_from_directory(
+        "default", DEFAULT_PROFILES_DIRECTORY / "default"
+    ).instructions
 
     assert prompts_mod.get_profile_instructions() == expected
 
@@ -86,16 +89,3 @@ def test_session_voice_defaults_to_hf_voice(monkeypatch: pytest.MonkeyPatch) -> 
     monkeypatch.setattr(config, "REACHY_MINI_CUSTOM_PROFILE", None)
 
     assert prompts_mod.get_session_voice() == "Aiden"
-
-
-def test_packaged_profiles_win_outside_source_checkout(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    """Installed builds should use packaged profiles, not an unrelated sibling folder."""
-    unrelated_profiles = tmp_path / "profiles"
-    unrelated_profiles.mkdir()
-    packaged_profiles = tmp_path / "package_data" / "profiles"
-    packaged_profiles.mkdir(parents=True)
-
-    monkeypatch.setattr(config_mod, "PROJECT_ROOT", tmp_path)
-    monkeypatch.setattr(config_mod, "_packaged_profiles_directory", lambda: packaged_profiles)
-
-    assert config_mod._resolve_default_profiles_directory() == packaged_profiles

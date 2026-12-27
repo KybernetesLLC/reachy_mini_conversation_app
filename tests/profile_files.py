@@ -1,12 +1,11 @@
 """Write a profile document into a test's profile folder (the app itself only reads profiles)."""
 
-import os
 import json
-from pathlib import Path
+import os
 from collections.abc import Iterable
+from pathlib import Path
 
 from reachy_mini_conversation_app.profile_store import normalize_tool_names
-
 
 PROFILE_FILENAME = "profile.md"
 PROFILE_SCHEMA_VERSION = 1
@@ -38,7 +37,11 @@ def write_profile(
     if greeting and greeting.strip():
         lines.append(f"greeting = {json.dumps(greeting.strip(), ensure_ascii=False)}")
     lines.extend(
-        ["default_tools = [", *[f"  {json.dumps(name)}," for name in normalize_tool_names(default_tools)], "]"]
+        [
+            "default_tools = [",
+            *[f"  {json.dumps(name)}," for name in normalize_tool_names(default_tools)],
+            "]",
+        ]
     )
     lines.extend([_FRONT_MATTER_DELIMITER, "", instructions.strip(), ""])
     profile_directory.mkdir(parents=True, exist_ok=True)

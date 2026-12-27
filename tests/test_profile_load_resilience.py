@@ -6,16 +6,16 @@ layer, which migrates legacy profiles and degrades to the packaged default
 instead of exiting.
 """
 
-import sys
-import logging
 import importlib
+import logging
+import sys
 from pathlib import Path
 
 import pytest
 
 import reachy_mini_conversation_app.config as config_mod
-from reachy_mini_conversation_app import app_lifecycle
 from profile_files import write_profile
+from reachy_mini_conversation_app import app_lifecycle
 
 
 def _reset_core_tools() -> None:
@@ -34,7 +34,6 @@ def _use_profile(monkeypatch: pytest.MonkeyPatch, profiles_root: Path, profile: 
     monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", profiles_root)
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
-    monkeypatch.setattr(config_mod, "LOCKED_PROFILE", None, raising=False)
 
 
 @pytest.fixture(autouse=True)
@@ -56,7 +55,9 @@ def test_malformed_profile_document_falls_back_to_default(
 
     _use_profile(monkeypatch, profiles_root, "broken_profile")
 
-    abandoned = app_lifecycle.initialize_tools_with_default_fallback(None, logging.getLogger(__name__))
+    abandoned = app_lifecycle.initialize_tools_with_default_fallback(
+        None, logging.getLogger(__name__)
+    )
 
     assert abandoned == "broken_profile"
     from reachy_mini_conversation_app.tools import core_tools
@@ -75,7 +76,9 @@ def test_readable_profile_is_left_alone(
 
     _use_profile(monkeypatch, profiles_root, "good_profile")
 
-    abandoned = app_lifecycle.initialize_tools_with_default_fallback(None, logging.getLogger(__name__))
+    abandoned = app_lifecycle.initialize_tools_with_default_fallback(
+        None, logging.getLogger(__name__)
+    )
 
     assert abandoned is None
     assert config_mod.config.REACHY_MINI_CUSTOM_PROFILE == "good_profile"
@@ -105,45 +108,11 @@ def test_failure_propagates_when_the_fallback_also_fails(
         app_lifecycle.initialize_tools_with_default_fallback(None, logging.getLogger(__name__))
 
 
-def test_locked_profile_build_does_not_claim_a_fallback_it_cannot_make(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """With LOCKED_PROFILE pinned, set_custom_profile is a no-op: no retry, no false claim."""
-    profiles_root = tmp_path / "profiles"
-    broken_profile = profiles_root / "locked_profile"
-    broken_profile.mkdir(parents=True)
-    (broken_profile / "profile.md").write_text("no front matter here", encoding="utf-8")
-
-    _use_profile(monkeypatch, profiles_root, "locked_profile")
-    monkeypatch.setattr(config_mod, "LOCKED_PROFILE", "locked_profile", raising=False)
-
-    calls: list[object] = []
-    real_initialize_tools = app_lifecycle.initialize_tools
-
-    def _counting(instance_path: str | Path | None = None, *, force: bool = False) -> None:
-        calls.append(object())
-        return real_initialize_tools(instance_path, force=force)
-
-    monkeypatch.setattr(app_lifecycle, "initialize_tools", _counting)
-
-    with caplog.at_level(logging.ERROR):
-        with pytest.raises(RuntimeError):
-            app_lifecycle.initialize_tools_with_default_fallback(None, logging.getLogger(__name__))
-
-    assert len(calls) == 1, "the locked profile must not be retried against itself"
-    assert not any("starting on the 'default' profile instead" in r.message for r in caplog.records), (
-        "must not claim a fallback that the lock prevents"
-    )
-
-
 def test_default_profile_selection_is_not_retried(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """Already on the default profile, a failure propagates without a retry."""
     monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "default")
-    monkeypatch.setattr(config_mod, "LOCKED_PROFILE", None, raising=False)
 
     calls: list[object] = []
 

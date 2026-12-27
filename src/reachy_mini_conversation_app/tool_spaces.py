@@ -2,7 +2,6 @@
 
 from reachy_mini_conversation_app.mcp_client import RemoteToolSpec, build_namespaced_tool_name
 
-
 # By Space, so a call needs no discovery.
 PREINSTALLED_TOOL_SPACE_SPECS = {
     "pollen-robotics/reachy-mini-search-tool": (

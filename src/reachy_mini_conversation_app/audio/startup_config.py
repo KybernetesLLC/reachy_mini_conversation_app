@@ -1,13 +1,13 @@
 """Startup configuration for the Reachy Mini audio processor."""
 
 from __future__ import annotations
+
 import logging
 import tomllib
-from pathlib import Path
 from collections.abc import Sequence
+from pathlib import Path
 
 from reachy_mini_conversation_app.config import config
-
 
 AudioControlValue = float | int
 AudioStartupParameter = tuple[str, tuple[AudioControlValue, ...]]
@@ -46,7 +46,9 @@ def load_overrides(path: Path | None, log: logging.Logger) -> tuple[AudioStartup
         overrides: list[AudioStartupParameter] = []
         for name, value in raw.items():
             values = value if isinstance(value, list) else [value]
-            if not values or not all(isinstance(v, (int, float)) and not isinstance(v, bool) for v in values):
+            if not values or not all(
+                isinstance(v, (int, float)) and not isinstance(v, bool) for v in values
+            ):
                 raise ValueError(f"{name}: values must be numbers")
             overrides.append((str(name), tuple(values)))
         return tuple(overrides)
@@ -75,7 +77,9 @@ def apply_audio_startup_config(
     log = logger or logging.getLogger(__name__)
     audio = getattr(getattr(robot, "media", None), "audio", None)
     startup_config = merged_config(
-        load_overrides(overrides_path if overrides_path is not None else default_overrides_path(), log)
+        load_overrides(
+            overrides_path if overrides_path is not None else default_overrides_path(), log
+        )
     )
 
     if audio is None:
@@ -108,4 +112,6 @@ def apply_audio_startup_config(
 
 
 def _format_config(config: Sequence[AudioStartupParameter]) -> str:
-    return ", ".join(f"{name}={' '.join(str(value) for value in values)}" for name, values in config)
+    return ", ".join(
+        f"{name}={' '.join(str(value) for value in values)}" for name, values in config
+    )

@@ -2,9 +2,9 @@ from unittest.mock import MagicMock
 
 import pytest
 
-from reachy_mini_conversation_app.tools.move_head import MoveHead
-from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
+from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
+from reachy_mini_conversation_app.tools.move_head import MoveHead
 
 
 def _deps() -> ToolDependencies:
@@ -28,7 +28,6 @@ async def test_move_head_queues_goto_move() -> None:
     assert result == {"status": "looking left"}
     queued_move = deps.movement_manager.queue_watched_move.call_args.args[0]
     assert isinstance(queued_move, GotoQueueMove)
-    deps.movement_manager.set_moving_state.assert_called_once_with(deps.motion_duration_s)
 
 
 @pytest.mark.asyncio

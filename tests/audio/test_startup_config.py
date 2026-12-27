@@ -1,6 +1,7 @@
 """Tests for Reachy Mini audio startup configuration."""
 
 from __future__ import annotations
+
 from types import SimpleNamespace
 
 from reachy_mini_conversation_app.audio.startup_config import (
@@ -115,7 +116,9 @@ def _applied(audio: FakeAudio) -> dict[str, tuple]:
 
 
 def test_a_profiles_audio_file_overrides_and_adds_parameters(tmp_path: Path) -> None:
-    (tmp_path / "audio.toml").write_text("PP_AGCMAXGAIN = 25.0\nPP_AGCTIME = 0.3\nPP_MGSCALE = [4.0, 1.0, 1.0]\n")
+    (tmp_path / "audio.toml").write_text(
+        "PP_AGCMAXGAIN = 25.0\nPP_AGCTIME = 0.3\nPP_MGSCALE = [4.0, 1.0, 1.0]\n"
+    )
     audio = FakeAudio()
     robot = SimpleNamespace(media=SimpleNamespace(audio=audio))
 
@@ -128,7 +131,9 @@ def test_a_profiles_audio_file_overrides_and_adds_parameters(tmp_path: Path) -> 
     assert list(applied)[: len(AUDIO_STARTUP_CONFIG)] == [n for n, _ in AUDIO_STARTUP_CONFIG]
 
 
-def test_a_bad_audio_file_is_reported_and_the_defaults_used(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_a_bad_audio_file_is_reported_and_the_defaults_used(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     (tmp_path / "audio.toml").write_text("PP_AGCMAXGAIN = 'loud'\n")
     audio = FakeAudio()
     robot = SimpleNamespace(media=SimpleNamespace(audio=audio))
@@ -138,7 +143,9 @@ def test_a_bad_audio_file_is_reported_and_the_defaults_used(tmp_path: Path, capl
     assert any("audio.toml" in r.getMessage() for r in caplog.records)
 
 
-def test_the_active_profiles_audio_file_is_found_by_default(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_the_active_profiles_audio_file_is_found_by_default(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     (tmp_path / "companion").mkdir()
     (tmp_path / "companion" / "audio.toml").write_text("PP_AGCMAXGAIN = 30\n")
     monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "companion")
@@ -151,7 +158,9 @@ def test_the_active_profiles_audio_file_is_found_by_default(tmp_path: Path, monk
     assert _applied(audio)["PP_AGCMAXGAIN"] == (30.0,)
 
 
-def test_no_audio_file_means_pollens_tuning(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_no_audio_file_means_pollens_tuning(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "companion")
     monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", tmp_path)
     audio = FakeAudio()

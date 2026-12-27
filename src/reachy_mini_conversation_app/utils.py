@@ -1,15 +1,15 @@
 from __future__ import annotations
-import os
-import math
-import stat
-import logging
+
 import argparse
+import logging
+import math
+import os
+import stat
 import warnings
-from typing import Mapping, Callable, Optional
+from collections.abc import Callable, Mapping
 from pathlib import Path
 
 from reachy_mini_conversation_app import companion
-
 
 logger = logging.getLogger(__name__)
 
@@ -24,7 +24,9 @@ def clamp(x: float, lo: float, hi: float) -> float:
     """
     global _clamp
     if _clamp is None:
-        _clamp = companion.value("base.numeric", "clamp", lambda v, low, high: max(low, min(high, v)))
+        _clamp = companion.value(
+            "base.numeric", "clamp", lambda v, low, high: max(low, min(high, v))
+        )
     return _clamp(x, lo, hi)
 
 
@@ -75,7 +77,8 @@ def env_flag(name: str, off: str) -> bool:
 
 def write_text_atomic(path: Path, text: str) -> None:
     """Write ``text`` as UTF-8, whole or not at all, keeping the file's mode (the companion's
-    jsonfile.write_bytes_atomic); a plain write when the companion has none."""
+    jsonfile.write_bytes_atomic); a plain write when the companion has none.
+    """
     write = companion.value("base.jsonfile", "write_bytes_atomic", None)
     if write is None:
         path.write_text(text, encoding="utf-8")
@@ -90,7 +93,9 @@ def write_text_atomic(path: Path, text: str) -> None:
 def parse_args() -> tuple[argparse.Namespace, list]:  # type: ignore
     """Parse command line arguments."""
     parser = argparse.ArgumentParser("Reachy Mini Conversation App")
-    parser.add_argument("--no-camera", default=False, action="store_true", help="Disable camera usage")
+    parser.add_argument(
+        "--no-camera", default=False, action="store_true", help="Disable camera usage"
+    )
     parser.add_argument("--debug", default=False, action="store_true", help="Enable debug logging")
     parser.add_argument(
         "--robot-name",
@@ -127,7 +132,7 @@ def setup_logger(debug: bool) -> logging.Logger:
     return logger
 
 
-def log_connection_troubleshooting(logger: logging.Logger, robot_name: Optional[str]) -> None:
+def log_connection_troubleshooting(logger: logging.Logger, robot_name: str | None) -> None:
     """Log troubleshooting steps for connection issues."""
     logger.error("Troubleshooting steps:")
     logger.error("  1. Verify reachy-mini-daemon is running")
@@ -135,7 +140,9 @@ def log_connection_troubleshooting(logger: logging.Logger, robot_name: Optional[
     if robot_name is not None:
         logger.error(f"  2. Daemon must be started with: --robot-name '{robot_name}'")
     else:
-        logger.error("  2. If daemon uses --robot-name, add the same flag here: --robot-name <name>")
+        logger.error(
+            "  2. If daemon uses --robot-name, add the same flag here: --robot-name <name>"
+        )
 
     logger.error("  3. For wireless: check network connectivity")
     logger.error("  4. Review daemon logs")

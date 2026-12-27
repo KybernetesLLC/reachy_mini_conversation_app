@@ -2,15 +2,14 @@
 
 import json
 import logging
+from dataclasses import dataclass, field
 from pathlib import Path
-from dataclasses import field, dataclass
 
 from reachy_mini_conversation_app.profile_store import (
-    read_profile,
-    normalize_tool_names,
     canonical_profile_name,
+    normalize_tool_names,
+    read_profile,
 )
-
 
 logger = logging.getLogger(__name__)
 
@@ -45,15 +44,23 @@ def read_profile_toolsets(instance_path: str | Path | None) -> ProfileToolsets:
         raise RuntimeError(f"Failed to read profile toolsets from {settings_path}: {exc}") from exc
 
     if not isinstance(payload, dict):
-        raise RuntimeError(f"Invalid profile toolsets payload in {settings_path}: expected a JSON object.")
+        raise RuntimeError(
+            f"Invalid profile toolsets payload in {settings_path}: expected a JSON object."
+        )
     version = payload.get("version")
-    if not isinstance(version, int) or isinstance(version, bool) or version != PROFILE_TOOLSETS_VERSION:
+    if (
+        not isinstance(version, int)
+        or isinstance(version, bool)
+        or version != PROFILE_TOOLSETS_VERSION
+    ):
         raise RuntimeError(
             f"Unsupported profile toolsets version in {settings_path}: expected {PROFILE_TOOLSETS_VERSION}."
         )
     raw_profiles = payload.get("profiles", {})
     if not isinstance(raw_profiles, dict):
-        raise RuntimeError(f"Invalid profile toolsets payload in {settings_path}: 'profiles' must be an object.")
+        raise RuntimeError(
+            f"Invalid profile toolsets payload in {settings_path}: 'profiles' must be an object."
+        )
 
     profiles: dict[str, list[str]] = {}
     for raw_profile, raw_tool_names in raw_profiles.items():

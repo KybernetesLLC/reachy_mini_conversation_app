@@ -14,17 +14,43 @@ import pytest
 from reachy_mini_conversation_app import output_gate as gate
 from reachy_mini_conversation_app.tools import core_tools
 
-
 # The companion's live registry (26 Nov 2026): its profile's default_tools, the names in the
 # companion's app_tools, and the app's time tool, less REACHY_MINI_EXCLUDED_TOOLS
 # (task_status, task_cancel, skills_list).
-COMPANION_TOOLS = (
-    "play_emotion move_head camera pollen_robotics_reachy_mini_time_tool__get_time "
-    "activities boats body cancel_commitment end_talk events express flights forget introduce "
-    "lights list_commitments look_at_me look music recall remember reminder_setting "
-    "set_commitment skill_view stay_quiet stop_listening told_facing transit turn_body weather "
-    "web_search why_lit"
-).split()
+COMPANION_TOOLS = [
+    "play_emotion",
+    "move_head",
+    "camera",
+    "pollen_robotics_reachy_mini_time_tool__get_time",
+    "activities",
+    "boats",
+    "body",
+    "cancel_commitment",
+    "end_talk",
+    "events",
+    "express",
+    "flights",
+    "forget",
+    "introduce",
+    "lights",
+    "list_commitments",
+    "look_at_me",
+    "look",
+    "music",
+    "recall",
+    "remember",
+    "reminder_setting",
+    "set_commitment",
+    "skill_view",
+    "stay_quiet",
+    "stop_listening",
+    "told_facing",
+    "transit",
+    "turn_body",
+    "weather",
+    "web_search",
+    "why_lit",
+]
 LEAK_SAFE = {"stay_quiet"}
 
 
@@ -117,9 +143,7 @@ def test_every_tool_in_every_markup_shape_is_cut(name: str, shape: str) -> None:
 
 @pytest.mark.parametrize("name", SAMPLE)
 @pytest.mark.parametrize("shape", ("{n}", "{n}.", " {n}! ", "`{n}`", '"{n}"'))
-def test_every_tool_said_bare_is_judged_on_the_whole_reply(
-    name: str, shape: str
-) -> None:
+def test_every_tool_said_bare_is_judged_on_the_whole_reply(name: str, shape: str) -> None:
     """An underscore name is cut; a one-word name plays, logged; mid-reply, either waits
     or plays, never cuts.
     """
@@ -214,11 +238,11 @@ def test_an_unregistered_call_is_still_an_artifact_with_no_tool() -> None:
 
 
 def test_rules_run_in_order_from_one_declaration() -> None:
-    assert gate.RULES == (
+    assert (
         gate.leaked_tool_name,
         gate.artifact_shape,
         gate.reasoning_header,
-    )
+    ) == gate.RULES
 
 
 def test_with_no_registry_the_artifact_rule_alone_decides() -> None:
@@ -241,9 +265,7 @@ def test_tools_opt_in_to_running_when_leaked() -> None:
 # him to do it again.
 Q = '<|"|>'
 OPEN_IDLE = f"<call:stay_quiet{{reason:{Q}Acknowledging Matt's comment.{Q}}}"
-LEADING = (
-    f"<call:express{{feeling:{Q}shy{Q},intensity:0.4}}/>I'm sorry I'm being glitchy."
-)
+LEADING = f"<call:express{{feeling:{Q}shy{Q},intensity:0.4}}/>I'm sorry I'm being glitchy."
 
 
 def test_a_call_left_open_at_the_end_of_the_reply_is_cut() -> None:
@@ -381,8 +403,7 @@ JSON_SHAPES = (
 
 @pytest.mark.parametrize(
     "name, shape",
-    [("look", shape) for shape in JSON_SHAPES]
-    + [(name, JSON_SHAPES[1]) for name in SAMPLE],
+    [("look", shape) for shape in JSON_SHAPES] + [(name, JSON_SHAPES[1]) for name in SAMPLE],
 )
 def test_every_json_shape_and_every_tool_is_cut(name: str, shape: str) -> None:
     """Every shape with one tool, and every tool in the 10-23 shape: the name is read the same in each."""
@@ -412,9 +433,7 @@ def test_a_json_call_list_names_each_of_its_tools() -> None:
     ],
 )
 def test_an_unknown_json_call_is_an_artifact_with_no_tool(text: str) -> None:
-    assert gate.judge(text, TOOLS, final=True) == gate.Verdict(
-        gate.CUT, kind="leaked tool call"
-    )
+    assert gate.judge(text, TOOLS, final=True) == gate.Verdict(gate.CUT, kind="leaked tool call")
 
 
 JSON_CALL = '{\n  "tool_calls": [{"function": "recall", "parameters": {"query": "how we met"}}]}'
@@ -458,12 +477,8 @@ def test_braces_that_cannot_be_a_call_are_released_at_once(text: str) -> None:
 
 
 def test_a_long_json_call_still_waits_past_the_markup_limit() -> None:
-    text = (
-        '{"tool_calls": [{"function": "recall", "parameters": {"query": "' + "a" * 300
-    )
-    tools = gate.ToolNames(
-        [("recall", False)]
-    )  # added to the companion's list after 10-17
+    text = '{"tool_calls": [{"function": "recall", "parameters": {"query": "' + "a" * 300
+    tools = gate.ToolNames([("recall", False)])  # added to the companion's list after 10-17
     assert gate.judge(text, tools).action == gate.UNDECIDED
     verdict = gate.judge(text + '"}}]}', tools)
     assert (verdict.action, verdict.tool, verdict.shape) == (gate.CUT, "recall", "json")
@@ -506,18 +521,14 @@ def test_a_wrapped_call_with_no_arguments_is_cut_even_when_unknown() -> None:
     ) == gate.Verdict(gate.CUT, kind="leaked tool call")
 
 
-@pytest.mark.parametrize(
-    "text", ['{"name" is how you write it', '{"function"s are', '{"name" ,']
-)
+@pytest.mark.parametrize("text", ['{"name" is how you write it', '{"function"s are', '{"name" ,'])
 def test_a_closed_first_key_with_no_colon_is_released_at_once(text: str) -> None:
     assert gate.judge(text, TOOLS).action == gate.PLAY
 
 
 def test_a_bare_list_with_a_nested_list_is_still_a_call() -> None:
     text = '[{"function": "remember", "parameters": {"facts": ["a", "b"]}}]'
-    assert (
-        gate.judge(text[:-1], TOOLS).action == gate.UNDECIDED
-    )  # the inner "]" is not the end
+    assert gate.judge(text[:-1], TOOLS).action == gate.UNDECIDED  # the inner "]" is not the end
     verdict = gate.judge(text, TOOLS)
     assert (verdict.action, verdict.tool, verdict.shape) == (
         gate.CUT,
@@ -536,9 +547,10 @@ def test_ssml_tags_are_counted_and_kept_out_of_the_stored_reply() -> None:
             plain,
             0,
         )  # the review (11-03): ordinary text kept
-    assert without_ssml(
-        'Wait <break time="1s"/> there <prosody rate="slow">it is</prosody>.'
-    ) == ("Wait there it is.", 3)
+    assert without_ssml('Wait <break time="1s"/> there <prosody rate="slow">it is</prosody>.') == (
+        "Wait there it is.",
+        3,
+    )
     assert without_ssml("I'd say 3 < 5 and <think> is not ours") == (
         "I'd say 3 < 5 and <think> is not ours",
         0,
@@ -602,9 +614,7 @@ def test_a_played_reply_is_kept_without_its_bare_tag() -> None:
     assert gate.without_calls("<b>Hello</b>", TOOLS) == "<b>Hello</b>"
 
 
-@pytest.mark.parametrize(
-    "text", ["Stay quiet.", "stay quiet", "Stay", "stay qu", "Set comm"]
-)
+@pytest.mark.parametrize("text", ["Stay quiet.", "stay quiet", "Stay", "stay qu", "Set comm"])
 def test_a_name_in_words_that_could_be_cut_waits_on_the_name(text: str) -> None:
     """Its audio is held until the verdict (SPOKEN_NAME_HOLD_S), not the short hold."""
     verdict = gate.judge(text, TOOLS)
@@ -702,9 +712,7 @@ def test_a_played_reply_is_kept_without_its_spaced_tag() -> None:
     assert gate.without_calls("<stay calm/> Sure.", TOOLS) == "<stay calm/> Sure."
 
 
-@pytest.mark.parametrize(
-    "text", ["<speak>stay_quiet</speak>", "<speak>Stay quiet.</speak>"]
-)
+@pytest.mark.parametrize("text", ["<speak>stay_quiet</speak>", "<speak>Stay quiet.</speak>"])
 def test_a_tool_name_inside_ssml_is_cut(text: str) -> None:
     assert gate.judge(text, TOOLS, final=True).action == gate.CUT_AND_EXECUTE
 
@@ -737,9 +745,7 @@ REASONING_1108 = (
 )
 def test_a_reply_that_opens_as_reasoning_is_thinking(text: str) -> None:
     for final in (False, True):
-        assert gate.judge(text, TOOLS, final=final) == gate.Verdict(
-            gate.CUT, kind="thinking"
-        )
+        assert gate.judge(text, TOOLS, final=final) == gate.Verdict(gate.CUT, kind="thinking")
 
 
 @pytest.mark.parametrize(
@@ -819,7 +825,9 @@ def test_a_leaked_express_call_gives_back_its_arguments(text: str, args: Any) ->
     assert gate.leaked_express(text) == args
 
 
-@pytest.mark.parametrize("said", ["I love music (jazz most).", "Music(s) are fun.", "Look (over there)."])
+@pytest.mark.parametrize(
+    "said", ["I love music (jazz most).", "Music(s) are fun.", "Look (over there)."]
+)
 def test_a_tool_name_before_brackets_in_words_plays(said: str) -> None:
     """11-11: a Python call needs no space, and empty, keyword or quoted arguments."""
     assert gate.judge(said, TOOLS, final=True).action == gate.PLAY
@@ -938,7 +946,7 @@ def test_markdown_and_brackets_around_words_are_not_calls(text: str) -> None:
 def test_a_tag_with_args_is_cut_as_soon_as_it_closes() -> None:
     """The review of 1ccb9f8, 1: an args tag waited for what followed, so the words after it
     released the held audio with the markup. It cuts like call:express{...}."""
-    said = "<call name=\"express\" args=\"{feeling: 'joy'}\"/> Hello there."
+    said = '<call name="express" args="{feeling: \'joy\'}"/> Hello there.'
     closed = said.index("/>") + 2
     for k in range(4, closed):
         assert gate.judge(said[:k], TOOLS).action == gate.UNDECIDED, said[:k]
@@ -969,7 +977,9 @@ def test_a_tool_named_tag_before_words_is_a_reply_and_stays_in_the_talk(said: st
     assert not gate.ends_in_open_call(said, TOOLS)
 
 
-@pytest.mark.parametrize("said", ["I said response: hi{there}", "Use [ARGS] here.", "look[ARGS] ok"])
+@pytest.mark.parametrize(
+    "said", ["I said response: hi{there}", "Use [ARGS] here.", "look[ARGS] ok"]
+)
 def test_response_and_args_forms_need_a_registered_tool(said: str) -> None:
     """The review of 1ccb9f8, 4."""
     assert gate.judge(said, TOOLS, final=True).action == gate.PLAY

@@ -6,28 +6,29 @@ completion is announced vocally via a silent notification queue.
 """
 
 from __future__ import annotations
-import json
-import time
-import asyncio
-import logging
-from typing import Any, Dict, Callable, Optional, Coroutine
 
-from pydantic import Field, BaseModel, PrivateAttr
+import asyncio
+import json
+import logging
+import time
+from collections.abc import Callable, Coroutine
+from typing import Any
+
+from pydantic import BaseModel, Field, PrivateAttr
 
 from reachy_mini_conversation_app.tools.core_tools import (
     ToolDependencies,
     dispatch_tool_call,
     dispatch_tool_call_with_manager,
 )
-from reachy_mini_conversation_app.tools.tool_constants import ToolState, SystemTool
-
+from reachy_mini_conversation_app.tools.tool_constants import SystemTool, ToolState
 
 logger = logging.getLogger(__name__)
 
 _SYSTEM_TOOL_NAMES: set[str] = {t.value for t in SystemTool}
 
 
-def _safe_load_args(args_json_str: str) -> Dict[str, Any]:
+def _safe_load_args(args_json_str: str) -> dict[str, Any]:
     """Best-effort parse of a call's raw JSON args, for logging only.
 
     Execution parses ``args_json_str`` itself (core_tools._safe_load_obj); this is
@@ -44,7 +45,7 @@ class ToolProgress(BaseModel):
     """Progress of a background tool."""
 
     progress: float = Field(..., ge=0.0, le=1.0)
-    message: Optional[str] = None
+    message: str | None = None
 
 
 class ToolCallRoutine(BaseModel):
@@ -54,16 +55,21 @@ class ToolCallRoutine(BaseModel):
 
     tool_name: str
     args_json_str: str
-    deps: "ToolDependencies"
+    deps: ToolDependencies
 
     async def __call__(self, tool_manager: BackgroundToolManager) -> Any:
         """Execute the stored callable with its arguments."""
         if self.tool_name in _SYSTEM_TOOL_NAMES:
             # For safety purposes, we only allow system tools to be called with the tool manager
             return await dispatch_tool_call_with_manager(
-                tool_name=self.tool_name, args_json=self.args_json_str, deps=self.deps, tool_manager=tool_manager
+                tool_name=self.tool_name,
+                args_json=self.args_json_str,
+                deps=self.deps,
+                tool_manager=tool_manager,
             )
-        return await dispatch_tool_call(tool_name=self.tool_name, args_json=self.args_json_str, deps=self.deps)
+        return await dispatch_tool_call(
+            tool_name=self.tool_name, args_json=self.args_json_str, deps=self.deps
+        )
 
 
 class ToolNotification(BaseModel):
@@ -73,17 +79,17 @@ class ToolNotification(BaseModel):
     tool_name: str
     is_idle_tool_call: bool
     status: ToolState
-    result: Optional[Dict[str, Any]] = None
-    error: Optional[str] = None
+    result: dict[str, Any] | None = None
+    error: str | None = None
     # Seconds from the call to its result (the companion's latency log, 2026-10-09).
-    duration_s: Optional[float] = None
+    duration_s: float | None = None
     # The tool-call-log brief (2026-10-11): the call's own arguments, for the
     # app's /rpc report; who asked for it (the user's turn, the missed-call
     # guard, or the model unprompted via the idle policy); and the response
     # or turn id, so a report can be tied back to the transcript.
-    args: Dict[str, Any] = Field(default_factory=dict)
+    args: dict[str, Any] = Field(default_factory=dict)
     source: str = "turn"
-    turn_id: Optional[str] = None
+    turn_id: str | None = None
     # The manager's session (counted by start_up) the call started in. A result from an
     # earlier session is dropped: that session's connection is gone (2026-10-23).
     session_index: int = 0
@@ -92,10 +98,10 @@ class ToolNotification(BaseModel):
 class BackgroundTool(ToolNotification):
     """Represents a background tool."""
 
-    progress: Optional[ToolProgress] = None
+    progress: ToolProgress | None = None
     started_at: float = Field(default_factory=time.monotonic)
-    completed_at: Optional[float] = None
-    _task: Optional[asyncio.Task[None]] = PrivateAttr(default=None)
+    completed_at: float | None = None
+    _task: asyncio.Task[None] | None = PrivateAttr(default=None)
 
     @property
     def tool_id(self) -> str:
@@ -138,18 +144,20 @@ class BackgroundToolManager(BaseModel):
 
     """
 
-    _tools: Dict[str, BackgroundTool] = PrivateAttr(default_factory=dict)
-    _notification_queue: asyncio.Queue[ToolNotification] = PrivateAttr(default_factory=asyncio.Queue)
-    _loop: Optional[asyncio.AbstractEventLoop] = PrivateAttr(default=None)
+    _tools: dict[str, BackgroundTool] = PrivateAttr(default_factory=dict)
+    _notification_queue: asyncio.Queue[ToolNotification] = PrivateAttr(
+        default_factory=asyncio.Queue
+    )
+    _loop: asyncio.AbstractEventLoop | None = PrivateAttr(default=None)
     _lifecycle_tasks: list[asyncio.Task[None]] = PrivateAttr(default_factory=list)
     _max_tool_duration_seconds: float = PrivateAttr(default=86400)  # 1 day
     _max_tool_memory_seconds: float = PrivateAttr(default=3600)  # 1 hour
     _session_index: int = PrivateAttr(default=0)
-    _ordered_last: Optional[asyncio.Task[None]] = PrivateAttr(default=None)
+    _ordered_last: asyncio.Task[None] | None = PrivateAttr(default=None)
 
     def set_loop(
         self,
-        loop: Optional[asyncio.AbstractEventLoop] = None,
+        loop: asyncio.AbstractEventLoop | None = None,
     ) -> None:
         """Set the event loop.
 
@@ -173,7 +181,7 @@ class BackgroundToolManager(BaseModel):
         is_idle_tool_call: bool,
         with_progress: bool = False,
         source: str = "turn",
-        turn_id: Optional[str] = None,
+        turn_id: str | None = None,
     ) -> BackgroundTool:
         """Start a new background tool.
 
@@ -222,7 +230,9 @@ class BackgroundToolManager(BaseModel):
 
         return background_tool
 
-    def _cancelled_unstarted(self, background_tool: BackgroundTool, task: asyncio.Task[None]) -> None:
+    def _cancelled_unstarted(
+        self, background_tool: BackgroundTool, task: asyncio.Task[None]
+    ) -> None:
         """Settle a tool task that ended without notifying (L14), so every call brings a result.
 
         A task cancelled before its first step never ran `_run_tool`; one that raised in it
@@ -234,8 +244,16 @@ class BackgroundToolManager(BaseModel):
             background_tool.status, background_tool.error = ToolState.CANCELLED, "Tool cancelled"
         elif task.exception() is not None:
             exc = task.exception()
-            logger.error("Background tool %s (id=%s) raised: %r", background_tool.tool_name, background_tool.id, exc)
-            background_tool.status, background_tool.error = ToolState.FAILED, f"{type(exc).__name__}: {exc}"
+            logger.error(
+                "Background tool %s (id=%s) raised: %r",
+                background_tool.tool_name,
+                background_tool.id,
+                exc,
+            )
+            background_tool.status, background_tool.error = (
+                ToolState.FAILED,
+                f"{type(exc).__name__}: {exc}",
+            )
         else:
             return
         background_tool.completed_at = time.monotonic()
@@ -245,7 +263,7 @@ class BackgroundToolManager(BaseModel):
         self,
         background_tool: BackgroundTool,
         tool_call_routine: ToolCallRoutine,
-        after: Optional[asyncio.Task[None]] = None,
+        after: asyncio.Task[None] | None = None,
     ) -> None:
         """Execute the tool and handle completion; first, wait for `after` (ORDERED_TOOLS)."""
         if after is not None and not after.done():
@@ -265,7 +283,9 @@ class BackgroundToolManager(BaseModel):
         if error is not None:
             if error == "Tool cancelled":
                 background_tool.status = ToolState.CANCELLED
-                logger.debug(f"Background tool cancelled: {background_tool.tool_name} (id={background_tool.id})")
+                logger.debug(
+                    f"Background tool cancelled: {background_tool.tool_name} (id={background_tool.id})"
+                )
             else:
                 background_tool.status = ToolState.FAILED
                 logger.debug(
@@ -276,10 +296,14 @@ class BackgroundToolManager(BaseModel):
         else:
             background_tool.result = result
             background_tool.status = ToolState.COMPLETED
-            logger.debug(f"Background tool completed: {background_tool.tool_name} (id={background_tool.id})")
+            logger.debug(
+                f"Background tool completed: {background_tool.tool_name} (id={background_tool.id})"
+            )
 
         await self._notification_queue.put(background_tool.get_notification())
-        logger.debug(f"Queued notification for tool: {background_tool.tool_name} (id={background_tool.id})")
+        logger.debug(
+            f"Queued notification for tool: {background_tool.tool_name} (id={background_tool.id})"
+        )
 
     async def cancel_tool(self, tool_id: str, log: bool = True) -> bool:
         """Cancel a running tool by ID.
@@ -314,7 +338,7 @@ class BackgroundToolManager(BaseModel):
     def start_up(
         self,
         tool_callbacks: list[Callable[[ToolNotification], Coroutine[Any, Any, None]]],
-        dropped_callbacks: Optional[list[Callable[[ToolNotification], None]]] = None,
+        dropped_callbacks: list[Callable[[ToolNotification], None]] | None = None,
     ) -> None:
         """Start the background tool manager.
 
@@ -350,7 +374,9 @@ class BackgroundToolManager(BaseModel):
                         await callback(background_tool)
                     except Exception:  # one result's failure never ends the session's results
                         logger.exception(
-                            "handling the result of %s (%s) failed", background_tool.tool_name, background_tool.id
+                            "handling the result of %s (%s) failed",
+                            background_tool.tool_name,
+                            background_tool.id,
                         )
 
         async def _cleanup(interval_seconds: float = 5 * 60) -> None:
@@ -434,7 +460,7 @@ class BackgroundToolManager(BaseModel):
 
         return len(to_remove)
 
-    def get_tool(self, tool_id: str) -> Optional[BackgroundTool]:
+    def get_tool(self, tool_id: str) -> BackgroundTool | None:
         """Get a tool by ID."""
         return self._tools.get(tool_id)
 

@@ -1,13 +1,12 @@
-import time
-import base64
 import asyncio
+import base64
 import logging
-from typing import Any, Dict, Tuple, Optional
+import time
 from pathlib import Path
+from typing import Any
 
 from reachy_mini_conversation_app import companion, model_image
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
-
 
 logger = logging.getLogger(__name__)
 
@@ -25,7 +24,7 @@ DARK_FRAME_REASON = "dark frame in a lit room"
 
 # Look closer (companion ticket visual-perception/11-look-closer.md, the owner, 11-09): the parts
 # of the view the tool can send at full detail. The cut itself is the companion's (people.close_box).
-REGIONS: Tuple[str, ...] = (
+REGIONS: tuple[str, ...] = (
     "top left",
     "top",
     "top right",
@@ -47,7 +46,7 @@ _NOT_DONE = {
 }
 
 
-def _fit(jpeg: bytes) -> Optional[bytes]:
+def _fit(jpeg: bytes) -> bytes | None:
     """Return the companion's picture fitted for the model.
 
     As it is when under the byte cap (it is already at the model's size and quality), else encoded
@@ -58,7 +57,7 @@ def _fit(jpeg: bytes) -> Optional[bytes]:
     return model_image.jpeg_from_jpeg(jpeg)
 
 
-def _read(path: Path, scratch: bool) -> Tuple[Optional[bytes], Optional[str]]:
+def _read(path: Path, scratch: bool) -> tuple[bytes | None, str | None]:
     """Return (the picture fitted for the model, why not); a scratch file is deleted once read. Off the loop."""
     try:
         raw = path.read_bytes()
@@ -72,8 +71,8 @@ def _read(path: Path, scratch: bool) -> Tuple[Optional[bytes], Optional[str]]:
 
 
 async def fresh_jpeg(
-    purpose: str, closer: Optional[str] = None, question: Optional[str] = None
-) -> Tuple[Optional[bytes], Optional[float], Optional[str], Dict[str, Any]]:
+    purpose: str, closer: str | None = None, question: str | None = None
+) -> tuple[bytes | None, float | None, str | None, dict[str, Any]]:
     """Return (JPEG, luma, why not, the companion's answer) from a fresh picture; for the tool and the glance.
 
     `purpose` is "camera" (the tool: canceled when its turn ends, its picture kept by the
@@ -82,7 +81,7 @@ async def fresh_jpeg(
     ask = companion.function("body.grab_request", "ask")
     if ask is None:
         return None, None, "no camera", {}
-    answer: Dict[str, Any] = {}
+    answer: dict[str, Any] = {}
     wait_s = companion.value("body.grab_request", "WAIT_SECONDS", 8.0)
     deadline = time.monotonic() + wait_s  # one deadline for both asks: the retry fits inside it
     for _ in range(2):
@@ -90,18 +89,24 @@ async def fresh_jpeg(
         if left <= 0:
             break
         try:
-            answer = await ask(purpose, closer, question, wait_s=left, cancelable=purpose == "camera")
+            answer = await ask(
+                purpose, closer, question, wait_s=left, cancelable=purpose == "camera"
+            )
         except Exception as exc:  # the companion's store: locked, or migrating
             logger.warning("camera: the grab request failed: %s", exc)
             return None, None, "the request failed", {}
         if answer.get("refused") != DARK_FRAME_REASON:
             break
-        logger.warning("camera frame dark (luma %s) in a lit room; trying once more", answer.get("luma"))
+        logger.warning(
+            "camera frame dark (luma %s) in a lit room; trying once more", answer.get("luma")
+        )
     status = answer.get("status")
     if status != "done":
         why = answer.get("refused") or _NOT_DONE.get(str(status), status)
         return None, None, str(why or "no frame"), answer
-    jpeg, why_not = await asyncio.to_thread(_read, Path(str(answer.get("path"))), "id" not in answer)
+    jpeg, why_not = await asyncio.to_thread(
+        _read, Path(str(answer.get("path"))), "id" not in answer
+    )
     if jpeg is None:
         return None, None, why_not, answer
     luma = answer.get("luma")
@@ -132,7 +137,7 @@ NO_PICTURE = (
 MODEL_REASONS = ("camera disabled", DARK_FRAME_REASON)
 
 
-def no_picture(source: str, reason: str) -> Dict[str, Any]:
+def no_picture(source: str, reason: str) -> dict[str, Any]:
     """Log the miss and return the tool result that tells the model it has no picture."""
     logger.warning("camera: no frame for %s/%s", source, reason)
     told = reason if reason in MODEL_REASONS else "no frame"
@@ -156,13 +161,13 @@ FACT_KEYS = (
 )
 
 
-def picture_facts(closer: Optional[str], meta: Dict[str, Any], jpeg: bytes) -> Dict[str, Any]:
+def picture_facts(closer: str | None, meta: dict[str, Any], jpeg: bytes) -> dict[str, Any]:
     """Return what the result says about the picture, for the model and the analyses.
 
     zoom is the detail against today's whole-view picture: 1.0 for the whole view sent at
     the model's long side, 1.82 for a 1080p close-up, less when the encoder stepped down.
     """
-    facts: Dict[str, Any] = {"closer": closer, "jpeg_bytes": len(jpeg)}
+    facts: dict[str, Any] = {"closer": closer, "jpeg_bytes": len(jpeg)}
     size = model_image.jpeg_size(jpeg)
     if size is not None:
         facts["image_width"], facts["image_height"] = size
@@ -203,7 +208,7 @@ class Camera(Tool):
         "required": ["question"],
     }
 
-    async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:
+    async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> dict[str, Any]:
         """Take a picture with the camera and return the base64-encoded JPEG."""
         question = (kwargs.get("question") or "").strip()
         if not question:
@@ -211,7 +216,11 @@ class Camera(Tool):
             return {"error": "question must be a non-empty string"}
 
         raw = kwargs.get("closer")
-        closer = " ".join(raw.lower().replace("centre", "center").split()) if isinstance(raw, str) else raw
+        closer = (
+            " ".join(raw.lower().replace("centre", "center").split())
+            if isinstance(raw, str)
+            else raw
+        )
         closer = closer or None
         if closer is not None and (not isinstance(closer, str) or closer not in REGIONS):
             logger.warning("camera: unknown closer %r", closer)
@@ -225,13 +234,19 @@ class Camera(Tool):
         jpeg_bytes, _luma, why_not, meta = await fresh_jpeg("camera", closer, question)
         if jpeg_bytes is None:
             return no_picture("camera", why_not or "no frame")
-        result: Dict[str, Any] = {"b64_im": base64.b64encode(jpeg_bytes).decode("utf-8")}
+        result: dict[str, Any] = {"b64_im": base64.b64encode(jpeg_bytes).decode("utf-8")}
         result.update(picture_facts(closer, meta, jpeg_bytes))
-        if isinstance(meta.get("pose"), dict) and meta["pose"]:  # read under the lock just before the pull
+        if (
+            isinstance(meta.get("pose"), dict) and meta["pose"]
+        ):  # read under the lock just before the pull
             result["pose"] = meta["pose"]
         if isinstance(meta.get("frame_id"), str):
             result["frame_id"] = meta["frame_id"]
-        whole = "box" in meta and meta["box"] == [0, 0, *meta["frame"]]  # a frame no larger than the cut
+        whole = "box" in meta and meta["box"] == [
+            0,
+            0,
+            *meta["frame"],
+        ]  # a frame no larger than the cut
         if closer is not None and not whole:
             where = (
                 "the middle of your view, below where a face would be"

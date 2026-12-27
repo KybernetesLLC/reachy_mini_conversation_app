@@ -1,17 +1,21 @@
 from __future__ import annotations
+
 import asyncio
 import logging
 from abc import ABC, abstractmethod
-from typing import Any, TypeAlias
 from collections.abc import Callable
+from typing import Any, TypeAlias
 
 import numpy as np
 from numpy.typing import NDArray
 
-from reachy_mini_conversation_app.streaming import AdditionalOutputs, AsyncStreamHandler, wait_for_item
-from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
+from reachy_mini_conversation_app.streaming import (
+    AdditionalOutputs,
+    AsyncStreamHandler,
+    wait_for_item,
+)
 from reachy_mini_conversation_app.tools.background_tool_manager import BackgroundToolManager
-
+from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 
 logger = logging.getLogger(__name__)
 
@@ -54,7 +58,8 @@ class ConversationHandler(AsyncStreamHandler, ABC):
 
     def set_activity_observer(self, observer: Callable[..., None] | None) -> None:
         """Attach or detach an activity observer, called (reason) or, for a user turn's realtime
-        item, (reason, item_id=...). Pass None to clear."""
+        item, (reason, item_id=...). Pass None to clear.
+        """
         self._activity_observer = observer
 
     def set_session_observer(self, observer: Callable[[str], None] | None) -> None:
@@ -77,7 +82,8 @@ class ConversationHandler(AsyncStreamHandler, ABC):
         """Attach/detach a transcript observer, called (role, text, final, artifact): artifact
         is the output gate's cut kind for a reply that was not spoken, else None. A user
         transcript with a realtime item also passes item_id=...; a thought's lines pass thought=<id>;
-        his final that answered a person's item passes answers=<that item> (the next-exchange line)."""
+        his final that answered a person's item passes answers=<that item> (the next-exchange line).
+        """
         self._transcript_observer = observer
 
     def set_tool_call_observer(self, observer: Callable[[dict[str, Any]], bool] | None) -> None:
@@ -111,7 +117,8 @@ class ConversationHandler(AsyncStreamHandler, ABC):
 
     def _mark_activity(self, reason: str, item_id: str | None = None) -> None:
         """Tell the activity observer of conversation activity. `item_id` is the realtime
-        item of a user turn's speech or transcription, for the companion's turn pairing."""
+        item of a user turn's speech or transcription, for the companion's turn pairing.
+        """
         if self._activity_observer is not None:
             try:
                 if item_id is None:
@@ -153,7 +160,8 @@ class ConversationHandler(AsyncStreamHandler, ABC):
     def want_instructions(self, why: str) -> None:
         """Ask for the session's instructions to be sent again when it is safe (the companion,
         10-29). Any thread may call it: it only marks the wish. A backend whose session cannot
-        be updated live ignores it."""
+        be updated live ignores it.
+        """
 
     @abstractmethod
     async def say(self, text: str) -> None:

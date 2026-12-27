@@ -1,21 +1,21 @@
 """The wire log (the companion's W1, 11-14): what goes in and out of the connection, no media."""
 
 from __future__ import annotations
-import json
-import time
-import zlib
+
 import asyncio
+import json
 import sqlite3
 import threading
+import time
+import zlib
+from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
-from pathlib import Path
 
 import pytest
 
 from reachy_mini_conversation_app import wire_log
 from reachy_mini_conversation_app.wire_log import WireLog, strip_media
-
 
 B64 = "QUJD" * 300  # 900 bytes decoded
 FAST = {"batch_s": 0.05}
@@ -50,10 +50,14 @@ class _Conn:
             async def make(m: str, *a: Any, **kw: Any) -> None:
                 self.calls.append((f"{name}.{m}", kw))
 
-            return SimpleNamespace(**{m: (lambda *a, _m=m, **kw: make(_m, *a, **kw)) for m in methods})
+            return SimpleNamespace(
+                **{m: (lambda *a, _m=m, **kw: make(_m, *a, **kw)) for m in methods}
+            )
 
         self.session = ns("session", "update")
-        self.conversation = SimpleNamespace(item=ns("conversation.item", "create", "delete", "truncate"))
+        self.conversation = SimpleNamespace(
+            item=ns("conversation.item", "create", "delete", "truncate")
+        )
         self.response = ns("response", "create", "cancel")
         self.input_audio_buffer = ns("input_audio_buffer", "append")
         self._events = events
@@ -74,13 +78,17 @@ def _ev(type_: str, **kw: Any) -> SimpleNamespace:
 
 def test_media_becomes_its_hash_and_size() -> None:
     """The owner, 11-14: no media at all, camera, channel or his own audio; hash and size."""
-    item = {"type": "message", "role": "user", "content": [
-        {"type": "input_text", "text": "look"},
-        {"type": "input_image", "image_url": f"data:image/jpeg;base64,{B64}"},
-        {"type": "input_image", "image_url": "https://cdn.example/pic.png"},
-        {"type": "output_audio", "audio": B64, "transcript": "hello"},
-        {"type": "input_text", "text": json.dumps({"pic": f"data:image/png;base64,{B64}"})},
-    ]}
+    item = {
+        "type": "message",
+        "role": "user",
+        "content": [
+            {"type": "input_text", "text": "look"},
+            {"type": "input_image", "image_url": f"data:image/jpeg;base64,{B64}"},
+            {"type": "input_image", "image_url": "https://cdn.example/pic.png"},
+            {"type": "output_audio", "audio": B64, "transcript": "hello"},
+            {"type": "input_text", "text": json.dumps({"pic": f"data:image/png;base64,{B64}"})},
+        ],
+    }
     out = strip_media(item)
     text, cam, chan, his, inline = out["content"]
     assert text == {"type": "input_text", "text": "look"}
@@ -105,10 +113,26 @@ def test_every_send_and_receive_is_recorded_with_audio_counted(tmp_path: Path) -
         _ev("response.output_audio.delta", response_id="r1", delta=B64),
         _ev("response.output_audio.delta", response_id="r1", delta=B64),
         _ev("response.output_audio_transcript.delta", response_id="r1", delta="Hel"),
-        _ev("conversation.item.done", item={"id": "a1", "type": "message", "role": "assistant",
-                                            "content": [{"type": "output_audio", "audio": B64, "transcript": "Hello"}]}),
-        _ev("response.done", response={"id": "r1", "usage": {"input_tokens": 9000, "output_tokens": 12,
-                                                              "input_token_details": {"cached_tokens": 8000}}}),
+        _ev(
+            "conversation.item.done",
+            item={
+                "id": "a1",
+                "type": "message",
+                "role": "assistant",
+                "content": [{"type": "output_audio", "audio": B64, "transcript": "Hello"}],
+            },
+        ),
+        _ev(
+            "response.done",
+            response={
+                "id": "r1",
+                "usage": {
+                    "input_tokens": 9000,
+                    "output_tokens": 12,
+                    "input_token_details": {"cached_tokens": 8000},
+                },
+            },
+        ),
     ]
 
     async def run() -> None:
@@ -119,8 +143,14 @@ def test_every_send_and_receive_is_recorded_with_audio_counted(tmp_path: Path) -
         await tapped.session.update(session={"instructions": big, "tools": [{"name": "express"}]})
         await tapped.session.update(session={"instructions": big, "tools": [{"name": "express"}]})
         await tapped.input_audio_buffer.append(audio=B64)
-        await tapped.conversation.item.create(item={"id": "n1", "type": "message", "role": "system",
-                                                    "content": [{"type": "input_text", "text": "a note"}]})
+        await tapped.conversation.item.create(
+            item={
+                "id": "n1",
+                "type": "message",
+                "role": "system",
+                "content": [{"type": "input_text", "text": "a note"}],
+            }
+        )
         await tapped.response.create(response={"metadata": {"companion": "x"}})
         async for _ in tapped:
             pass
@@ -130,20 +160,31 @@ def test_every_send_and_receive_is_recorded_with_audio_counted(tmp_path: Path) -
     log.flush()
     rows = _rows(path)
     assert [(r[0], r[1]) for r in rows] == [
-        ("out", "session.update"), ("out", "session.update"),
-        ("out", "conversation.item.create"), ("out", "response.create"),
-        ("in", "session.updated"), ("in", "input_audio_buffer.committed"),
-        ("in", "response.created"), ("in", "conversation.item.done"),
-        ("in", "response.done"), ("meta", "audio.out"),
+        ("out", "session.update"),
+        ("out", "session.update"),
+        ("out", "conversation.item.create"),
+        ("out", "response.create"),
+        ("in", "session.updated"),
+        ("in", "input_audio_buffer.committed"),
+        ("in", "response.created"),
+        ("in", "conversation.item.done"),
+        ("in", "response.done"),
+        ("meta", "audio.out"),
     ]
     assert rows[9][3] == "r1" and rows[9][4] == 1800
     assert rows[2][2] == "n1" and _payload(path, rows[2])["item"]["content"][0]["text"] == "a note"
-    assert rows[0][7] == rows[1][7] == rows[4][7]  # the instructions: one copy, sent twice and echoed
+    assert (
+        rows[0][7] == rows[1][7] == rows[4][7]
+    )  # the instructions: one copy, sent twice and echoed
     assert B64[:40] not in json.dumps(_payload(path, rows[7]))
     db = sqlite3.connect(path)
-    assert db.execute("SELECT COUNT(*) FROM blobs").fetchone()[0] == 2  # the instructions, the tools
+    assert (
+        db.execute("SELECT COUNT(*) FROM blobs").fetchone()[0] == 2
+    )  # the instructions, the tools
     assert db.execute("SELECT input, cached, output FROM usage").fetchall() == [(9000, 8000, 12)]
-    s = db.execute("SELECT source, backend_host, profile, closed_at IS NOT NULL FROM sessions").fetchall()
+    s = db.execute(
+        "SELECT source, backend_host, profile, closed_at IS NOT NULL FROM sessions"
+    ).fetchall()
     assert s == [("realtime", "wss://x", "companion", 1)]
     assert db.execute("PRAGMA user_version").fetchone()[0] == wire_log.SCHEMA_VERSION
 
@@ -190,7 +231,9 @@ def test_a_database_that_cannot_open_is_retried_never_given_up(tmp_path: Path) -
     assert [r[1] for r in _rows(blocker / "wire.db")] == ["response.create"]
 
 
-def test_a_failed_batch_rolls_back_and_the_writer_goes_on(tmp_path: Path, caplog: pytest.LogCaptureFixture) -> None:
+def test_a_failed_batch_rolls_back_and_the_writer_goes_on(
+    tmp_path: Path, caplog: pytest.LogCaptureFixture
+) -> None:
     """A write error loses its batch, logs once, and the next batch is written."""
     path = tmp_path / "wire.db"
     log = WireLog(path, **FAST)
@@ -214,10 +257,14 @@ def test_a_failed_batch_rolls_back_and_the_writer_goes_on(tmp_path: Path, caplog
     assert log.failed == 1 and "disk I/O error" in caplog.text
     assert [r[1] for r in _rows(path)] == ["response.cancel", "conversation.item.create"]
     db = sqlite3.connect(path)
-    assert db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1  # the rolled-back open is gone
+    assert (
+        db.execute("SELECT COUNT(*) FROM sessions").fetchone()[0] == 1
+    )  # the rolled-back open is gone
 
 
-def test_rows_past_retention_are_pruned_and_live_blobs_kept(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+def test_rows_past_retention_are_pruned_and_live_blobs_kept(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     """Daily, rows older than the retention go, with blobs nothing uses; a blob in use stays."""
     path = tmp_path / "wire.db"
     log = WireLog(path, retention=90, **FAST)
@@ -235,7 +282,9 @@ def test_rows_past_retention_are_pruned_and_live_blobs_kept(tmp_path: Path, monk
     assert db.execute("SELECT COUNT(*) FROM blobs").fetchone()[0] == 1
 
 
-def test_retention_follows_the_companions_turn_setting(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+def test_retention_follows_the_companions_turn_setting(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """One setting for how long talk is kept: the companion's turn retention, from its setting file."""
     from test_companion import _kept_days
 
@@ -252,7 +301,9 @@ def test_off_unless_its_path_is_set(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 @pytest.mark.asyncio
-async def test_the_session_closes_when_the_block_fails(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+async def test_the_session_closes_when_the_block_fails(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """A session.update that raises before the receive loop still closes the session row."""
     path = tmp_path / "wire.db"
     monkeypatch.setenv(wire_log.ENV, str(path))
@@ -270,7 +321,9 @@ async def test_the_session_closes_when_the_block_fails(monkeypatch: pytest.Monke
 
 
 @pytest.mark.asyncio
-async def test_the_handlers_session_is_recorded(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> None:
+async def test_the_handlers_session_is_recorded(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
     """The real session path, its connect tapped: its session.update and events reach the log."""
     from test_huggingface_realtime import _FakeEvent, _ordering_client, _session_handler
 
@@ -280,8 +333,15 @@ async def test_the_handlers_session_is_recorded(monkeypatch: pytest.MonkeyPatch,
     sent: list[tuple[str, Any]] = []
     handler = _session_handler(monkeypatch, ())
     handler.client = _ordering_client(
-        (_FakeEvent("conversation.item.input_audio_transcription.completed", item_id="u1", transcript="hello"),),
-        sent, handler,
+        (
+            _FakeEvent(
+                "conversation.item.input_audio_transcription.completed",
+                item_id="u1",
+                transcript="hello",
+            ),
+        ),
+        sent,
+        handler,
     )
     await handler._run_realtime_session()
     log = wire_log.from_env()

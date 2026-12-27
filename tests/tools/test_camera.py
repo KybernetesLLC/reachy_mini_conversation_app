@@ -5,7 +5,7 @@ are the tool's side of the seam. The companion's own tests run the request's lif
 """
 
 import base64
-from typing import Any, Dict, List, Optional
+from typing import Any
 from unittest.mock import MagicMock
 
 import pytest
@@ -19,24 +19,36 @@ from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 def _jpeg(width: int, height: int) -> bytes:
     """Return a JPEG header with a baseline frame of width x height, enough for jpeg_size."""
     app0 = b"\xff\xe0" + (16).to_bytes(2, "big") + b"JFIF\x00" + bytes(9)
-    sof = b"\xff\xc0" + (17).to_bytes(2, "big") + b"\x08" + height.to_bytes(2, "big") + width.to_bytes(2, "big")
+    sof = (
+        b"\xff\xc0"
+        + (17).to_bytes(2, "big")
+        + b"\x08"
+        + height.to_bytes(2, "big")
+        + width.to_bytes(2, "big")
+    )
     return b"\xff\xd8" + app0 + sof + bytes(12) + b"\xff\xd9"
 
 
 class FakeCompanion:
     """The companion's grab_request: `ask` answers from a script, one answer per call."""
 
-    def __init__(self, answers: List[Dict[str, Any]]) -> None:
+    def __init__(self, answers: list[dict[str, Any]]) -> None:
         """Hold the script of answers."""
         self.answers = list(answers)
-        self.asked: List[tuple] = []
-        self.cancels: List[str] = []
+        self.asked: list[tuple] = []
+        self.cancels: list[str] = []
 
     WAIT_SECONDS = 8.0
 
     async def ask(
-        self, purpose: str, closer: Optional[str], question: Optional[str], *, wait_s: float, cancelable: bool
-    ) -> Dict:
+        self,
+        purpose: str,
+        closer: str | None,
+        question: str | None,
+        *,
+        wait_s: float,
+        cancelable: bool,
+    ) -> dict:
         """Answer the next scripted grab."""
         assert 0 < wait_s <= self.WAIT_SECONDS  # one deadline for the call, the retry inside it
         self.asked.append((purpose, closer, question, cancelable))
@@ -53,17 +65,19 @@ class FakeCompanion:
         return getattr(self, name)
 
 
-def _companion(monkeypatch, answers: List[Dict[str, Any]]) -> FakeCompanion:
+def _companion(monkeypatch, answers: list[dict[str, Any]]) -> FakeCompanion:
     fake = FakeCompanion(answers)
     monkeypatch.setattr(camera_mod.companion, "function", fake.function)
     return fake
 
 
 def _deps(enabled: bool = True) -> ToolDependencies:
-    return ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock(), camera_enabled=enabled)
+    return ToolDependencies(
+        reachy_mini=MagicMock(), movement_manager=MagicMock(), camera_enabled=enabled
+    )
 
 
-def _done(path, **extra: Any) -> Dict[str, Any]:
+def _done(path, **extra: Any) -> dict[str, Any]:
     answer = {
         "status": "done",
         "path": str(path),
@@ -197,10 +211,12 @@ async def test_a_missing_file_is_no_picture(monkeypatch, tmp_path) -> None:
 async def test_a_failed_request_is_no_picture(monkeypatch, caplog) -> None:
     """A store the request cannot be written to (locked, migrating) is no picture, not its error text."""
 
-    async def ask(*args: Any, **kwargs: Any) -> Dict[str, Any]:
+    async def ask(*args: Any, **kwargs: Any) -> dict[str, Any]:
         raise RuntimeError("database is locked")
 
-    monkeypatch.setattr(camera_mod.companion, "function", lambda module, name: ask if name == "ask" else None)
+    monkeypatch.setattr(
+        camera_mod.companion, "function", lambda module, name: ask if name == "ask" else None
+    )
 
     with caplog.at_level("WARNING"):
         result = await Camera()(_deps(), question="what is it")
@@ -257,7 +273,9 @@ async def test_held_says_where_it_looked(monkeypatch, tmp_path) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_frame_no_larger_than_the_cut_is_not_called_a_close_up(monkeypatch, tmp_path) -> None:
+async def test_a_frame_no_larger_than_the_cut_is_not_called_a_close_up(
+    monkeypatch, tmp_path
+) -> None:
     """The review, 11-09: a 640x480 frame is sent whole, so the note would be false."""
     kept = tmp_path / "k.jpg"
     kept.write_bytes(_jpeg(640, 480))
@@ -269,7 +287,9 @@ async def test_a_frame_no_larger_than_the_cut_is_not_called_a_close_up(monkeypat
 
 
 @pytest.mark.asyncio
-async def test_closer_takes_any_case_spacing_and_the_british_spelling(monkeypatch, tmp_path) -> None:
+async def test_closer_takes_any_case_spacing_and_the_british_spelling(
+    monkeypatch, tmp_path
+) -> None:
     """Take the region in any case and spacing, and the British spelling."""
     kept = tmp_path / "k.jpg"
     kept.write_bytes(_jpeg(1056, 594))
@@ -282,7 +302,9 @@ async def test_closer_takes_any_case_spacing_and_the_british_spelling(monkeypatc
 
 @pytest.mark.parametrize("closer", ["sideways", 3])
 @pytest.mark.asyncio
-async def test_a_closer_that_is_not_a_region_is_an_error_and_asks_nothing(monkeypatch, closer) -> None:
+async def test_a_closer_that_is_not_a_region_is_an_error_and_asks_nothing(
+    monkeypatch, closer
+) -> None:
     """Refuse a closer that is not a region before asking."""
     fake = _companion(monkeypatch, [])
 
@@ -326,5 +348,7 @@ async def test_the_glance_asks_too_and_is_not_canceled_with_the_turn(monkeypatch
 
     jpeg, luma, why_not, answer = await camera_mod.fresh_jpeg("glance")
 
-    assert jpeg == _jpeg(1056, 594) and luma == 91.0 and why_not is None and answer["frame_id"] == "f1"
+    assert (
+        jpeg == _jpeg(1056, 594) and luma == 91.0 and why_not is None and answer["frame_id"] == "f1"
+    )
     assert fake.asked == [("glance", None, None, False)] and not scratch.exists()

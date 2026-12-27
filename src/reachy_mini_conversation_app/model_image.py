@@ -12,11 +12,11 @@ environment on the robot.
 """
 
 import logging
-from typing import Any, Tuple, Callable, Optional
+from collections.abc import Callable
 from dataclasses import dataclass
+from typing import Any
 
 import numpy as np
-
 
 logger = logging.getLogger(__name__)
 
@@ -61,7 +61,7 @@ def _gst() -> Any:
     return Gst
 
 
-def _target_size(width: int, height: int, long_side: int) -> Tuple[int, int]:
+def _target_size(width: int, height: int, long_side: int) -> tuple[int, int]:
     """Scale (width, height) so the long side is at most `long_side`; even sides, aspect kept."""
     scale = min(1.0, long_side / max(width, height))
     if scale == 1.0:
@@ -69,7 +69,7 @@ def _target_size(width: int, height: int, long_side: int) -> Tuple[int, int]:
     return max(2, round(width * scale / 2) * 2), max(2, round(height * scale / 2) * 2)
 
 
-def _run(launch: str, data: bytes) -> Tuple[Optional[bytes], Any]:
+def _run(launch: str, data: bytes) -> tuple[bytes | None, Any]:
     """Push `data` through a one-shot pipeline; return (output bytes, output caps)."""
     Gst = _gst()
     pipeline = Gst.parse_launch(launch)
@@ -86,7 +86,7 @@ def _run(launch: str, data: bytes) -> Tuple[Optional[bytes], Any]:
         pipeline.set_state(Gst.State.NULL)
 
 
-def _encode(frame: np.ndarray, width: int, height: int, quality: int) -> Optional[bytes]:
+def _encode(frame: np.ndarray, width: int, height: int, quality: int) -> bytes | None:
     """Encode a BGR frame as a JPEG of `width` x `height` at `quality`."""
     source_height, source_width = frame.shape[:2]
     launch = (
@@ -98,48 +98,63 @@ def _encode(frame: np.ndarray, width: int, height: int, quality: int) -> Optiona
     return jpeg
 
 
-def jpeg_from_frame(frame: np.ndarray, spec: ModelImageSpec = MODEL_IMAGE) -> Optional[bytes]:
+def jpeg_from_frame(frame: np.ndarray, spec: ModelImageSpec = MODEL_IMAGE) -> bytes | None:
     """Return a BGR frame as a JPEG for the model, fitted to `spec`, and log it."""
     height, width = frame.shape[:2]
     size = _target_size(width, height, spec.long_side)
     try:
         jpeg = _encode(frame, *size, spec.quality)
-        stepped_from: Optional[Tuple[int, int]] = None
+        stepped_from: tuple[int, int] | None = None
         if jpeg is not None and len(jpeg) > spec.max_bytes:
             smaller = _target_size(width, height, spec.step_down_long_side)
             if smaller != size:
                 fitted = _encode(frame, *smaller, spec.quality)
-                if fitted is not None:  # a failed step-down keeps the first JPEG: it still fits the 16 MiB limit
+                if (
+                    fitted is not None
+                ):  # a failed step-down keeps the first JPEG: it still fits the 16 MiB limit
                     stepped_from, size, jpeg = size, smaller, fitted
     except Exception:
-        logger.warning("Image to the model: encoding a %dx%d frame raised", width, height, exc_info=True)
+        logger.warning(
+            "Image to the model: encoding a %dx%d frame raised", width, height, exc_info=True
+        )
         return None
     if jpeg is None:
         logger.warning("Image to the model: encoding a %dx%d frame failed", width, height)
         return None
     note = f", stepped down from {stepped_from[0]}x{stepped_from[1]}" if stepped_from else ""
     logger.info(
-        "Image to the model: %dx%d, %d KB (q%d)%s", size[0], size[1], round(len(jpeg) / 1000), spec.quality, note
+        "Image to the model: %dx%d, %d KB (q%d)%s",
+        size[0],
+        size[1],
+        round(len(jpeg) / 1000),
+        spec.quality,
+        note,
     )
     if len(jpeg) > spec.max_bytes:
-        logger.warning("Image to the model is over the cap: %d > %d bytes", len(jpeg), spec.max_bytes)
+        logger.warning(
+            "Image to the model is over the cap: %d > %d bytes", len(jpeg), spec.max_bytes
+        )
     return jpeg
 
 
-def jpeg_size(jpeg: bytes) -> Optional[Tuple[int, int]]:
+def jpeg_size(jpeg: bytes) -> tuple[int, int] | None:
     """Return a JPEG's (width, height) from its frame header, or None if there is none."""
     i = 2
     while i + 9 <= len(jpeg) and jpeg[i] == 0xFF:
         marker, length = jpeg[i + 1], int.from_bytes(jpeg[i + 2 : i + 4], "big")
         if marker in (0xC0, 0xC1, 0xC2):
-            return int.from_bytes(jpeg[i + 7 : i + 9], "big"), int.from_bytes(jpeg[i + 5 : i + 7], "big")
+            return int.from_bytes(jpeg[i + 7 : i + 9], "big"), int.from_bytes(
+                jpeg[i + 5 : i + 7], "big"
+            )
         i += 2 + length
     return None
 
 
 def jpeg_from_jpeg(
-    jpeg: bytes, spec: ModelImageSpec = MODEL_IMAGE, cut: Optional[Callable[[np.ndarray], np.ndarray]] = None
-) -> Optional[bytes]:
+    jpeg: bytes,
+    spec: ModelImageSpec = MODEL_IMAGE,
+    cut: Callable[[np.ndarray], np.ndarray] | None = None,
+) -> bytes | None:
     """Return JPEG bytes as a JPEG for the model, fitted to `spec`; None if they do not decode.
 
     `cut`, when given, takes the decoded frame to the part of it to send.

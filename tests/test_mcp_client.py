@@ -2,16 +2,15 @@ from __future__ import annotations
 
 import pytest
 
-
 pytest.importorskip("mcp.types")
 
-from mcp.types import Tool, TextContent, CallToolResult
+from mcp.types import CallToolResult, TextContent, Tool
 
 from reachy_mini_conversation_app.mcp_client import (
-    RemoteToolSpec,
     RemoteToolCallResponse,
-    validate_http_mcp_url,
+    RemoteToolSpec,
     build_namespaced_tool_name,
+    validate_http_mcp_url,
 )
 
 

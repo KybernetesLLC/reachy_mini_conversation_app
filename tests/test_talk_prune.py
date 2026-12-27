@@ -10,7 +10,9 @@ class Conn:
     def __init__(self) -> None:
         self.deleted: list[str] = []
         self.created: list[dict] = []
-        self.conversation = SimpleNamespace(item=SimpleNamespace(delete=self._delete, create=self._create))
+        self.conversation = SimpleNamespace(
+            item=SimpleNamespace(delete=self._delete, create=self._create)
+        )
 
     async def _delete(self, item_id: str) -> None:
         self.deleted.append(item_id)
@@ -19,8 +21,12 @@ class Conn:
         self.created.append(item)
 
 
-def _item(item_id: str, type_: str = "message", call: str = "", role: str = "user") -> SimpleNamespace:
-    return SimpleNamespace(id=item_id, type=type_, role=role, call_id=call, content=[SimpleNamespace(text="hi")])
+def _item(
+    item_id: str, type_: str = "message", call: str = "", role: str = "user"
+) -> SimpleNamespace:
+    return SimpleNamespace(
+        id=item_id, type=type_, role=role, call_id=call, content=[SimpleNamespace(text="hi")]
+    )
 
 
 def _ledger() -> tp.TalkPrune:
@@ -74,7 +80,9 @@ def test_a_scrubbed_item_is_never_deleted_again_and_a_reset_forgets_all() -> Non
     assert not prune.items  # instructions stay
 
 
-def _chat(prune: tp.TalkPrune, turns: int, *, notes: tuple[int, ...] = (), owed_after: int | None = None) -> list[str]:
+def _chat(
+    prune: tp.TalkPrune, turns: int, *, notes: tuple[int, ...] = (), owed_after: int | None = None
+) -> list[str]:
     """`turns` heard user turns, each with his reply; a note before the turns in `notes`."""
     users = []
     for n in range(turns):
@@ -97,7 +105,9 @@ def test_a_trim_starts_at_trim_at_user_items_and_leaves_at_most_trim_to() -> Non
     _chat(prune, tp.TRIM_AT - 3, notes=(1,))
     assert prune.trim_point() is None  # under TRIM_AT
     prune = tp.TalkPrune()
-    users = _chat(prune, tp.TRIM_AT - 2, notes=(2, 5))  # TRIM_AT - 2 turns and 2 notes: TRIM_AT user items
+    users = _chat(
+        prune, tp.TRIM_AT - 2, notes=(2, 5)
+    )  # TRIM_AT - 2 turns and 2 notes: TRIM_AT user items
     point = prune.trim_point()
     assert point is not None and point != users[-1] and point in prune.heard
     conn = Conn()

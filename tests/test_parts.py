@@ -9,7 +9,9 @@ def _p(name: str, version: int, value: Any = "v", **extra: Any) -> dict[str, Any
     return {"name": name, "version": version, "value": value, **extra}
 
 
-def _m(*parts: dict[str, Any], snapshot: bool = False, version: int = 0, epoch: str = "e1") -> dict[str, Any]:
+def _m(
+    *parts: dict[str, Any], snapshot: bool = False, version: int = 0, epoch: str = "e1"
+) -> dict[str, Any]:
     return {"epoch": epoch, "snapshot": snapshot, "version": version, "parts": list(parts)}
 
 
@@ -94,7 +96,9 @@ def test_malformed_parts_are_skipped() -> None:
 def test_a_snapshot_with_the_same_epoch_takes_newer_versions_only() -> None:
     """A snapshot from the companion the record is from: newer wins, as ConvoAll's LinkRecv."""
     parts, _, _ = apply(START, _m(_p("summary", 3, "s3")))
-    parts, acks, _ = apply(parts, _m(_p("summary", 2, "s2"), _p("agenda", 1), snapshot=True, version=3))
+    parts, acks, _ = apply(
+        parts, _m(_p("summary", 2, "s2"), _p("agenda", 1), snapshot=True, version=3)
+    )
     assert _held(parts) == {"summary": (3, "s3"), "agenda": (1, "v")}
     assert acks == [{"name": "agenda", "version": 1}, {"name": "summary", "version": 3}]
 
