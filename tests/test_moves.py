@@ -8,9 +8,11 @@ from collections.abc import Callable
 
 import numpy as np
 import pytest
+from hypothesis import given, settings
+from hypothesis import strategies as st
 
 from reachy_mini.utils import create_head_pose
-from reachy_mini_conversation_app import companion
+from reachy_mini_conversation_app import moves, companion
 from reachy_mini_conversation_app.moves import (
     HoldPoseMove,
     BreathingMove,
@@ -1273,3 +1275,140 @@ def test_a_watched_move_a_hold_drops_is_released() -> None:
     manager._handle_command("hold_pose", (create_head_pose(0, 0, 0, 0, 0, 0, degrees=True), (0.0, 0.0), 1.0), t0)
     manager._update_primary_motion(t0)
     assert done.is_set()
+
+
+def _adopted(manager: MovementManager, at_yaw: float, clock: list[float]) -> MagicMock:
+    """Hand the manager a new link on a robot found at `at_yaw`, with its clock held at clock[0]."""
+    robot = manager.current_robot
+    robot.get_current_joint_positions.return_value = ([at_yaw] + [0.0] * 6, [0.3, -0.3])
+    robot.get_current_head_pose.return_value = create_head_pose(0, 0, 0, 0, 0, at_yaw, degrees=False)
+    manager._now = lambda: clock[0]  # type: ignore[method-assign]
+    client = MagicMock()
+    adopted = manager.adopt_client(client)
+    assert robot.client is not client and not adopted.is_set()  # the control loop alone puts it in place
+    manager._poll_signals(clock[0])
+    assert robot.client is client and adopted.is_set()
+    return robot
+
+
+def _largest_steps(poses: list[tuple]) -> tuple[float, float, float]:
+    """Return the largest turn of the head, of an antenna and of the body between two poses in a row."""
+    pairs = list(zip(poses, poses[1:]))
+    return (
+        max(moves.distance_between_poses(a[0], b[0])[1] for a, b in pairs),
+        max(abs(x - y) for a, b in pairs for x, y in zip(a[1], b[1])),
+        max(abs(a[2] - b[2]) for a, b in pairs),
+    )
+
+
+def _assert_no_jump(poses: list[tuple]) -> None:
+    head, antenna, body = _largest_steps(poses)
+    tick = 1.0 / moves.CONTROL_LOOP_FREQUENCY_HZ
+    assert head <= moves.EASE_HEAD_TURN_SPEED * tick * 1.01
+    assert antenna <= moves.EASE_ANTENNA_SPEED * tick * 1.01
+    assert body <= moves.TURN_SPEED * tick * 1.01
+
+
+class _LinkedRobot:
+    """A robot that goes where it is told, and takes nothing while its link is down."""
+
+    def __init__(self) -> None:
+        self.client: object = None
+        self.is_up = True
+        self.pose = (create_head_pose(0, 0, 0, 0, 0, 0), (0.0, 0.0), 0.0)
+        self.poses = [self.pose]
+
+    def set_target(self, head: np.ndarray, antennas: tuple, body_yaw: float) -> None:
+        if not self.is_up:
+            raise ConnectionError("Lost connection with the server.")
+        self.pose = (np.asarray(head), (float(antennas[0]), float(antennas[1])), float(body_yaw))
+        self.poses.append(self.pose)
+
+    def get_current_head_pose(self) -> np.ndarray:
+        return self.pose[0]
+
+    def get_current_joint_positions(self) -> tuple[list[float], list[float]]:
+        return [self.pose[2]] + [0.0] * 6, list(self.pose[1])
+
+
+def _turned_pose(yaw_degrees: float, antenna: float = 0.0) -> tuple:
+    return create_head_pose(0, 0, 0, 0, 0, yaw_degrees), (antenna, -antenna), math.radians(yaw_degrees)
+
+
+def test_the_first_pose_on_a_new_link_is_beside_the_robots_own() -> None:
+    clock = [100.0]
+    manager = MovementManager(_robot())
+    robot = _adopted(manager, at_yaw=0.1, clock=clock)
+    manager._issue_control_command(*_turned_pose(60))
+    sent = robot.set_target.call_args.kwargs
+    present = (create_head_pose(0, 0, 0, 0, 0, 0.1, degrees=False), (0.3, -0.3), 0.1)
+    _assert_no_jump([present, (sent["head"], sent["antennas"], sent["body_yaw"])])
+
+
+def test_a_link_that_recovers_by_itself_brings_no_jump() -> None:
+    robot = _LinkedRobot()
+    manager = MovementManager(robot)  # type: ignore[arg-type]
+    robot.is_up = False
+    for _ in range(3):
+        manager._issue_control_command(*_turned_pose(40, antenna=1.0))
+    robot.is_up = True
+    for _ in range(300):
+        manager._issue_control_command(*_turned_pose(40, antenna=1.0))
+    _assert_no_jump(robot.poses)
+    assert robot.pose[2] == math.radians(40) and not manager._is_catching_up
+
+
+def test_a_hold_or_a_listening_change_while_catching_up_brings_no_jump() -> None:
+    robot = _LinkedRobot()
+    manager = MovementManager(robot)  # type: ignore[arg-type]
+    clock = [100.0]
+    manager._now = lambda: clock[0]  # type: ignore[method-assign]
+    head, antennas, yaw = _turned_pose(60, antenna=1.0)
+    manager.hold_pose(head, antennas, 0.1, body_yaw=yaw)
+    robot.is_up = False
+    for tick in range(900):
+        if tick == 60:
+            robot.is_up = True
+            manager.adopt_client(MagicMock())
+        if tick == 150:
+            manager.hold_pose(head, antennas, 1.0, body_yaw=yaw)
+        if tick == 200:
+            manager.set_listening(True)
+        if tick == 300:
+            manager.release_hold()
+        manager._poll_signals(clock[0])
+        manager._update_primary_motion(clock[0])
+        head_now, antennas_now, yaw_now = manager._get_primary_pose(clock[0])
+        manager._issue_control_command(head_now, manager._calculate_blended_antennas(antennas_now), yaw_now)
+        clock[0] += 1.0 / moves.CONTROL_LOOP_FREQUENCY_HZ
+        if not manager._is_catching_up and tick > 60:
+            break
+    _assert_no_jump(robot.poses)
+
+
+@settings(max_examples=60, deadline=None)
+@given(
+    st.lists(
+        st.tuples(st.floats(-110, 100), st.floats(-3, 3), st.booleans(), st.integers(1, 25)), min_size=1, max_size=8
+    )
+)
+def test_whatever_is_asked_while_catching_up_no_part_exceeds_its_speed(asked: list[tuple]) -> None:
+    """Any targets, with the link failing and recovering between them."""
+    robot = _LinkedRobot()
+    manager = MovementManager(robot)  # type: ignore[arg-type]
+    manager._start_from_present_pose()
+    for yaw_degrees, antenna, is_up, ticks in asked:
+        robot.is_up = is_up
+        for _ in range(ticks):
+            manager._issue_control_command(*_turned_pose(yaw_degrees, antenna))
+            if not manager._is_catching_up:
+                manager._start_from_present_pose()
+    _assert_no_jump(robot.poses + [robot.pose])
+
+
+def test_a_new_link_without_a_readable_pose_does_not_end_the_control_loop() -> None:
+    manager = MovementManager(_robot())
+    manager.current_robot.get_current_head_pose.side_effect = AssertionError("No head pose received yet.")
+    adopted = manager.adopt_client(MagicMock())
+    manager._poll_signals(manager._now())
+    assert adopted.is_set()
