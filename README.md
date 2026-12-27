@@ -192,7 +192,7 @@ Create one Python module per tool, with the file name matching the tool's unique
 
 Each tool subclasses `Tool` and defines `name`, a model-facing `description`, an object-shaped JSON Schema in `parameters_schema`, and an async `__call__` method. Use `ToolDependencies` for runtime services, and set `needs_response = False` for actions that should not trigger a spoken follow-up. Catch expected operational failures, log them with the module logger, and return `{"error": "..."}` so the conversation can continue.
 
-Restart the app after adding the module. Add its name to a profile's `default_tools` in `profile.md` to enable it. See [External profiles and tools](#external-profiles-and-tools) for external directories and autoload behavior.
+Add the tool to the companion's `reachy_companion.conversation_tools` package and to its `his_tools.his_tools`, and restart the app. Add its name to a profile's `default_tools` in `profile.md` to enable it. See [External profiles and tools](#external-profiles-and-tools) for autoload behavior.
 
 ## Advanced features
 
@@ -229,7 +229,7 @@ You are a concise, friendly robot guide.
 
 `schema_version`, `default_tools`, and a non-empty Markdown body are required. `voice` and `hidden` are optional; `greeting` is accepted and ignored (the app no longer greets at open). An empty `default_tools` list is valid and inherits nothing.
 
-Profile directories are data-only. Python tool implementations belong in `src/reachy_mini_conversation_app/tools/`, or in `REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY` for external tools. Each enabled tool ID must resolve to a shared tool or an external tool.
+Profile directories are data-only. His tools are the companion's package `reachy_companion.conversation_tools`. Each enabled tool ID must be the name of one of them.
 
 See [Creating and adding tools](#creating-and-adding-tools) for the local tool interface and a maintained example.
 
@@ -242,10 +242,10 @@ An edit of the instructions counts from the next session. An edit of `default_to
 <details>
 <summary>External profiles and tools</summary>
 
-You can extend the app with profiles/tools stored outside the repository defaults.
+You can extend the app with profiles stored outside the repository defaults.
 
 - The baseline profile is the companion's `profiles/baseline/`.
-- Core tools are under `src/reachy_mini_conversation_app/tools/`.
+- His tools are the companion's package `reachy_companion.conversation_tools`.
 
 Recommended layout:
 
@@ -254,19 +254,16 @@ external_content/
 ├── external_profiles/
 │   └── my_profile/
 │       └── profile.md
-└── external_tools/
-    └── my_custom_tool.py
 ```
 
 Environment variables:
 
-Set these values in your `.env` when you want env-driven external profile/tool selection:
+Set these values in your `.env` when you want env-driven external profile selection:
 
 ```env
 # Optional fallback/manual profile selector:
 REACHY_MINI_CUSTOM_PROFILE=my_profile
 REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY=./external_content/external_profiles
-REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY=./external_content/external_tools
 # Optional convenience mode:
 # AUTOLOAD_EXTERNAL_TOOLS=1
 ```
@@ -274,9 +271,9 @@ REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY=./external_content/external_tools
 Loading rules:
 
 - Profiles: each directory requires a schema-version-1 `profile.md` with explicit `default_tools`; one that cannot be used is replaced whole by the baseline.
-- Default mode: enabled IDs must resolve to a shared or external tool.
-- Autoload: `AUTOLOAD_EXTERNAL_TOOLS=1` adds every valid `*.py` module from `REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY`.
-- Separation: profile directories contain data only; external Python belongs in `REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY`.
+- Default mode: enabled IDs must be the names of the companion's tools.
+- Autoload: `AUTOLOAD_EXTERNAL_TOOLS=1` adds every tool of the companion's package that the profile does not list.
+- Separation: profile directories contain data only.
 - Tool names: every loaded class needs a unique `Tool.name`; duplicates fail fast.
 
 </details>

@@ -6129,7 +6129,7 @@ def test_with_the_companion_every_tool_declares_its_kind(companion_on: Any) -> N
         "express": "gesture",
     }
     declared: dict[str, Any] = {}
-    for path in sorted((companion_on / "app_tools").glob("companion_*.py")):
+    for path in sorted((companion_on / "src" / "reachy_companion" / "conversation_tools").glob("*.py")):
         for node in ast.walk(ast.parse(path.read_text())):
             if isinstance(node, ast.ClassDef):
                 attrs = {

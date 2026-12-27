@@ -1,12 +1,13 @@
 import importlib
-import json
 import sys
 import threading
+from collections.abc import Sequence
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from types import ModuleType
 
 import pytest
+from reachy_companion.conversation_tools.his_tools import his_tools
 
 import reachy_mini_conversation_app.config as config_mod
 from profile_files import write_profile
@@ -15,9 +16,7 @@ from profile_files import write_profile
 def _reload_core_tools() -> ModuleType:
     """Reload core_tools after config object has been patched."""
     for module_name in list(sys.modules):
-        if module_name.startswith(
-            ("reachy_mini_conversation_app.tools.", "reachy_mini_conversation_app._external_tools.")
-        ):
+        if module_name.startswith("reachy_mini_conversation_app.tools."):
             sys.modules.pop(module_name, None)
 
     sys.modules.pop("reachy_mini_conversation_app.tools.core_tools", None)
@@ -85,77 +84,6 @@ def test_initialize_tools_respects_empty_profile_tool_defaults(
     core_tools_mod = _reload_core_tools()
 
     assert "dance" not in core_tools_mod.get_tools()
-
-
-def test_external_tools_can_be_loaded_without_external_profile(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Autoload adds the external tools to a profile that does not name them."""
-    external_tools_root = tmp_path / "external_tools"
-    external_tools_root.mkdir(parents=True)
-
-    (external_tools_root / "json.py").write_text(
-        "\n".join(
-            [
-                "from typing import Any, Dict",
-                "from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies",
-                "",
-                "class ExtPingTool(Tool):",
-                '    name = "ext_ping"',
-                '    description = "External ping tool"',
-                '    parameters_schema = {"type": "object", "properties": {}, "required": []}',
-                "",
-                "    async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:",
-                '        return {"status": "ok"}',
-                "",
-            ]
-        ),
-        encoding="utf-8",
-    )
-
-    _use_small_profile(tmp_path, monkeypatch)
-    monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", external_tools_root)
-    monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", True)
-    monkeypatch.setitem(sys.modules, "json", json)
-
-    core_tools_mod = _reload_core_tools()
-
-    assert sys.modules["json"] is json
-    assert "ext_ping" in core_tools_mod.get_tools()
-    assert "reachy_mini_conversation_app._external_tools.json" in sys.modules
-
-
-def test_external_tools_fail_on_duplicate_tool_names(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    """Loading must fail if multiple tools declare the same Tool.name."""
-    external_tools_root = tmp_path / "external_tools"
-    external_tools_root.mkdir(parents=True)
-
-    duplicate_tool_source = "\n".join(
-        [
-            "from typing import Any, Dict",
-            "from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies",
-            "",
-            "class DupTool(Tool):",
-            '    name = "dup_tool"',
-            '    description = "Duplicate tool name"',
-            '    parameters_schema = {"type": "object", "properties": {}, "required": []}',
-            "",
-            "    async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:",
-            '        return {"status": "ok"}',
-            "",
-        ]
-    )
-    (external_tools_root / "ext_dup_a.py").write_text(duplicate_tool_source, encoding="utf-8")
-    (external_tools_root / "ext_dup_b.py").write_text(duplicate_tool_source, encoding="utf-8")
-
-    _use_small_profile(tmp_path, monkeypatch)
-    monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", external_tools_root)
-    monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", True)
-
-    with pytest.raises(RuntimeError, match="Duplicate Tool.name values detected"):
-        _reload_core_tools()
 
 
 def test_a_profile_can_load_the_shared_emotion_tool(
@@ -228,11 +156,11 @@ def test_tool_registry_reads_wait_for_forced_reload(
     read_started = threading.Event()
     read_tool_names = core_tools_mod._read_profile_tool_names
 
-    def pause_profile_read() -> list[str]:
+    def pause_profile_read(package_tool_names: Sequence[str]) -> list[str]:
         if not reload_entered.is_set():
             reload_entered.set()
             assert release_reload.wait(timeout=1.0)
-        return read_tool_names()
+        return read_tool_names(package_tool_names)
 
     def read_specs() -> list[dict[str, object]]:
         read_started.set()
@@ -298,29 +226,16 @@ def test_the_time_tool_is_told_after_the_autoloaded_tools(
 ) -> None:
     """The time tool keeps the last place in the list, wherever the profile names it."""
     time_tool = "pollen_robotics_reachy_mini_time_tool__get_time"
-    external_tools_root = tmp_path / "external_tools"
-    external_tools_root.mkdir()
-    (external_tools_root / "ext_last.py").write_text(
-        "from reachy_mini_conversation_app.tools.core_tools import Tool\n\n"
-        "class ExtLast(Tool):\n"
-        '    name = "ext_last"\n'
-        '    description = "External tool"\n'
-        '    parameters_schema = {"type": "object", "properties": {}, "required": []}\n\n'
-        "    async def __call__(self, deps, **kwargs):\n"
-        "        return {}\n",
-        encoding="utf-8",
-    )
     profiles_root = tmp_path / "profiles"
     write_profile("timed", profiles_root / "timed", "hello", [time_tool, "move_head"])
     monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "timed")
     monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", profiles_root)
-    monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", external_tools_root)
+    monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", True)
 
     core_tools_mod = _reload_core_tools()
 
-    assert [spec["name"] for spec in core_tools_mod.get_tool_specs()] == [
-        "move_head",
-        "ext_last",
-        time_tool,
-    ]
+    told = [spec["name"] for spec in core_tools_mod.get_tool_specs()]
+    assert told[0] == "move_head"
+    assert told[-1] == time_tool
+    assert set(told) == {tool.name for tool in his_tools()}

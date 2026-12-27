@@ -1168,7 +1168,7 @@ def install_sound_wrap(audio: Any) -> bool:
 
     AGENTS.md: build on the SDK's public API, never monkey-patch its internals. This wraps a
     public method on the instance, the only way to see the app tools' direct play_sound calls
-    without editing them (app_tools/companion_express.py is not ours to touch); an SDK bump
+    without editing them (his tools are not ours to touch); an SDK bump
     that keeps play_sound keeps it working. A sound already playing when it wraps (the SDK's
     wake-up, before the app starts) is opened then. The wrap's own bookkeeping never fails
     the call: a sound that cannot be tracked still plays, with a WARNING.

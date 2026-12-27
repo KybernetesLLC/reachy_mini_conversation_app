@@ -13,7 +13,7 @@ from reachy_companion.speech.profile import (
 from reachy_mini_conversation_app.config import config
 
 __all__ = [
-    "DEFAULT_PROFILE_NAME",
+    "BASELINE_PROFILE_NAME",
     "ProfileDefinition",
     "ProfileFormatError",
     "canonical_profile_name",
@@ -25,5 +25,4 @@ __all__ = [
 
 # The app's only one: it logs a fault of his profile once, however many parts of the app read it.
 reader = ProfileReader(config)
-DEFAULT_PROFILE_NAME = BASELINE_PROFILE_NAME
 read_profile = reader.read
