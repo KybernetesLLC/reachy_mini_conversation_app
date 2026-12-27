@@ -8,20 +8,17 @@ import importlib
 import threading
 import importlib.util
 from types import ModuleType
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Callable, ClassVar, Sequence, TypedDict
+from typing import TYPE_CHECKING, Any, Dict, List, Literal, Callable, ClassVar, TypedDict
 from pathlib import Path
 from dataclasses import dataclass
 
 from reachy_mini import ReachyMini
 from reachy_mini_conversation_app.config import config, list_tool_module_names
-from reachy_mini_conversation_app.mcp_client import McpToolTimeoutError, McpToolInvocationError
-from reachy_mini_conversation_app.tool_spaces import build_remote_client, bundled_tool_spaces
 from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME
 from reachy_mini_conversation_app.profile_toolsets import read_profile_tool_names
 
 
 if TYPE_CHECKING:
-    from reachy_mini_conversation_app.mcp_client import RemoteMcpToolClient
     from reachy_mini_conversation_app.tools.background_tool_manager import BackgroundToolManager
 
 
@@ -101,54 +98,10 @@ ALL_TOOLS: Dict[str, Tool] = {}
 _TOOLS_SIGNATURE: tuple[str, str, str | None, bool, str | None] | None = None
 _TOOLS_INSTANCE_PATH: str | Path | None = None
 _LOADED_TOOL_CLASS_CACHE: Dict[tuple[str, str], List[type[Tool]]] = {}
-_REMOTE_TOOL_RETRY_DELAY_S = 0.25
 _TOOLS_LOCK = threading.RLock()
 _EXTERNAL_TOOL_MODULE_NAMESPACE = "reachy_mini_conversation_app._external_tools"
-
-
-class RemoteMcpTool(Tool):
-    """Adapter exposing one remote MCP tool through the local Tool interface."""
-
-    _auto_register: ClassVar[bool] = False
-
-    def __init__(
-        self,
-        *,
-        slug: str,
-        name: str,
-        description: str,
-        parameters_schema: Dict[str, Any],
-        client_tool_name: str,
-        client: "RemoteMcpToolClient",
-    ) -> None:
-        """Store the resolved local/remote names and the shared MCP client."""
-        self.name = name
-        self.description = description
-        self.parameters_schema = parameters_schema
-        self._space_slug = slug
-        self._client_tool_name = client_tool_name
-        self._client = client
-        self._registry_source = f"space:{slug}:{client_tool_name}"
-
-    async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:
-        """Invoke the underlying remote MCP tool."""
-        try:
-            result = await self._client.call_tool(self._client_tool_name, kwargs)
-        except McpToolTimeoutError:
-            # Timeout subclasses the retryable error, but retrying it would just double the wait.
-            raise
-        except McpToolInvocationError as exc:
-            logger.warning("Remote MCP tool failed once; retrying %s from %s: %s", self.name, self._space_slug, exc)
-            await asyncio.sleep(_REMOTE_TOOL_RETRY_DELAY_S)
-            result = await self._client.call_tool(self._client_tool_name, kwargs)
-        payload = dict(result)
-        if payload.get("namespaced_tool_name") == self._client_tool_name:
-            payload["namespaced_tool_name"] = self.name
-        payload.setdefault("tool_space_slug", self._space_slug)
-        return payload
-
-
-_LOADED_REMOTE_TOOL_CACHE: Dict[tuple[str, str], RemoteMcpTool] = {}
+# The model is told this tool after every other one, wherever the profile lists it.
+_TOOL_TOLD_LAST = "pollen_robotics_reachy_mini_time_tool__get_time"
 
 
 def _load_module_from_file(module_name: str, file_path: Path) -> ModuleType:
@@ -255,10 +208,7 @@ def _try_load_tool_classes(
         )
 
 
-def _build_tool_registry(
-    tool_classes: List[type[Tool]],
-    extra_tools: Sequence[Tool] | None = None,
-) -> Dict[str, Tool]:
+def _build_tool_registry(tool_classes: List[type[Tool]]) -> Dict[str, Tool]:
     """Instantiate tools and fail if duplicate Tool.name values are detected."""
     unique_classes: List[type[Tool]] = []
     seen_class_ids: set[int] = set()
@@ -269,14 +219,11 @@ def _build_tool_registry(
         seen_class_ids.add(cls_id)
         unique_classes.append(cls)
 
-    tool_instances: list[Tool] = []
-    tool_instances.extend(cls() for cls in unique_classes)
-    if extra_tools:
-        tool_instances.extend(extra_tools)
+    tool_instances = [cls() for cls in unique_classes]
 
     name_to_sources: Dict[str, List[str]] = {}
     for tool in tool_instances:
-        source = getattr(tool, "_registry_source", f"{tool.__class__.__module__}.{tool.__class__.__name__}")
+        source = f"{tool.__class__.__module__}.{tool.__class__.__name__}"
         name_to_sources.setdefault(tool.name, []).append(source)
 
     collisions = {tool_name: sources for tool_name, sources in name_to_sources.items() if len(sources) > 1}
@@ -322,62 +269,16 @@ def _read_profile_tool_names(instance_path: str | Path | None) -> list[str]:
                 extra_tools,
             )
 
+    tool_names.sort(key=lambda name: name == _TOOL_TOLD_LAST)
     logger.info("Found %d tools to load: %s", len(tool_names), tool_names)
     return tool_names
 
 
-def _resolve_remote_tools(tool_names: list[str]) -> list[RemoteMcpTool]:
-    """Build the bundled Space tools the active profile enables, without any network calls."""
-    remote_tools: list[RemoteMcpTool] = []
-    for installed_space in bundled_tool_spaces():
-        enabled_tool_names = {name for name in tool_names if name.startswith(f"{installed_space.alias}__")}
-        if not enabled_tool_names:
-            continue
-
-        discovered_tool_names = {tool.local_name for tool in installed_space.tools}
-        missing_tool_names = sorted(enabled_tool_names - discovered_tool_names)
-        if missing_tool_names:
-            logger.warning(
-                "Tools enabled from '%s' are not among its bundled tools and will be skipped: %s.",
-                installed_space.slug,
-                ", ".join(missing_tool_names),
-            )
-
-        client = build_remote_client(
-            installed_space.alias,
-            installed_space.mcp_url,
-            private=installed_space.private,
-            cached_tools=installed_space.tools,
-        )
-        for remote_tool in installed_space.tools:
-            if remote_tool.local_name not in enabled_tool_names:
-                continue
-            cache_key = ("remote", f"{installed_space.slug}:{remote_tool.local_name}:{remote_tool.client_tool_name}")
-            cached_tool = _LOADED_REMOTE_TOOL_CACHE.get(cache_key)
-            if cached_tool is None:
-                cached_tool = RemoteMcpTool(
-                    slug=installed_space.slug,
-                    name=remote_tool.local_name,
-                    description=remote_tool.description,
-                    parameters_schema=remote_tool.parameters_schema,
-                    client_tool_name=remote_tool.client_tool_name,
-                    client=client,
-                )
-                _LOADED_REMOTE_TOOL_CACHE[cache_key] = cached_tool
-            remote_tools.append(cached_tool)
-
-    return remote_tools
-
-
-def _load_enabled_tools(tool_names: list[str], remote_tool_names: set[str]) -> List[type[Tool]]:
-    """Load shared and external tools while skipping resolved remote tool IDs."""
+def _load_enabled_tools(tool_names: list[str]) -> List[type[Tool]]:
+    """Load shared and external tools."""
     loaded_tool_classes: List[type[Tool]] = []
 
     for tool_name in tool_names:
-        if tool_name in remote_tool_names:
-            logger.info("✓ Registered remote tool: %s", tool_name)
-            continue
-
         shared_module_path = f"reachy_mini_conversation_app.tools.{tool_name}"
         try:
             source, tool_classes, reused_cache = _try_load_tool_classes(
@@ -412,7 +313,6 @@ def initialize_tools(instance_path: str | Path | None = None, *, force: bool = F
     with _TOOLS_LOCK:
         if force:
             _LOADED_TOOL_CLASS_CACHE.clear()
-            _LOADED_REMOTE_TOOL_CACHE.clear()
 
         if instance_path is not None:
             _TOOLS_INSTANCE_PATH = instance_path
@@ -426,13 +326,7 @@ def initialize_tools(instance_path: str | Path | None = None, *, force: bool = F
             logger.info("Reloading tool registry for active profile/configuration change.")
 
         tool_names = _read_profile_tool_names(effective_instance_path)
-        remote_tools = _resolve_remote_tools(tool_names)
-        remote_tool_names = {tool.name for tool in remote_tools}
-        loaded_tool_classes = _load_enabled_tools(tool_names, remote_tool_names)
-        tools = _build_tool_registry(
-            loaded_tool_classes,
-            extra_tools=remote_tools,
-        )
+        tools = _build_tool_registry(_load_enabled_tools(tool_names))
         excluded = sorted(set(tools) & config.EXCLUDED_TOOLS)
         if excluded:
             logger.info("REACHY_MINI_EXCLUDED_TOOLS: not registering %s", excluded)
