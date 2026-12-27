@@ -1,51 +1,15 @@
 import os
 import re
-import sys
 import logging
 from pathlib import Path
 from dataclasses import dataclass
 from urllib.parse import urlsplit, parse_qsl, urlunsplit
-from importlib.resources import files
 
 from dotenv import find_dotenv, load_dotenv
 
 
-# Locked profile: set to a profile name (e.g., "astronomer") to lock the app
-# to that profile and disable all profile switching. Leave as None for normal behavior.
-LOCKED_PROFILE: str | None = None
 PROJECT_ROOT = Path(__file__).parents[2].resolve()
-
-
-def _is_source_checkout_root(root: Path) -> bool:
-    """Return whether the given root looks like this project's source checkout."""
-    return (root / "pyproject.toml").is_file() and (root / "src" / "reachy_mini_conversation_app").is_dir()
-
-
-def _packaged_profiles_directory() -> Path | None:
-    """Return the installed wheel's packaged profiles directory when available."""
-    try:
-        return Path(str(files("reachy_talk_data").joinpath("profiles")))
-    except Exception:
-        return None
-
-
-def _resolve_default_profiles_directory() -> Path:
-    """Resolve built-in profiles from source checkout or installed package data."""
-    source_profiles = PROJECT_ROOT / "profiles"
-    if _is_source_checkout_root(PROJECT_ROOT) and source_profiles.is_dir():
-        return source_profiles
-
-    packaged_profiles = _packaged_profiles_directory()
-    if packaged_profiles is not None and packaged_profiles.is_dir():
-        return packaged_profiles
-
-    return source_profiles
-
-
-DEFAULT_PROFILES_DIRECTORY = _resolve_default_profiles_directory()
-
-USER_PERSONALITIES_DIRNAME = "user_personalities"
-TERMINAL_USER_PERSONALITIES_DIRECTORY = Path("external_content") / USER_PERSONALITIES_DIRNAME
+DEFAULT_PROFILES_DIRECTORY = PROJECT_ROOT / "profiles"
 
 # Qwen3-TTS CustomVoice speaker catalog from the deployed Hugging Face backend.
 HF_AVAILABLE_VOICES: list[str] = [
@@ -85,19 +49,6 @@ class HFBackendDefaults:
 HF_DEFAULTS = HFBackendDefaults()
 
 logger = logging.getLogger(__name__)
-
-# Removed backend selectors kept in stale robot .env files: warn but ignore them.
-_OBSOLETE_BACKEND_ENV_NAMES = ("BACKEND_PROVIDER", "MODEL_NAME")
-
-
-def _warn_on_obsolete_backend_env() -> None:
-    """Warn when removed multi-backend selectors are still set; Hugging Face is the only backend."""
-    present = [name for name in _OBSOLETE_BACKEND_ENV_NAMES if (os.getenv(name) or "").strip()]
-    if present:
-        logger.warning(
-            "Ignoring obsolete backend environment variable(s): %s. This app now uses the Hugging Face backend only.",
-            ", ".join(present),
-        )
 
 
 def excluded_tools() -> frozenset[str]:
@@ -159,7 +110,6 @@ class HFConnectionSelection:
     mode: str
     has_target: bool
     session_url: str | None = None
-    direct_ws_url: str | None = None
 
 
 @dataclass(frozen=True)
@@ -253,18 +203,6 @@ def _raise_on_name_collisions(
     )
 
 
-# Validate LOCKED_PROFILE at startup
-if LOCKED_PROFILE is not None:
-    _profiles_dir = DEFAULT_PROFILES_DIRECTORY
-    _profile_path = _profiles_dir / LOCKED_PROFILE
-    _profile_file = _profile_path / "profile.md"
-    if not _profile_path.is_dir():
-        logger.critical("LOCKED_PROFILE %r does not exist in %s", LOCKED_PROFILE, _profiles_dir)
-        sys.exit(1)
-    if not _profile_file.is_file():
-        logger.critical("LOCKED_PROFILE %r has no profile definition", LOCKED_PROFILE)
-        sys.exit(1)
-
 _skip_dotenv = _env_flag("REACHY_MINI_SKIP_DOTENV", default=False)
 
 if _skip_dotenv:
@@ -279,8 +217,6 @@ else:
         logger.info(f"Configuration loaded from {dotenv_path}")
     else:
         logger.warning("No .env file found, using environment variables")
-
-_warn_on_obsolete_backend_env()
 
 
 class Config:
@@ -305,12 +241,11 @@ class Config:
     # Filesystem root containing profile directories, not a Python import path.
     _profiles_directory_env = os.getenv("REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY")
     PROFILES_DIRECTORY = Path(_profiles_directory_env) if _profiles_directory_env else DEFAULT_PROFILES_DIRECTORY
-    INSTANCE_PATH: Path | None = None  # set at startup; writable home for UI-created profiles
     _tools_directory_env = os.getenv("REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY")
     TOOLS_DIRECTORY = Path(_tools_directory_env) if _tools_directory_env else None
     AUTOLOAD_EXTERNAL_TOOLS = _env_flag("AUTOLOAD_EXTERNAL_TOOLS", default=False)
     EXCLUDED_TOOLS = excluded_tools()
-    REACHY_MINI_CUSTOM_PROFILE = LOCKED_PROFILE or os.getenv("REACHY_MINI_CUSTOM_PROFILE")
+    REACHY_MINI_CUSTOM_PROFILE = os.getenv("REACHY_MINI_CUSTOM_PROFILE")
 
     logger.debug(f"Custom Profile: {REACHY_MINI_CUSTOM_PROFILE}")
 
@@ -377,17 +312,8 @@ class Config:
         else:
             logger.info("'REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY' is not set. Using built-in shared tools only.")
 
-    def user_personalities_root(self) -> Path:
-        """Return the writable root for user-created profiles."""
-        if self.INSTANCE_PATH is None:
-            return TERMINAL_USER_PERSONALITIES_DIRECTORY
-        return self.INSTANCE_PATH / USER_PERSONALITIES_DIRNAME
-
     def resolve_profile_dir(self, profile: str) -> Path:
         """On-disk directory for a profile selection."""
-        head, _, tail = profile.partition("/")
-        if head == USER_PERSONALITIES_DIRNAME and tail:
-            return self.user_personalities_root() / tail
         return self.PROFILES_DIRECTORY / profile
 
 
@@ -396,7 +322,6 @@ config = Config()
 
 def refresh_runtime_config_from_env() -> None:
     """Refresh mutable runtime config fields from the current environment."""
-    _warn_on_obsolete_backend_env()
     config.HF_REALTIME_CONNECTION_MODE = (
         _normalize_hf_connection_mode(os.getenv(HF_REALTIME_CONNECTION_MODE_ENV)) or HF_DEFAULTS.connection_mode
     )
@@ -407,7 +332,7 @@ def refresh_runtime_config_from_env() -> None:
         os.getenv(REALTIME_TRANSCRIPTION_LANGUAGE_ENV)
     )
     config.HF_TOKEN = os.getenv("HF_TOKEN")
-    config.REACHY_MINI_CUSTOM_PROFILE = LOCKED_PROFILE or os.getenv("REACHY_MINI_CUSTOM_PROFILE")
+    config.REACHY_MINI_CUSTOM_PROFILE = os.getenv("REACHY_MINI_CUSTOM_PROFILE")
 
 
 def get_available_voices() -> list[str]:
@@ -446,7 +371,6 @@ def get_hf_connection_selection() -> HFConnectionSelection:
         mode=mode,
         has_target=bool(target),
         session_url=session_url,
-        direct_ws_url=direct_ws_url,
     )
 
 
@@ -455,15 +379,8 @@ def has_hf_realtime_target() -> bool:
     return get_hf_connection_selection().has_target
 
 
-def set_instance_path(instance_path: str | Path | None) -> None:
-    """Record the app instance dir so UI-created profiles persist outside package data."""
-    config.INSTANCE_PATH = Path(instance_path) if instance_path else None
-
-
 def set_custom_profile(profile: str | None) -> None:
     """Update the selected profile in runtime config and the environment."""
-    if LOCKED_PROFILE is not None:
-        return
     if profile:
         os.environ["REACHY_MINI_CUSTOM_PROFILE"] = profile
     else:

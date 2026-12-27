@@ -73,7 +73,6 @@ def run(
     from reachy_mini_conversation_app.moves import MovementManager
     from reachy_mini_conversation_app.config import (
         HF_LOCAL_CONNECTION_MODE,
-        set_instance_path,
         get_hf_connection_selection,
         refresh_runtime_config_from_env,
     )
@@ -81,7 +80,6 @@ def run(
 
     logger = setup_logger(args.debug)
     logger.info("Starting Reachy Mini Conversation App")
-    set_instance_path(instance_path)
 
     if instance_path is not None:
         try:

@@ -63,9 +63,6 @@ where = ["src"]
 reachy_mini_conversation_app = [
   ".env.example",
 ]
-reachy_talk_data = [
-  "profiles/**/*.md",
-]
 
 [tool.ruff]
 line-length = 119

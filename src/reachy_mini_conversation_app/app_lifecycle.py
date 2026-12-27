@@ -25,18 +25,7 @@ def initialize_tools_with_default_fallback(
         if not selected_profile or selected_profile == DEFAULT_PROFILE_NAME:
             raise
 
-        # set_custom_profile is a no-op while LOCKED_PROFILE is pinned, so
-        # confirm the switch took effect before announcing a fallback.
         set_custom_profile(DEFAULT_PROFILE_NAME)
-        if config.REACHY_MINI_CUSTOM_PROFILE != DEFAULT_PROFILE_NAME:
-            logger.error(
-                "Profile %r could not be loaded (%s) and this build is locked to it, "
-                "so there is no profile to fall back to.",
-                selected_profile,
-                exc,
-            )
-            raise
-
         logger.error(
             "Profile %r could not be loaded (%s); starting on the %r profile instead. "
             "Repair or reselect it to restore it.",
