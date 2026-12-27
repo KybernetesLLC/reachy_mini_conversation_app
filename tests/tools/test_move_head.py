@@ -47,6 +47,7 @@ async def test_looking_right_is_from_where_the_body_faces() -> None:
     import numpy as np
 
     deps = _deps()  # body yaw 0.5
+    deps.reachy_mini.get_current_head_pose.return_value = np.eye(4)
     await MoveHead()(deps, direction="right")
     move = deps.movement_manager.queue_watched_move.call_args.args[0]
     assert move.evaluate(0.0)[2] == pytest.approx(0.5)
