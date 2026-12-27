@@ -46,40 +46,22 @@ MIC_FEED_PAUSE = "/tmp/reachy_mic_feed_paused"
 
 
 @pytest.mark.parametrize(
-    ("latency_s", "action"),
+    ("latency_s", "bounded"),
     [
-        (None, "unmeasured"),
-        (math.nan, "unmeasured"),
-        (-0.1, "unmeasured"),
-        (0.0, "ok"),
-        (0.05, "ok"),
-        (4.99, "ok"),
-        (5.0, "ok"),
-        (5.01, "rebuild"),
-        (65.5, "rebuild"),
+        (None, True),
+        (math.nan, True),
+        (-0.1, True),
+        (0.0, True),
+        (0.05, True),
+        (4.99, True),
+        (5.0, True),
+        (5.01, False),
+        (65.5, False),
     ],
 )
-def test_the_watchdog_decides_from_the_measured_latency(
-    latency_s: float | None, action: str
-) -> None:
-    """Over the bound rebuilds; at or under it is fine; no number is no action."""
-    verdict = ph.decide(latency_s, limit_s=5.0)
-    assert verdict.action == action
-    assert verdict.cause  # every action carries its cause, for the log line
-
-
-def test_the_rebuild_cause_names_the_value_and_the_bound() -> None:
-    """The WARNING line says what was measured against what."""
-    cause = ph.decide(65.5, limit_s=5.0).cause
-    assert "65.5" in cause and "5.0" in cause
-
-
-def test_the_invariant_is_the_bound() -> None:
-    """Playback latency stays bounded: unmeasured is not a violation, over the bound is."""
-    assert ph.latency_bounded(None)
-    assert ph.latency_bounded(0.2)
-    assert ph.latency_bounded(ph.LATENCY_LIMIT_S)
-    assert not ph.latency_bounded(ph.LATENCY_LIMIT_S + 0.01)
+def test_playback_latency_is_bounded_up_to_the_limit(latency_s: float | None, bounded: bool) -> None:
+    """Over the bound is a violation; at or under it is fine; no number is no violation."""
+    assert ph.latency_bounded(latency_s) is bounded
 
 
 # --- the SDK's real playback layout -----------------------------------------------------
@@ -1801,10 +1783,11 @@ def test_the_idle_thresholds_come_from_the_environment(
     )
 
 
-def test_the_two_policies_come_from_the_environment() -> None:
+def test_the_two_policies_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
     """The open's refresh never backs off; the tick backs off 10 min after an attempt."""
-    environ = {"REACHY_COMPANION_SPEAKER_IDLE_REBUILD_S": "7200"}
-    assert ph.idle_policies(environ) == (
+    monkeypatch.delenv("REACHY_COMPANION_SPEAKER_REFRESH_IDLE_S", raising=False)
+    monkeypatch.setenv("REACHY_COMPANION_SPEAKER_IDLE_REBUILD_S", "7200")
+    assert ph.idle_policies() == (
         ph.IdlePolicy("idle refresh", 600.0),
         ph.IdlePolicy("idle rebuild", 7200.0, backoff_s=600.0),
     )

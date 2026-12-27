@@ -25,7 +25,6 @@ the watchdog logs the last measured lag and its age.
 """
 
 from __future__ import annotations
-import os
 import enum
 import math
 import time
@@ -81,23 +80,11 @@ class Verdict(NamedTuple):
     cause: str
 
 
-def decide(latency_s: float | None, limit_s: float = LATENCY_LIMIT_S) -> Verdict:
-    """Decide from one latency reading. Pure."""
-    if latency_s is None or not math.isfinite(latency_s) or latency_s < 0:
-        return Verdict("unmeasured", "no playback stream latency to read")
-    if latency_s > limit_s:
-        return Verdict(
-            "rebuild",
-            f"playback latency {latency_s:.1f} s is over the {limit_s:.1f} s bound",
-        )
-    return Verdict(
-        "ok", f"playback latency {latency_s:.3f} s is within the {limit_s:.1f} s bound"
-    )
-
-
-def latency_bounded(latency_s: float | None, limit_s: float = LATENCY_LIMIT_S) -> bool:
+def latency_bounded(latency_s: float | None) -> bool:
     """Check the invariant, playback latency stays bounded; no reading is not a violation."""
-    return decide(latency_s, limit_s).action != "rebuild"
+    if latency_s is None or not math.isfinite(latency_s) or latency_s < 0:
+        return True
+    return latency_s <= LATENCY_LIMIT_S
 
 
 def _iterate(iterator: Any) -> list[Any]:
@@ -242,13 +229,13 @@ class IdlePolicy(NamedTuple):
     backoff_s: float = 0.0
 
 
-def idle_policies(environ: Any = os.environ) -> tuple[IdlePolicy, IdlePolicy]:
+def idle_policies() -> tuple[IdlePolicy, IdlePolicy]:
     """Return (the session open's refresh, the watchdog tick's rebuild), from the environment."""
     return (
-        IdlePolicy("idle refresh", env_number(*REFRESH_IDLE, environ)),
+        IdlePolicy("idle refresh", env_number(*REFRESH_IDLE)),
         IdlePolicy(
             "idle rebuild",
-            env_number(*IDLE_REBUILD, environ),
+            env_number(*IDLE_REBUILD),
             REBUILD_COOLDOWN_MAX_S,
         ),
     )
@@ -357,7 +344,6 @@ def lag_report(last: tuple[float, float] | None, now: float) -> str:
 
 def check_playback(
     pipeline: Any,
-    limit_s: float = LATENCY_LIMIT_S,
     replies: Any = None,
     now: float | None = None,
 ) -> Verdict:
@@ -369,10 +355,10 @@ def check_playback(
     name = sink.get_name() if sink is not None else "none"
     last = replies.last_lag() if replies is not None else None
     line = lag_report(last, time.monotonic() if now is None else now)
-    logger.info("Playback latency: %s (speaker %s, bound %.1f s)", line, name, limit_s)
+    logger.info("Playback latency: %s (speaker %s, bound %.1f s)", line, name, LATENCY_LIMIT_S)
     if last is None:
         return Verdict("unmeasured", line)
-    return Verdict("ok" if latency_bounded(last[0], limit_s) else "over", line)
+    return Verdict("ok" if latency_bounded(last[0]) else "over", line)
 
 
 # --- the capture-gap trigger ---------------------------------------------------------------
