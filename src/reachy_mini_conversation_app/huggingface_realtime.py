@@ -8,7 +8,6 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable
-from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
 
@@ -77,6 +76,7 @@ from reachy_mini_conversation_app.response_requests import (
     tagged,
     thought_id,
 )
+from reachy_mini_conversation_app.response_tracker import ResponseTracker
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16, wait_for_item
 from reachy_mini_conversation_app.tools import core_tools
 from reachy_mini_conversation_app.tools.background_tool_manager import (
@@ -99,10 +99,9 @@ if TYPE_CHECKING:
 
 logger = logging.getLogger(__name__)
 
-_RESPONSE_DONE_TIMEOUT: Final[float] = 30.0
 _RESPONSE_REJECTION_RETRY_DELAY: Final[float] = 0.5
 MID_REPLY_LEFT_S = 0.5  # a barge-in this far from his reply's end cut it mid-way
-_OWED_OUTPUT_TIMEOUT: float = _RESPONSE_DONE_TIMEOUT  # longest hold of an in-band create
+_OWED_OUTPUT_TIMEOUT: float = 30.0  # longest hold of an in-band create
 
 
 def to_realtime_tools_config(tool_specs: list[ToolSpec]) -> RealtimeToolsConfigParam:
@@ -213,24 +212,6 @@ class _Thought(NamedTuple):
     text: str
     images: int
     create: dict[str, Any]
-
-
-@dataclass
-class _Live:
-    """A response seen created and not yet ended (ConvoAll rule 6, the model's fRT).
-
-    `heard` is the latest heard user item at its created, the reply's turn as the fork knows it.
-    Its deadline runs from that created. `real` says whether its own response.done ended it.
-    `answers` says whether it answers `heard` (the next-exchange line's rule 5): his reply, its
-    tool follow-up or the missed-call nudge; his transcript then carries `heard` as `answers`.
-    """
-
-    heard: str | None
-    deadline: float
-    in_band: bool
-    ended: asyncio.Event = field(default_factory=asyncio.Event)
-    real: bool = False
-    answers: bool = False
 
 
 def session_size(session: Any) -> str:
@@ -390,22 +371,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # response per conversation at a time.  A dedicated worker task
         # (_response_sender_loop) dequeues and sends one request at a time
         self.pending_responses: asyncio.Queue[dict[str, Any]] = asyncio.Queue()
-        self._response_done_event: asyncio.Event = asyncio.Event()
-        self._response_done_event.set()
-        self._response_started_or_rejected_event: asyncio.Event = asyncio.Event()
-        self._last_response_rejected: bool = False
-        # The latest response created, and the one the companion's interrupt stopped: its
-        # tools get no follow-up and it gets no missed-call nudge (cancel_response).
-        self._live_response_id: str | None = None
-        # Every response created and not yet ended, by id, each with its own deadline (ConvoAll
-        # rule 6): a lost done ends only the overdue one. The done event is set when it empties.
-        self._responses: dict[str | None, _Live] = {}
-        self._forced: deque[str | None] = deque(maxlen=32)  # ended by the forced path
-        self._interrupted_id: str | None = None
-        # From an interrupt that cancelled a live response to the next response.created,
-        # every audio delta is the cancelled reply's rest (the websocket keeps order).
-        self._dropping_cancelled = False
-        self._dropped_deltas = 0
+        self._tracker = ResponseTracker(self._writer, end_turn=lambda item: self._turn_ended(item))
         self._turn_marks = TurnMarks()
         self._in_flight_tool_calls: set[str] = set()
         # Function calls whose function_call_output is not yet sent. The server rejects an
@@ -502,140 +468,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             sanitized["image_attached"] = True
             return sanitized
         return tool_result
-
-    async def _wait_for_response_done_before_tool_result(
-        self, response_id: str | None = None
-    ) -> bool:
-        """Return whether the function-call response finished before sending tool output.
-
-        With its response's id, it waits for that response's own done only, until its deadline
-        (ConvoAll rule 6, ToolDrop): a lost done drops this output and no other reply's.
-        """
-        if response_id is not None:
-            return await self._response_ended(response_id)
-        if self._response_done_event.is_set():
-            return True
-
-        try:
-            await asyncio.wait_for(
-                self._response_done_event.wait(),
-                timeout=_RESPONSE_DONE_TIMEOUT,
-            )
-            return True
-        except TimeoutError:
-            return False
-
-    # --- each response by its id (ConvoAll rule 6) ------------------------------------------
-
-    def _track_created(self, response_id: str | None, *, in_band: bool) -> None:
-        """Track a response from its response.created, with its own deadline.
-
-        The backend runs one response at a time and emits created only once the last one is
-        over (RH:821-826), so a response still tracked here lost its done: it ends now.
-        """
-        for older in [rid for rid in self._responses if rid != response_id]:
-            logger.info("Response %s ended at a newer response.created: its done was lost", older)
-            if self._responses[older].in_band:
-                self._turn_ended(self._responses[older].heard)  # rule 14, as the forced path
-            self._end_tracked(older, real=False)
-        self._responses[response_id] = _Live(
-            self._heard_item, time.monotonic() + _RESPONSE_DONE_TIMEOUT, in_band
-        )
-        self._response_done_event.clear()
-
-    def _mark_answers(self, event: Any) -> None:
-        """Mark whether an in-band response answers the heard item (rule 5).
-
-        Rule 5, at an in-band response.created: it answers the heard item when it is the tool's
-        follow-up, the missed-call nudge, or the first response since that item's transcript. That
-        last is the turn-latency marker's own condition (not a thought, the person's transcript
-        seen, no response created since), read before the marker is set.
-        """
-        live = self._responses.get(response_id(event))
-        if live is None or not live.in_band or live.heard is None:
-            return
-        tag = response_tag(event)
-        live.answers = self._followup_live or tag == NUDGE_TAG or self._turn_marks.awaits_response
-
-    def _answered(self, response_id: str | None) -> str | None:
-        """Return the item a response answered (rule 5), by its own id; None for one that answers none."""
-        live = self._responses.get(response_id)
-        return live.heard if live is not None and live.answers else None
-
-    def _end_tracked(self, response_id: str | None, *, real: bool) -> None:
-        """End one response; the done event is set only when none is left."""
-        live = self._responses.pop(response_id, None)
-        if live is not None:
-            live.real = real
-            live.ended.set()
-            if not real:
-                self._forced.append(response_id)
-        if not self._responses:
-            self._response_done_event.set()
-
-    def _clear_tracked(self) -> None:
-        """Forget every response of a session that ended: none of their dones will come."""
-        for live in self._responses.values():
-            live.ended.set()
-        self._responses.clear()
-        self._forced.clear()
-        self._response_done_event.set()
-
-    async def _force(self, response_id: str | None) -> None:
-        """Run the forced path for one overdue response: its done write, then its end alone."""
-        live = self._responses.get(response_id)
-        if live is None:
-            return
-        logger.info(
-            "Response %s overdue (turn %s): its done was not seen; ending it alone",
-            response_id,
-            live.heard,
-        )
-        if live.in_band:
-            await self._writer.at_done()  # as at a real done: before the done event is set
-            self._turn_ended(live.heard)
-        self._end_tracked(response_id, real=False)
-
-    async def _force_overdue(self) -> bool:
-        """End every response past its deadline, and return whether any was."""
-        now = time.monotonic()
-        overdue = [rid for rid, live in self._responses.items() if live.deadline <= now]
-        for rid in overdue:
-            await self._force(rid)
-        return bool(overdue)
-
-    async def _wait_all_ended(self) -> bool:
-        """Wait until no response is live, forcing each only at its own deadline.
-
-        Return whether the forced path ran.
-        """
-        forced = False
-        while self._responses and not self._response_done_event.is_set():
-            first = min(live.deadline for live in self._responses.values())
-            try:
-                await asyncio.wait_for(
-                    self._response_done_event.wait(),
-                    timeout=max(0.0, first - time.monotonic()),
-                )
-            except TimeoutError:
-                forced = await self._force_overdue() or forced
-        return forced
-
-    async def _response_ended(self, response_id: str | None) -> bool:
-        """Wait for one response's end, up to its deadline; return whether its own done came.
-
-        A tool's output waits here; it never forces its reply's end (ToolDrop).
-        """
-        live = self._responses.get(response_id)
-        if live is None:
-            return response_id not in self._forced
-        try:
-            await asyncio.wait_for(
-                live.ended.wait(), timeout=max(0.0, live.deadline - time.monotonic())
-            )
-        except TimeoutError:
-            return False
-        return live.real
 
     def _resolve_backend_voice(
         self,
@@ -892,7 +724,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         while no response is active or queued and nobody has started speaking; otherwise the
         moment has passed and nothing is asked. True when it was asked.
         """
-        busy = not self._response_done_event.is_set() or not self.pending_responses.empty()
+        busy = not self._tracker.is_idle or not self.pending_responses.empty()
         if busy or self._user_speaking:
             logger.info("Reply after a note not asked: the moment passed")
             return False
@@ -995,7 +827,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             raise ValueError("say: empty text")
         if not self.connection:
             raise RuntimeError("say: no active session")
-        if not self._response_done_event.is_set() and not self._followup_live:
+        if not self._tracker.is_idle and not self._followup_live:
             # The companion's audio audit, A5: a live response would otherwise keep
             # streaming ahead of this say (an announcement behind an old reply).
             # A tool's follow-up is not cancelled: it carries the tool's answer.
@@ -1034,14 +866,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         to cancel: a cancel then could only land on the next reply.
         """
         self._gate.drop_held()
-        self._interrupted_id = self._live_response_id
+        self._tracker.interrupt()
         # The turn is over: a camera picture still being taken for it is canceled and never sent
         # (the companion's unit 62b, Requests.tla NoSendAfterCancel). The tool answers no picture.
         self.ports.camera.cancel_grabs("the companion interrupted the reply")
-        if self._response_done_event.is_set() or not self.connection:
+        if self._tracker.is_idle or not self.connection:
             return
-        self._dropping_cancelled = True
-        logger.info("interrupt: cancelling response %s", self._live_response_id)
+        self._tracker.drop_rest()
         try:
             await self.connection.response.cancel()
         except Exception as e:
@@ -1164,7 +995,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         or a trim's deletes would show as a drop at the next reply.
         """
         self._ctx_base = self._ctx_peak = None
-        self._ctx_skip = not self._response_done_event.is_set()
+        self._ctx_skip = not self._tracker.is_idle
 
     def _after_reply(self, usage: Any) -> None:
         """Report a conversation drop that an in-band reply's input tokens show.
@@ -1292,9 +1123,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
         True if the note was sent, False if it was dropped.
         """
-        # Not airtight: _response_done_event is cleared on response.created, so between a
+        # Not airtight: the tracker is idle until response.created, so between a
         # response.create being sent and response.created arriving this check still passes.
-        if not self._response_done_event.is_set() or not self.pending_responses.empty():
+        if not self._tracker.is_idle or not self.pending_responses.empty():
             return self._note_dropped("response active")
         return await self._send_note(text, session, item_id)
 
@@ -1310,7 +1141,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         while True:
             now = time.monotonic()
             quiet = not self._user_speaking and now - self._last_speech_at >= NOTE_QUIET_SECONDS
-            if quiet and self._response_done_event.is_set():
+            if quiet and self._tracker.is_idle:
                 break
             if now - started >= COMPANION_NOTE_WAIT_S:
                 logger.info(
@@ -1490,7 +1321,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         announcement = None
                 # Rule 6: each live response is waited for until its own deadline, and only
                 # the overdue one is ended; another reply still running is still waited for.
-                if await self._wait_all_ended():
+                if await self._tracker.wait_all_ended():
                     logger.info("Timed out waiting for previous response to finish; forcing ahead")
 
                 held = False if announcement else await self._wait_for_newer_turn(kwargs)
@@ -1505,8 +1336,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     if not await self._add_announcement_item(self.connection, announcement):
                         break
                     announcement_added = True
-                self._last_response_rejected = False
-                self._response_started_or_rejected_event.clear()
+                self._tracker.expect_answer()
                 conn = self.connection
                 try:
                     await self.connection.response.create(**kwargs)
@@ -1520,16 +1350,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     logger.info("_response_sender_loop: send failed: %s", e)
                     break
 
-                try:
-                    await asyncio.wait_for(
-                        self._response_started_or_rejected_event.wait(),
-                        timeout=_RESPONSE_DONE_TIMEOUT,
-                    )
-                except TimeoutError:
-                    logger.info("Timed out waiting for response.created or response rejection")
-
-                # Check if the receiver loop observed an asynchronous rejection.
-                if self._last_response_rejected:
+                if await self._tracker.wait_answer():
                     attempts += 1
                     if attempts >= max_retries:
                         logger.info("response.create rejected %d times; giving up", attempts)
@@ -1544,7 +1365,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                 # This create's own done, to its own deadline (W_ForceOwn): one response runs
                 # at a time, so it is the one tracked.
-                forced = await self._wait_all_ended()
+                forced = await self._tracker.wait_all_ended()
                 if self.connection is not conn:
                     logger.info(
                         "The session ended before this create's response.done (a reconnect)"
@@ -1663,9 +1484,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self._mark_activity("tool_result_ready")
             model_result_submitted = False
             if send_result_to_model and isinstance(completed_tool.id, str):
-                if not await self._wait_for_response_done_before_tool_result(
-                    completed_tool.turn_id
-                ):
+                if not await self._tracker.wait_own_done(completed_tool.turn_id):
                     send_result_to_model = False
                 if not send_result_to_model:
                     logger.warning(
@@ -1763,10 +1582,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             # Parallel tool calls in one turn: respond once every result is in, not per tool.
             if self._tool_batch_needs_response and not self._in_flight_tool_calls:
                 self._tool_batch_needs_response = False
-                interrupted = (
-                    completed_tool.turn_id is not None
-                    and completed_tool.turn_id == self._interrupted_id
-                )
+                interrupted = self._tracker.was_interrupted(completed_tool.turn_id)
                 if interrupted:
                     logger.info(
                         "tool follow-up skipped: the companion interrupted its response (%s)",
@@ -1793,7 +1609,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         except ConnectionClosedError:
             logger.warning("Connection closed while sending tool result")
             self.connection = None
-            self._clear_tracked()
+            self._tracker.clear()
         finally:
             if isinstance(completed_tool.id, str):
                 # After the follow-up create is queued, so a held create merges with it.
@@ -1854,15 +1670,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._writer.tail_not_found(getattr(err, "event_id", None))
             return
         if code == "conversation_already_has_active_response":
-            # The sender waits on _response_done_event and sees this flag when the active
-            # response finishes.
-            self._last_response_rejected = True
-            self._response_started_or_rejected_event.set()
+            self._tracker.create_refused()
             logger.info(
                 "response.create rejected; worker will retry after active response finishes"
             )
         else:
-            self._response_started_or_rejected_event.set()
+            self._tracker.error_came()
             if (
                 "function call outputs are pending" in str(msg)
                 and await self._recover_refused_reply()
@@ -1935,7 +1748,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             # A drop mid-response never brought its response.done, and what was queued or cut
             # belongs to the session that ended. The companion's speaker says an announcement
             # again when it sees the gap, so a kept one would be voiced twice.
-            self._clear_tracked()
+            self._tracker.clear()
             self._cut_mid_reply = False
             dropped = drop_pending_responses(self.pending_responses)
             if dropped:
@@ -2008,18 +1821,22 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         logger.debug("response text done: %s", self._out_text)
 
                     if event.type == "response.created":
-                        self._dropping_cancelled = False
-                        self._live_response_id = getattr(
-                            getattr(event, "response", None), "id", None
+                        self._tracker.created(
+                            response_id(event),
+                            heard_item=self._heard_item,
+                            in_band=is_in_band(event),
                         )
-                        self._track_created(self._live_response_id, in_band=is_in_band(event))
-                        self._response_started_or_rejected_event.set()
                         self._cut_mid_reply = (
                             False  # answered: an empty turn asks for no other reply
                         )
                         if self._followup_pending and is_in_band(event):
                             self._followup_pending, self._followup_live = False, True
-                        self._mark_answers(event)  # before the latency marker below is set
+                        self._tracker.mark_answer(  # before the created time below is marked
+                            response_id(event),
+                            is_follow_up=self._followup_live,
+                            is_nudge=response_tag(event) == NUDGE_TAG,
+                            is_first_since_transcript=self._turn_marks.awaits_response,
+                        )
                         self._missed_calls.response_created()
                         self._gate.response_created()
                         self._out_text = ""
@@ -2031,28 +1848,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         logger.info("Response created (active)")
 
                     if event.type == "response.done":
-                        if self._dropping_cancelled:
-                            logger.info(
-                                "interrupt: dropped %d audio deltas of the cancelled response",
-                                self._dropped_deltas,
-                            )
-                            self._dropped_deltas = 0
+                        self._tracker.log_dropped_sound()
                         if is_in_band(event) and self._gate.is_marked:
                             await self._leaks.scrub(event)  # before a sender can wake
                         thought = response_tag(event) == THOUGHT_TAG
                         if thought:  # its note, too, goes before a sender can wake
                             await self._thought_done(event)
                         # Doesn't mean the audio is done playing
-                        if is_in_band(event):
-                            # Rule 2: the done write goes before the done event, so the next
-                            # create cannot go ahead of it. The nudge's done is a reply's done.
-                            await self._writer.at_done()
-                            done_live = self._responses.get(response_id(event))
-                            if done_live is not None:  # rule 14: its reply's done ends a turn
-                                self._turn_ended(done_live.heard)
-                        # Rule 6: this response alone ends; the event is set when none is left.
-                        self._end_tracked(response_id(event), real=True)
-                        self._response_started_or_rejected_event.set()
+                        await self._tracker.done(response_id(event), in_band=is_in_band(event))
                         if is_in_band(event):
                             self._followup_live = False
                         # Checked against the function call's response_id on the robot (2026-10-23).
@@ -2073,10 +1876,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._missed_calls.response_done(
                             response_id(event), was_cut=self._gate.is_cut
                         )
-                        done_id = response_id(event)
                         self._missed_calls.nudge_if_missed(
                             is_filler=response_tag(event) == FILLER_TAG,
-                            was_interrupted=done_id is not None and done_id == self._interrupted_id,
+                            was_interrupted=self._tracker.was_interrupted(response_id(event)),
                         )
 
                     if event.type == "conversation.item.input_audio_transcription.delta":
@@ -2174,7 +1976,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                                 kept,
                                 final=True,
                                 artifact=self._gate.cut_kind,
-                                answers=self._answered(getattr(event, "response_id", None)),
+                                answers=self._tracker.answered_item(
+                                    getattr(event, "response_id", None)
+                                ),
                             )
                         else:  # played, but only markup: logged by the supervisor, never kept (the review)
                             self._emit_transcript(
@@ -2184,8 +1988,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._missed_calls.said(event.transcript or "")
 
                     # Handle audio delta
-                    if event.type == "response.output_audio.delta" and self._dropping_cancelled:
-                        self._dropped_deltas += 1
+                    if event.type == "response.output_audio.delta" and self._tracker.drops_sound():
                         continue  # the interrupted reply's rest: never played
                     if event.type == "response.output_audio.delta":
                         decoded_pcm_bytes = base64.b64decode(event.delta)
@@ -2324,7 +2127,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # which waits for it) stays off with no session open (the companion, 2026-10-19).
         await self.end_user_turn()
         # Unblock the response sender worker so it can exit
-        self._clear_tracked()
+        self._tracker.clear()
 
         # Stop background tool manager tasks (listener + cleanup)
         await self.tool_manager.shutdown()

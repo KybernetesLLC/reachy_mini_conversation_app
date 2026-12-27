@@ -18,14 +18,13 @@ from websockets.exceptions import ConnectionClosedError
 
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
 import reachy_mini_conversation_app.prompts as prompts_mod
-from reachy_mini_conversation_app import reply_gate
+from reachy_mini_conversation_app import reply_gate, response_tracker
 from reachy_mini_conversation_app.config import config, get_default_voice
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
 from reachy_mini_conversation_app.instructions_writer import is_tail_item
 from reachy_mini_conversation_app.response_requests import (
     FILLER_TAG,
     NUDGE_TAG,
-    THOUGHT_TAG,
     is_nudge,
     nudge_request,
     out_of_band_request,
@@ -36,7 +35,7 @@ from reachy_mini_conversation_app.streaming import AdditionalOutputs
 from reachy_mini_conversation_app.tools.background_tool_manager import ToolNotification
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
 from reachy_mini_conversation_app.tools.tool_constants import ToolState
-from speech_support import give_tools, speech_ports
+from speech_support import end_replies, give_tools, speech_ports, start_reply
 
 HF_DEFAULT_VOICE = get_default_voice()
 
@@ -272,8 +271,8 @@ async def test_parallel_tool_calls_trigger_single_response(monkeypatch: Any) -> 
     handler.connection = AsyncMock()
     handler.output_queue = asyncio.Queue()
     monkeypatch.setattr(
-        handler,
-        "_wait_for_response_done_before_tool_result",
+        handler._tracker,
+        "wait_own_done",
         AsyncMock(return_value=True),
     )
     create = AsyncMock()
@@ -310,8 +309,8 @@ async def test_a_result_whose_handling_raises_leaves_the_batch(monkeypatch: Any)
     handler.connection.conversation.item.create.side_effect = ValueError("bad output")
     handler.output_queue = asyncio.Queue()
     monkeypatch.setattr(
-        handler,
-        "_wait_for_response_done_before_tool_result",
+        handler._tracker,
+        "wait_own_done",
         AsyncMock(return_value=True),
     )
     handler._in_flight_tool_calls = {"call_a"}
@@ -750,9 +749,12 @@ async def test_run_session_active_response_error_flags_rejection(
         ),
     )
 
+    refused = MagicMock()
+    monkeypatch.setattr(handler._tracker, "create_refused", refused)
+
     await handler._run_realtime_session()
 
-    assert handler._last_response_rejected is True
+    refused.assert_called_once_with()
     assert _messages(_drain(handler)) == []
 
 
@@ -1265,23 +1267,6 @@ async def test_run_session_guard_nudged_tool_call_reports_missed_call_guard_sour
     assert kwargs["turn_id"] == "resp-8"
 
 
-@pytest.mark.asyncio
-async def test_wait_for_response_done_returns_true_when_set() -> None:
-    """The tool-result gate passes immediately when no response is active."""
-    handler = _plain_handler()
-    handler._response_done_event.set()
-    assert await handler._wait_for_response_done_before_tool_result() is True
-
-
-@pytest.mark.asyncio
-async def test_wait_for_response_done_times_out(monkeypatch: Any) -> None:
-    """The tool-result gate fails when the active response never finishes."""
-    monkeypatch.setattr(hf_mod, "_RESPONSE_DONE_TIMEOUT", 0.01)
-    handler = _plain_handler()
-    handler._response_done_event.clear()
-    assert await handler._wait_for_response_done_before_tool_result() is False
-
-
 def test_mark_activity_swallows_observer_errors() -> None:
     """The activity observer is notified, and a raising observer is ignored."""
     handler = _plain_handler()
@@ -1353,7 +1338,7 @@ async def test_run_session_response_lifecycle_toggles_done_event(
 
     await handler._run_realtime_session()
 
-    assert handler._response_done_event.is_set()
+    assert handler._tracker.is_idle
 
 
 @pytest.mark.asyncio
@@ -1565,8 +1550,8 @@ async def test_a_camera_picture_is_handed_over_and_asks_only_for_the_reply(
     handler.connection = AsyncMock()
     handler.output_queue = asyncio.Queue()
     monkeypatch.setattr(
-        handler,
-        "_wait_for_response_done_before_tool_result",
+        handler._tracker,
+        "wait_own_done",
         AsyncMock(return_value=True),
     )
     create = AsyncMock()
@@ -1603,8 +1588,8 @@ async def test_a_camera_picture_hands_over_its_facts_and_question(
     handler.connection = AsyncMock()
     handler.output_queue = asyncio.Queue()
     monkeypatch.setattr(
-        handler,
-        "_wait_for_response_done_before_tool_result",
+        handler._tracker,
+        "wait_own_done",
         AsyncMock(return_value=True),
     )
     monkeypatch.setattr(handler, "_safe_response_create", AsyncMock())
@@ -1779,12 +1764,12 @@ async def test_a_note_waits_for_quiet_and_asks_for_no_response(
     create = AsyncMock()
     monkeypatch.setattr(handler, "_safe_response_create", create)
     monkeypatch.setattr(hf_mod, "_NOTE_POLL_SECONDS", 0.01)
-    handler._response_done_event.clear()
+    start_reply(handler)
 
     handler.add_note("Alli (she/her) has joined.")
     await asyncio.sleep(0.05)
     handler.connection.conversation.item.create.assert_not_awaited()
-    handler._response_done_event.set()
+    end_replies(handler)
     await _wait_notes(handler)
 
     item = handler.connection.conversation.item.create.await_args.kwargs["item"]
@@ -1825,12 +1810,12 @@ async def test_note_now_refused_while_response_active(caplog: Any) -> None:
     """With a response active or queued, a now note is dropped with one log line, never queued."""
     handler = _plain_handler()
     handler.connection = AsyncMock()
-    handler._response_done_event.clear()
+    start_reply(handler)
 
     with caplog.at_level(logging.INFO):
         handler.add_note("x", now=True)
         await _wait_notes(handler)
-        handler._response_done_event.set()
+        end_replies(handler)
         await asyncio.sleep(0.05)
 
     handler.connection.conversation.item.create.assert_not_awaited()
@@ -1869,10 +1854,10 @@ async def test_note_now_task_result_says_sent_or_dropped() -> None:
     handler.connection = AsyncMock()
     assert await handler.add_note("x", now=True) is True
 
-    handler._response_done_event.clear()
+    start_reply(handler)
     assert await handler.add_note("x", now=True) is False
     assert handler.note_drop_reason == "response active"
-    handler._response_done_event.set()
+    end_replies(handler)
 
     handler.connection.conversation.item.create.side_effect = RuntimeError("boom")
     assert await handler.add_note("x", now=True) is False
@@ -1954,13 +1939,13 @@ async def test_a_note_whose_session_closed_before_quiet_is_dropped_and_logged(
     handler = _plain_handler()
     handler.connection = AsyncMock()
     monkeypatch.setattr(hf_mod, "_NOTE_POLL_SECONDS", 0.01)
-    handler._response_done_event.clear()
+    start_reply(handler)
 
     with caplog.at_level(logging.INFO):
         handler.add_note("x")
         await asyncio.sleep(0.03)
         handler.connection = None
-        handler._response_done_event.set()
+        end_replies(handler)
         await _wait_notes(handler)
 
     assert any("session closed" in r.getMessage() for r in caplog.records)
@@ -1978,14 +1963,14 @@ async def test_a_note_dropped_when_the_session_is_replaced_before_quiet(
     original = AsyncMock()
     handler.connection = original
     monkeypatch.setattr(hf_mod, "_NOTE_POLL_SECONDS", 0.01)
-    handler._response_done_event.clear()
+    start_reply(handler)
 
     with caplog.at_level(logging.INFO):
         handler.add_note("x")
         await asyncio.sleep(0.03)
         new_session = AsyncMock()
         handler.connection = new_session
-        handler._response_done_event.set()
+        end_replies(handler)
         await _wait_notes(handler)
 
     original.conversation.item.create.assert_not_awaited()
@@ -2078,7 +2063,7 @@ async def test_a_say_during_a_live_response_cancels_it_first(monkeypatch: Any) -
     handler = _plain_handler()
     handler.connection = AsyncMock()
     monkeypatch.setattr(handler, "_safe_response_create", AsyncMock())
-    handler._response_done_event.clear()  # a response is active
+    start_reply(handler)  # a response is active
     await handler.say("Your timer is up")
     handler.connection.response.cancel.assert_awaited_once()
 
@@ -2101,7 +2086,7 @@ async def test_a_say_during_a_tools_follow_up_does_not_cancel_it(
     handler = _plain_handler()
     handler.connection = AsyncMock()
     monkeypatch.setattr(handler, "_safe_response_create", AsyncMock())
-    handler._response_done_event.clear()
+    start_reply(handler)
     handler._followup_live = True
     await handler.say("Your timer is up")
     handler.connection.response.cancel.assert_not_awaited()
@@ -2153,8 +2138,7 @@ def _sender_handler(monkeypatch: Any) -> tuple[HuggingFaceRealtimeHandler, list[
 
     async def _create(**kwargs: Any) -> None:
         sent.append(kwargs)
-        handler._response_started_or_rejected_event.set()
-        handler._response_done_event.set()
+        handler._tracker.error_came()
 
     handler.connection.response.create = AsyncMock(side_effect=_create)
     return handler, sent
@@ -2201,10 +2185,10 @@ async def test_a_nudge_retry_carries_the_tail_current_at_that_attempt(monkeypatc
     async def _create(**kwargs: Any) -> None:
         attempts.append(_tail_texts(handler.connection.conversation.item.create)[-1])
         if len(attempts) == 1:
-            handler._last_response_rejected = True
             handler._writer.view = replace(handler._writer.view, messages=("NEW",))
-        handler._response_started_or_rejected_event.set()
-        handler._response_done_event.set()
+            handler._tracker.create_refused()
+            return
+        handler._tracker.error_came()
 
     handler.connection.response.create = AsyncMock(side_effect=_create)
     await handler._safe_response_create(**nudge_request())
@@ -2293,7 +2277,7 @@ async def test_a_done_of_the_nudge_is_handled_as_his_reply(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tag", [None, tagged(NUDGE_TAG)])
 async def test_the_done_write_goes_before_the_done_event(monkeypatch: Any, tag: Any) -> None:
-    """Rule 2: at a reply's done the writer's change goes before _response_done_event is set, so
+    """Rule 2: at a reply's done the writer's change goes before the reply has ended, so
     the next create cannot go ahead of it. The nudge's done is a reply's done (Unit 1 review,
     finding 3, settled in the code's direction)."""
     events = list(_reply_events("Hello.", audio_first=False))
@@ -2304,7 +2288,7 @@ async def test_the_done_write_goes_before_the_done_event(monkeypatch: Any, tag: 
     seen: list[bool] = []
 
     async def at_done() -> None:
-        seen.append(handler._response_done_event.is_set())
+        seen.append(handler._tracker.is_idle)
 
     monkeypatch.setattr(handler._writer, "at_done", at_done)
     await handler._run_realtime_session()
@@ -2532,7 +2516,7 @@ def _ordering_client(events: tuple[Any, ...], sent: list[tuple[str, Any]], handl
 
     async def _response_create(**kw: Any) -> None:
         sent.append(("response.create", kw))
-        handler._response_started_or_rejected_event.set()
+        handler._tracker.error_came()
 
     class _Conn:
         session = SimpleNamespace(update=AsyncMock())
@@ -2806,8 +2790,8 @@ async def test_a_dropped_tool_result_settles_its_owed_output(monkeypatch: Any) -
     handler = _plain_handler()
     handler.connection = _FakeConnection()
     monkeypatch.setattr(
-        handler,
-        "_wait_for_response_done_before_tool_result",
+        handler._tracker,
+        "wait_own_done",
         AsyncMock(return_value=False),
     )
     handler._owe_output("c1")
@@ -3346,7 +3330,7 @@ async def test_express_finishing_before_response_done_is_still_skipped(
     real_handle = handler._handle_tool_result
 
     async def _handle(tool: ToolNotification) -> None:
-        await handler._wait_for_response_done_before_tool_result()
+        await handler._tracker.wait_own_done("r1")
         order.append(
             "tool resumed, r1 recorded"
             if handler._missed_calls.only_gestured(tool)
@@ -3656,7 +3640,7 @@ async def test_a_trims_deletes_never_show_as_a_drop() -> None:
     handler._after_reply(SimpleNamespace(input_tokens=9000))  # the measure before
     handler._maybe_trim()
     point = handler._writer._drop
-    handler._response_done_event.clear()  # this turn's reply is in flight
+    start_reply(handler)  # this turn's reply is in flight
     block = {
         "text": "## Your memory\nthrough the point",
         "top": 4,
@@ -3675,7 +3659,7 @@ async def test_a_trims_deletes_never_show_as_a_drop() -> None:
         await asyncio.sleep(0)
     assert handler.connection.conversation.item.delete.await_count > 0  # the trim went
     handler._after_reply(SimpleNamespace(input_tokens=9200))  # in flight: read the chat before
-    handler._response_done_event.set()
+    end_replies(handler)
     handler._after_reply(SimpleNamespace(input_tokens=9200 - 1500))  # after the deletes
     handler._after_reply(SimpleNamespace(input_tokens=7900))
     assert [kw.get("why") for state, kw in reports if state == "context_dropped"] == ["trim"]
@@ -3767,7 +3751,7 @@ async def test_a_reply_after_a_note_is_asked_only_while_nothing_else_speaks() ->
         ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock()),
         speech_ports(),
     )
-    handler._response_done_event.set()
+    end_replies(handler)
     assert await handler.request_reply() is True
     assert handler.pending_responses.qsize() == 1
     assert await handler.request_reply() is False  # one already queued
@@ -4073,12 +4057,12 @@ async def test_a_drop_mid_response_leaves_the_done_event_set_after_reconnect(
     first = await _session(handler)
     conns[0].push(_RESPONSE_CREATED)
     await conns[0].processed()
-    assert not handler._response_done_event.is_set()
+    assert not handler._tracker.is_idle
     await _dropped(handler, conns[0], first)
 
     second = await _session(handler)
 
-    assert handler._response_done_event.is_set()
+    assert handler._tracker.is_idle
     assert await handler._note_text_now("a note", conns[1]) is True
     assert await handler.request_reply() is True
     for _ in range(200):
@@ -4106,7 +4090,9 @@ async def test_a_plain_create_queued_before_a_drop_is_not_sent_after_reconnect(
     await asyncio.sleep(0)
     await handler._safe_response_create()  # this one stays queued
     await _dropped(handler, conns[0], first)
-    monkeypatch.setattr(hf_mod, "_RESPONSE_DONE_TIMEOUT", 0)  # no 30 s hold hides a stale send
+    monkeypatch.setattr(
+        response_tracker, "RESPONSE_DEADLINE_SECONDS", 0
+    )  # no 30 s hold hides a stale send
 
     second = await _session(handler)
     await _only_the_marker_is_sent(handler, conns[1])
@@ -4123,7 +4109,7 @@ async def test_request_reply_between_sessions_is_not_sent_in_the_next(monkeypatc
     await asyncio.wait_for(first, timeout=1.0)
 
     assert await handler.request_reply() is True  # queued with no session
-    monkeypatch.setattr(hf_mod, "_RESPONSE_DONE_TIMEOUT", 0)
+    monkeypatch.setattr(response_tracker, "RESPONSE_DEADLINE_SECONDS", 0)
     second = await _session(handler)
     await _only_the_marker_is_sent(handler, conns[1])
     await conns[1].close()
@@ -4145,7 +4131,7 @@ async def test_the_reconnect_drains_the_queue_like_a_close(monkeypatch: Any) -> 
     await asyncio.sleep(0)
     await handler.say("The timer is done.")  # this one stays queued
     await _dropped(handler, conns[0], first)
-    monkeypatch.setattr(hf_mod, "_RESPONSE_DONE_TIMEOUT", 0)
+    monkeypatch.setattr(response_tracker, "RESPONSE_DEADLINE_SECONDS", 0)
 
     second = await _session(handler)
     await _only_the_marker_is_sent(handler, conns[1])
@@ -4323,7 +4309,7 @@ async def test_an_interrupt_drops_reply_audio_still_held() -> None:
     """Audio the output gate still holds is the interrupted reply's: it never plays."""
     handler = _plain_handler()
     handler.connection = AsyncMock()
-    handler._response_done_event.clear()
+    start_reply(handler)
     handler._gate.response_created()
     handler._gate.take_sound((handler.SAMPLE_RATE, np.array([[1, 2]], dtype=np.int16)))
     await handler.cancel_response()
@@ -4370,7 +4356,7 @@ async def test_an_interrupt_drops_deltas_that_carry_no_response_id(
     holder["handler"] = handler
     handler.clear_queue = lambda: None
 
-    with caplog.at_level(logging.INFO, logger=hf_mod.__name__):
+    with caplog.at_level(logging.INFO, logger=response_tracker.__name__):
         await handler._run_realtime_session()
 
     played = _cancel_case_samples(handler)
@@ -4552,7 +4538,7 @@ async def test_a_session_deletes_a_leaked_reply_before_the_response_is_done(
     order: list = []
 
     async def scrub(event: Any) -> None:
-        order.append(("scrub", handler._response_done_event.is_set()))
+        order.append(("scrub", handler._tracker.is_idle))
 
     monkeypatch.setattr(handler._leaks, "scrub", scrub)
     await handler._run_realtime_session()
@@ -4594,9 +4580,10 @@ async def test_a_delete_of_a_gone_item_wakes_no_waiting_response(monkeypatch: An
             ),
         ),
     )
-    handler._response_started_or_rejected_event.clear()
+    error_came = MagicMock()
+    monkeypatch.setattr(handler._tracker, "error_came", error_came)
     await handler._run_realtime_session()
-    assert not handler._response_started_or_rejected_event.is_set()
+    error_came.assert_not_called()
     assert _messages(_drain(handler)) == []
 
 
@@ -4925,11 +4912,6 @@ def _done_by_id(rid: str) -> _FakeEvent:
     return _FakeEvent("response.done", response=SimpleNamespace(id=rid, metadata=None, usage=None))
 
 
-def _overdue(handler: HuggingFaceRealtimeHandler, rid: str) -> None:
-    """Move one response's deadline into the past, as 30 s with its done lost would."""
-    handler._responses[rid].deadline = time.monotonic() - 1.0
-
-
 async def _settle(n: int = 50) -> None:
     for _ in range(n):
         await asyncio.sleep(0)
@@ -4944,14 +4926,12 @@ async def test_a_lost_done_ends_at_the_next_created(monkeypatch: Any) -> None:
     """
     handler, conns = _reconnect_handler(monkeypatch)
     task = await _session(handler)
-    handler._heard_item = "u1"
     conns[0].push(_created_by_id("r1"))
     await conns[0].processed()
-    assert handler._responses["r1"].heard == "u1"
     conns[0].push(_created_by_id("r2"))  # r1's done never came
     await conns[0].processed()
-    assert list(handler._responses) == ["r2"] and "r1" in handler._forced
-    assert not handler._response_done_event.is_set()
+    assert await handler._tracker.wait_own_done("r1") is False
+    assert not handler._tracker.is_idle
 
     await handler._safe_response_create()
     await _settle()
@@ -4960,27 +4940,7 @@ async def test_a_lost_done_ends_at_the_next_created(monkeypatch: Any) -> None:
     conns[0].push(_done_by_id("r2"))
     await conns[0].processed()
     await _settle()
-    assert handler._response_done_event.is_set()
-    assert conns[0].response.create.await_count == 1
-    await conns[0].close()
-    await asyncio.wait_for(task, timeout=1.0)
-
-
-@pytest.mark.asyncio
-async def test_a_newer_reply_done_leaves_nothing_tracked(monkeypatch: Any) -> None:
-    """The review's repro: created r1, created r2, done r2. The backend is idle, so is the fork.
-
-    A reply after a note is asked and goes; no stale r1 holds it until a deadline.
-    """
-    handler, conns = _reconnect_handler(monkeypatch)
-    task = await _session(handler)
-    for event in (_created_by_id("r1"), _created_by_id("r2"), _done_by_id("r2")):
-        conns[0].push(event)
-        await conns[0].processed()
-    assert handler._responses == {} and handler._response_done_event.is_set()
-
-    assert await handler.request_reply() is True
-    await _settle()
+    assert handler._tracker.is_idle
     assert conns[0].response.create.await_count == 1
     await conns[0].close()
     await asyncio.wait_for(task, timeout=1.0)
@@ -4996,113 +4956,18 @@ async def test_an_overdue_done_is_forced_before_the_next_create(monkeypatch: Any
     task = await _session(handler)
     at_done = AsyncMock()
     monkeypatch.setattr(handler._writer, "at_done", at_done)
+    monkeypatch.setattr(response_tracker, "RESPONSE_DEADLINE_SECONDS", -1.0)
     conns[0].push(_created_by_id("r1"))
     await conns[0].processed()
-    _overdue(handler, "r1")
 
     await handler._safe_response_create()
     await _settle()
-    assert handler._responses == {} and "r1" in handler._forced
+    assert handler._tracker.is_idle
+    assert await handler._tracker.wait_own_done("r1") is False
     assert at_done.await_count == 1
     assert conns[0].response.create.await_count == 1
     await conns[0].close()
     await asyncio.wait_for(task, timeout=1.0)
-
-
-@pytest.mark.asyncio
-async def test_a_fork_creates_own_overdue_done_ends_it_alone(monkeypatch: Any) -> None:
-    """W_ForceOwn: with no create waiting, the fork's own create's done is overdue.
-
-    The sender ends that response at its deadline, and the next create may go.
-    """
-    handler, conns = _reconnect_handler(monkeypatch)
-    task = await _session(handler)
-    monkeypatch.setattr(hf_mod, "_RESPONSE_DONE_TIMEOUT", 0.05)
-    await handler._safe_response_create()
-    for _ in range(200):
-        if conns[0].response.create.await_count:
-            break
-        await asyncio.sleep(0)
-    conns[0].push(_created_by_id("own"))
-    await conns[0].processed()
-    assert "own" in handler._responses
-    await asyncio.sleep(0.15)
-
-    assert "own" not in handler._responses
-    assert "own" in handler._forced
-    assert handler._response_done_event.is_set()
-    await conns[0].close()
-    await asyncio.wait_for(task, timeout=1.0)
-
-
-@pytest.mark.asyncio
-async def test_a_tool_output_waits_for_its_own_reply_only() -> None:
-    """ToolDrop (fCommit >= fuT), as this backend runs: r1 created, its done lost, r2 created.
-
-    r1's tool output is dropped at once; r2 running does not hold it. r2's own output waits to
-    r2's deadline and is then dropped, without ending r2. After r2's real done it goes.
-    """
-    handler = _plain_handler()
-    handler._track_created("r1", in_band=True)
-    handler._track_created("r2", in_band=True)  # r1's done was lost
-    assert await handler._wait_for_response_done_before_tool_result("r1") is False
-
-    handler._responses["r2"].deadline = time.monotonic() + 0.01
-    assert await handler._wait_for_response_done_before_tool_result("r2") is False
-    assert "r2" in handler._responses  # the tool's drop does not end its reply
-
-    handler._track_created("r3", in_band=True)
-    handler._end_tracked("r3", real=True)
-    assert await handler._wait_for_response_done_before_tool_result("r3") is True
-    assert await handler._wait_for_response_done_before_tool_result("r1") is False
-
-
-@pytest.mark.asyncio
-async def test_a_tool_output_whose_reply_ends_while_it_waits_goes() -> None:
-    """The tool finished before its reply's done: it goes once that done comes."""
-    handler = _plain_handler()
-    handler._track_created("r1", in_band=True)
-    waiting = asyncio.create_task(handler._wait_for_response_done_before_tool_result("r1"))
-    await _settle(5)
-    assert not waiting.done()
-    handler._end_tracked("r1", real=True)
-    assert await asyncio.wait_for(waiting, timeout=1.0) is True
-
-
-@pytest.mark.asyncio
-async def test_a_normal_done_writes_then_sets_the_done_event(monkeypatch: Any) -> None:
-    """A real done: the writer's at_done goes before the done event, which is set as before."""
-    handler, conns = _reconnect_handler(monkeypatch)
-    task = await _session(handler)
-    order: list[str] = []
-
-    async def _at_done() -> None:
-        order.append("write, event set" if handler._response_done_event.is_set() else "write")
-
-    monkeypatch.setattr(handler._writer, "at_done", _at_done)
-    conns[0].push(_created_by_id("r1"))
-    await conns[0].processed()
-    assert not handler._response_done_event.is_set()
-    conns[0].push(_done_by_id("r1"))
-    await conns[0].processed()
-
-    assert order == ["write"]
-    assert handler._response_done_event.is_set()
-    assert handler._responses == {} and "r1" not in handler._forced
-    await conns[0].close()
-    await asyncio.wait_for(task, timeout=1.0)
-
-
-@pytest.mark.asyncio
-async def test_a_session_end_releases_a_tool_output_waiting_on_its_reply() -> None:
-    """A session that ends forgets its responses: a tool output waiting on one is dropped."""
-    handler = _plain_handler()
-    handler._track_created("r1", in_band=True)
-    waiting = asyncio.create_task(handler._wait_for_response_done_before_tool_result("r1"))
-    await _settle(5)
-    handler._clear_tracked()
-    assert await asyncio.wait_for(waiting, timeout=1.0) is False
-    assert handler._responses == {} and handler._response_done_event.is_set()
 
 
 @pytest.mark.asyncio
@@ -5117,8 +4982,8 @@ async def test_a_tool_result_waits_on_its_own_turn_id(monkeypatch: Any) -> None:
     handler.output_queue = asyncio.Queue()
     monkeypatch.setattr(handler, "_safe_response_create", AsyncMock())
     handler._in_flight_tool_calls = {"call_a"}
-    handler._track_created("r1", in_band=True)
-    handler._track_created("r2", in_band=True)  # r1's done was lost
+    start_reply(handler, "r1")
+    start_reply(handler, "r2")  # r1's done was lost
     handling = asyncio.create_task(
         handler._handle_tool_result(
             ToolNotification(
@@ -5132,7 +4997,7 @@ async def test_a_tool_result_waits_on_its_own_turn_id(monkeypatch: Any) -> None:
         )
     )
     await _settle()
-    handler._end_tracked("r2", real=True)
+    await handler._tracker.done("r2", in_band=True)
     await asyncio.wait_for(handling, timeout=1.0)
     outputs = [
         c
@@ -5149,12 +5014,12 @@ async def test_a_reconnect_forgets_the_last_sessions_responses(monkeypatch: Any)
     first = await _session(handler)
     conns[0].push(_created_by_id("r1"))
     await conns[0].processed()
-    live = handler._responses["r1"]
+    waiting = asyncio.create_task(handler._tracker.wait_own_done("r1"))
     await _dropped(handler, conns[0], first)
 
     second = await _session(handler)
-    assert handler._responses == {} and live.ended.is_set() and not live.real
-    assert handler._response_done_event.is_set()
+    assert await asyncio.wait_for(waiting, timeout=1.0) is False
+    assert handler._tracker.is_idle
     await conns[1].close()
     await asyncio.wait_for(second, timeout=1.0)
 
@@ -5166,44 +5031,10 @@ async def test_shutdown_forgets_the_tracked_responses(monkeypatch: Any) -> None:
     task = await _session(handler)
     conns[0].push(_created_by_id("r1"))
     await conns[0].processed()
-    live = handler._responses["r1"]
+    waiting = asyncio.create_task(handler._tracker.wait_own_done("r1"))
+    await _settle(5)
     await handler.shutdown()
-    assert handler._responses == {} and live.ended.is_set()
-    await asyncio.wait_for(task, timeout=1.0)
-
-
-@pytest.mark.asyncio
-async def test_the_forced_path_writes_only_for_an_in_band_response(monkeypatch: Any) -> None:
-    """An out-of-band response (a thought, a filler) gets no done write when forced; his reply does."""
-    handler = _plain_handler()
-    at_done = AsyncMock()
-    monkeypatch.setattr(handler._writer, "at_done", at_done)
-    handler._track_created("oob", in_band=False)
-    await handler._force("oob")
-    assert at_done.await_count == 0 and handler._responses == {}
-    handler._track_created("reply", in_band=True)
-    await handler._force("reply")
-    assert at_done.await_count == 1 and handler._responses == {}
-
-
-@pytest.mark.asyncio
-async def test_in_band_follows_the_band_tag(monkeypatch: Any) -> None:
-    """A thought's response is out of band; the nudge's and his plain reply are in band."""
-    handler, conns = _reconnect_handler(monkeypatch)
-    task = await _session(handler)
-    seen: dict[str, bool] = {}
-    for rid, metadata in (
-        ("thought", tagged(THOUGHT_TAG)),
-        ("nudge", tagged(NUDGE_TAG)),
-        ("plain", None),
-    ):
-        conns[0].push(
-            _FakeEvent("response.created", response=SimpleNamespace(id=rid, metadata=metadata))
-        )
-        await conns[0].processed()
-        seen[rid] = handler._responses[rid].in_band
-    assert seen == {"thought": False, "nudge": True, "plain": True}
-    await conns[0].close()
+    assert await asyncio.wait_for(waiting, timeout=1.0) is False
     await asyncio.wait_for(task, timeout=1.0)
 
 
@@ -5570,23 +5401,6 @@ async def test_a_nudge_queued_while_a_person_speaks_waits_and_their_reply_never_
 
 
 @pytest.mark.asyncio
-async def test_a_newer_response_created_ends_the_older_replys_turn() -> None:
-    """Rule 14, as the forced path: a newer created ends the older reply's turn.
-
-    A reply whose done was lost ends at a newer created, and so does its turn; an out-of-band
-    response's end ends no turn.
-    """
-    handler = _plain_handler()
-    handler._turn_opened("i2")
-    handler._heard_item = "i2"
-    handler._track_created("oob", in_band=False)
-    handler._track_created("r2", in_band=True)
-    assert handler._open_turn == "i2"
-    handler._track_created("r3", in_band=True)
-    assert handler._open_turn is None
-
-
-@pytest.mark.asyncio
 async def test_a_transcript_with_text_sends_no_write(monkeypatch: Any) -> None:
     """At the open item's transcript with text nothing is written: his reply reads the line."""
     handler = _session_handler(monkeypatch, ())
@@ -5666,8 +5480,7 @@ async def test_a_stale_follow_up_at_its_deadline_withdraws_the_line_then_goes(
     async def _create(**kwargs: Any) -> None:
         order.append("create")
         sent.append(kwargs)
-        handler._response_started_or_rejected_event.set()
-        handler._response_done_event.set()
+        handler._tracker.error_came()
 
     handler.connection.conversation.item.create = AsyncMock(side_effect=_tail)
     handler.connection.response.create = AsyncMock(side_effect=_create)
@@ -5706,11 +5519,11 @@ async def test_a_plain_create_or_a_quiet_turn_is_not_held(monkeypatch: Any) -> N
 
 
 @pytest.mark.asyncio
-async def test_the_reply_done_and_the_forced_path_end_the_newer_turn(monkeypatch: Any) -> None:
-    """Rule 14's ends: the reply's done and the forced path end the turn; an older done does not.
+async def test_the_reply_done_ends_the_newer_turn(monkeypatch: Any) -> None:
+    """Rule 14's ends: the reply's done ends the turn; an older done does not.
 
-    The in-band done of the reply whose turn it is (_Live.heard) ends the open turn; a done of an
-    older reply (a barge-in's cancel) does not; the forced path does.
+    The in-band done of the reply whose turn it is ends the open turn; a done of an
+    older reply (a barge-in's cancel) does not.
     """
     handler = _session_handler(monkeypatch, ())
     seen: list[str | None] = []
@@ -5742,12 +5555,6 @@ async def test_the_reply_done_and_the_forced_path_end_the_newer_turn(monkeypatch
     )
     await handler._run_realtime_session()
     assert seen == ["i2", "i2", "i2", None]
-
-    handler._turn_opened("i3")
-    handler._heard_item = "i3"
-    handler._track_created("r3", in_band=True)
-    await handler._force("r3")
-    assert handler._open_turn is None
 
 
 def _answers_session(
