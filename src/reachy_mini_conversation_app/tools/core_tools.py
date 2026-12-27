@@ -101,6 +101,7 @@ _LOADED_TOOL_CLASS_CACHE: Dict[tuple[str, str], List[type[Tool]]] = {}
 _TOOLS_LOCK = threading.RLock()
 _EXTERNAL_TOOL_MODULE_NAMESPACE = "reachy_mini_conversation_app._external_tools"
 # The model is told this tool after every other one, wherever the profile lists it.
+# Keep: test_the_time_tool_is_told_after_the_autoloaded_tools.
 _TOOL_TOLD_LAST = "pollen_robotics_reachy_mini_time_tool__get_time"
 
 

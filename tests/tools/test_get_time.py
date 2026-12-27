@@ -19,6 +19,8 @@ from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 MOMENT = datetime(2026, 7, 1, 12, tzinfo=UTC)
 HOUSEHOLD_ZONE = ZoneInfo("America/New_York")
 ZONE_NAMES = st.sampled_from(sorted(available_timezones()))
+# A case-insensitive disk also finds "utc", so any casing of a real name is left out.
+KNOWN_NAMES = {name.lower() for name in available_timezones()}
 MOMENTS = st.datetimes(datetime(2000, 1, 1), datetime(2037, 1, 1), timezones=st.just(UTC))
 
 
@@ -58,7 +60,7 @@ def test_the_difference_is_the_negative_of_the_reverse(moment: datetime, first: 
 
 
 @settings(deadline=None)
-@given(name=st.text(min_size=1).filter(lambda text: text.strip() and text.strip() not in available_timezones()))
+@given(name=st.text(min_size=1).filter(lambda text: text.strip() and text.strip().lower() not in KNOWN_NAMES))
 def test_an_unknown_timezone_gives_an_error_in_words(name: str) -> None:
     """Any other text is an error answer from the tool, never an exception."""
     for answer in (_call(timezone=name), _call(compare_timezone=name)):
