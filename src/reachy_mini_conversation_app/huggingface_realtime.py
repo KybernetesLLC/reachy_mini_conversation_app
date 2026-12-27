@@ -1550,7 +1550,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             },
         )
         self._mark_activity("typed")
-        self._emit_transcript("user", text, True)
+        self._emit_transcript("user", text, final=True)
         await self._safe_response_create()
 
     async def add_image(self, b64_jpeg: str) -> None:
@@ -1918,9 +1918,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 logger.exception("thought %s: the reply could not be reported", thought_id)
         self._mark_activity("thought_done")
         line = thought_line(thought.sender, thought.text)
-        self._emit_transcript("user", line, True, thought=thought_id)
+        self._emit_transcript("user", line, final=True, thought=thought_id)
         if reply:
-            self._emit_transcript("assistant", reply, True, thought=thought_id)
+            self._emit_transcript("assistant", reply, final=True, thought=thought_id)
         # He is told the thought and his reply by the companion's "messages" part (route all,
         # Unit 6), built from the reply reported above; the app keeps no record of its own.
 
@@ -2658,7 +2658,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._emit_transcript(
                             "user",
                             transcript,
-                            True,
+                            final=True,
                             item_id=getattr(event, "item_id", None),
                         )
                         # after the transcript: the companion holds the turn before the report
@@ -2689,13 +2689,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             self._emit_transcript(
                                 "assistant",
                                 kept,
-                                True,
+                                final=True,
                                 artifact=self._gate_cut_kind,
                                 answers=self._answered(getattr(event, "response_id", None)),
                             )
                         else:  # played, but only markup: logged by the supervisor, never kept (the review)
                             self._emit_transcript(
-                                "assistant", said, True, artifact="leaked tool call"
+                                "assistant", said, final=True, artifact="leaked tool call"
                             )
                         self._scrub_leak(getattr(event, "item_id", None), said, kept)
                         self._response_transcript(event.transcript or "")
