@@ -63,6 +63,26 @@ def test_packaged_default_tools_load_with_external_profiles_root(
     assert "play_emotion" in core_tools_mod.ALL_TOOLS
 
 
+def test_initialize_tools_respects_empty_profile_tool_defaults(
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    """A strict profile with no authored tools should not inherit another profile's tools."""
+    monkeypatch.chdir(tmp_path)
+    external_profiles_root = tmp_path / "external_profiles"
+    profile_dir = external_profiles_root / "inherit_default"
+    write_profile("inherit_default", profile_dir, "hello", [])
+
+    monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "inherit_default")
+    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", external_profiles_root)
+    monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
+    monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
+
+    core_tools_mod = _reload_core_tools()
+
+    assert "dance" not in core_tools_mod.ALL_TOOLS
+
+
 def test_missing_profile_raises_runtime_error_instead_of_exiting(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
@@ -278,3 +298,30 @@ def test_excluded_tools_parse_from_a_comma_list(monkeypatch: pytest.MonkeyPatch)
     assert config_mod.excluded_tools() == frozenset({"dance", "task_status"})
     monkeypatch.delenv("REACHY_MINI_EXCLUDED_TOOLS")
     assert config_mod.excluded_tools() == frozenset()
+
+
+def test_the_time_tool_is_told_after_the_autoloaded_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    """The time tool keeps the last place in the list, wherever the profile names it."""
+    time_tool = "pollen_robotics_reachy_mini_time_tool__get_time"
+    external_tools_root = tmp_path / "external_tools"
+    external_tools_root.mkdir()
+    (external_tools_root / "ext_last.py").write_text(
+        "from reachy_mini_conversation_app.tools.core_tools import Tool\n\n"
+        "class ExtLast(Tool):\n"
+        '    name = "ext_last"\n'
+        '    description = "External tool"\n'
+        '    parameters_schema = {"type": "object", "properties": {}, "required": []}\n\n'
+        "    async def __call__(self, deps, **kwargs):\n"
+        "        return {}\n",
+        encoding="utf-8",
+    )
+    profiles_root = tmp_path / "profiles"
+    write_profile("timed", profiles_root / "timed", "hello", [time_tool, "move_head"])
+    monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "timed")
+    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", profiles_root)
+    monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", external_tools_root)
+    monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", True)
+
+    core_tools_mod = _reload_core_tools()
+
+    assert [spec["name"] for spec in core_tools_mod.get_tool_specs()] == ["move_head", "ext_last", time_tool]
