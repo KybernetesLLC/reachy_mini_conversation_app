@@ -1253,7 +1253,8 @@ async def test_run_session_guard_nudged_tool_call_reports_missed_call_guard_sour
             ),
         ),
     )
-    handler._turn_guarded = True  # the guard already nudged this turn
+    handler._missed_calls.said("Let me check.")
+    handler._missed_calls.nudge_if_missed(is_filler=False, was_interrupted=False)
     start_tool = AsyncMock(return_value=SimpleNamespace(tool_id="web_search-1"))
     monkeypatch.setattr(type(handler.tool_manager), "start_tool", start_tool)
 
@@ -2109,44 +2110,6 @@ async def test_a_say_during_a_tools_follow_up_does_not_cancel_it(
 # --- reliable search (the companion, 2026-10-09) ---------------------------------------------
 
 
-def _search_handler(monkeypatch: Any) -> tuple[HuggingFaceRealtimeHandler, AsyncMock]:
-    handler = _plain_handler()
-    handler.connection = AsyncMock()
-    create = AsyncMock()
-    monkeypatch.setattr(handler, "_safe_response_create", create)
-    handler._start_user_turn()
-    return handler, create
-
-
-def _done(tag: str | None = None) -> Any:
-    metadata = {"companion": tag} if tag else None
-    return SimpleNamespace(response=SimpleNamespace(metadata=metadata))
-
-
-@pytest.mark.asyncio
-async def test_a_spoken_promise_with_no_call_is_caught_once(monkeypatch: Any, caplog: Any) -> None:
-    """09:50:26: 'Let me check.' and no call; then 'I'm looking it up' and no call again."""
-    handler, create = _search_handler(monkeypatch)
-    handler._response_started()
-    handler._response_transcript("Let me check.")
-    with caplog.at_level(logging.WARNING):
-        assert await handler._response_finished(_done()) is True
-    assert any("missed tool call" in r.getMessage() for r in caplog.records)
-    handler.connection.conversation.item.create.assert_not_awaited()  # no system item (route all)
-    assert create.await_count == 1
-    assert create.await_args.kwargs == {"response": {"metadata": tagged(NUDGE_TAG)}}
-    # The same turn: never again, never a loop.
-    handler._response_started()
-    handler._response_transcript("Yes, I'm looking it up for you now.")
-    assert await handler._response_finished(_done()) is False
-    assert create.await_count == 1
-    # A new turn may be guarded again.
-    handler._start_user_turn()
-    handler._response_started()
-    handler._response_transcript("Let me find out.")
-    assert await handler._response_finished(_done()) is True
-
-
 def _compose_as(handler: HuggingFaceRealtimeHandler, base: str | None) -> None:
     """Set the writer's composition to `base` alone (None: no session composed yet)."""
 
@@ -2203,10 +2166,7 @@ async def test_the_nudges_note_rides_in_the_tail_and_no_later_create_reads_it(
 ) -> None:
     """The nudge's create carries no instructions; its note is in its tail, and the next reply's tail has none."""
     handler, sent = _sender_handler(monkeypatch)
-    handler._start_user_turn()
-    handler._response_started()
-    handler._response_transcript("Let me check.")
-    assert await handler._response_finished(_done()) is True
+    await handler._safe_response_create(**nudge_request())
     sender = asyncio.create_task(handler._response_sender_loop())
     for _ in range(200):
         if sent:
@@ -2371,91 +2331,6 @@ async def test_the_doubling_the_file_is_read_only_at_a_sessions_open(monkeypatch
     handler.parts_changed(SimpleNamespace(held={}))
     assert reads == [1]
     assert handler._writer.front_sent == "test\n\n## Your memory\nold turns"
-
-
-@pytest.mark.asyncio
-async def test_a_promise_with_its_call_is_left_alone(monkeypatch: Any) -> None:
-    handler, create = _search_handler(monkeypatch)
-    handler._response_started()
-    handler._response_transcript("Let me check.")
-    handler._response_called_a_tool()
-    assert await handler._response_finished(_done()) is False
-    assert create.await_count == 0
-
-
-@pytest.mark.asyncio
-async def test_let_me_see_you_is_not_a_lookup(monkeypatch: Any) -> None:
-    """A camera request: 'let me see you' promises a look, not a search."""
-    handler, create = _search_handler(monkeypatch)
-    handler._response_started()
-    handler._response_transcript("Sure, let me see you.")
-    assert await handler._response_finished(_done()) is False
-
-
-@pytest.mark.asyncio
-async def test_the_apps_own_filler_is_never_guarded(monkeypatch: Any) -> None:
-    handler, create = _search_handler(monkeypatch)
-    handler._response_started()
-    handler._response_transcript("Let me check.")
-    assert await handler._response_finished(_done("filler")) is False
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("declared_kinds")
-async def test_a_search_call_gets_one_filler_never_over_speech(
-    monkeypatch: Any,
-) -> None:
-    handler, create = _search_handler(monkeypatch)
-    await handler._tool_started("pollen_robotics_reachy_mini_search_tool__search_web", "c1")
-    assert create.await_count == 1
-    body = create.await_args.kwargs["response"]
-    assert body["metadata"] == {"companion": "filler"} and body["conversation"] == "none"
-    assert body["output_modalities"] == ["audio"]
-    first = handler._last_filler
-    await handler._tool_started("pollen_robotics_reachy_mini_search_tool__search_web", "c2")
-    assert create.await_count == 1  # once per turn
-    handler._start_user_turn()
-    handler._turn_marks.transcript_came()
-    handler._turn_marks.sound_came()  # he already said something this turn
-    await handler._tool_started("web_search", "c3")
-    assert create.await_count == 1  # never over the response's own audio
-    handler._start_user_turn()
-    handler._turn_marks.speech_started()
-    await handler._tool_started("web_search", "c4")
-    assert create.await_count == 2 and handler._last_filler != first  # not the same twice
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("declared_kinds")
-async def test_a_slow_lookup_gets_a_filler_a_quick_one_and_a_song_do_not(
-    monkeypatch: Any,
-) -> None:
-    monkeypatch.setattr(hf_mod, "FILLER_AFTER_S", 0.05)
-    handler, create = _search_handler(monkeypatch)
-    handler._in_flight_tool_calls.add("slow")
-    await handler._tool_started("flights", "slow")
-    await asyncio.sleep(0.1)
-    assert create.await_count == 1
-    handler._start_user_turn()
-    await handler._tool_started("flights", "quick")  # not in flight: already answered
-    await asyncio.sleep(0.1)
-    handler._start_user_turn()
-    handler._in_flight_tool_calls.add("song")
-    await handler._tool_started("music", "song")  # the tool is the response
-    await asyncio.sleep(0.1)
-    assert create.await_count == 1
-
-
-@pytest.mark.asyncio
-@pytest.mark.usefixtures("declared_kinds")
-async def test_the_companion_weather_tool_is_a_lookup(monkeypatch: Any) -> None:
-    """The companion's own weather tool (2026-10-24) replaced Pollen's get_weather."""
-    monkeypatch.setattr(hf_mod, "FILLER_AFTER_S", 0.05)
-    handler, create = _search_handler(monkeypatch)
-    handler._in_flight_tool_calls.add("slow")
-    await handler._tool_started("weather", "slow")
-    await asyncio.sleep(0.1)
-    assert create.await_count == 1
 
 
 def test_every_tool_result_logs_its_latency(caplog: Any) -> None:
@@ -3086,7 +2961,7 @@ async def test_a_reply_the_server_refused_for_an_owed_output_is_sent_once_it_is_
         "start_tool",
         AsyncMock(return_value=SimpleNamespace(tool_id="express-1")),
     )
-    quiet_tool = SimpleNamespace(needs_response=False, leak_safe=False)
+    quiet_tool = SimpleNamespace(kind=None, needs_response=False, leak_safe=False)
     give_tools(monkeypatch, {"express": quiet_tool})
     done = ToolNotification(
         id="c1",
@@ -3145,7 +3020,7 @@ async def test_a_tool_with_no_output_owed_and_no_refusal_sends_no_extra_reply(
         "start_tool",
         AsyncMock(return_value=SimpleNamespace(tool_id="express-1")),
     )
-    quiet_tool = SimpleNamespace(needs_response=False, leak_safe=False)
+    quiet_tool = SimpleNamespace(kind=None, needs_response=False, leak_safe=False)
     give_tools(monkeypatch, {"express": quiet_tool})
     done = ToolNotification(
         id="c1",
@@ -3474,7 +3349,7 @@ async def test_express_finishing_before_response_done_is_still_skipped(
         await handler._wait_for_response_done_before_tool_result()
         order.append(
             "tool resumed, r1 recorded"
-            if "r1" in handler._spoken_responses
+            if handler._missed_calls.only_gestured(tool)
             else "tool resumed first"
         )
         await real_handle(tool)
@@ -3915,7 +3790,7 @@ async def test_a_refusal_after_the_owed_output_landed_still_gets_one_reply_and_n
         "start_tool",
         AsyncMock(return_value=SimpleNamespace(tool_id="express-1")),
     )
-    quiet_tool = SimpleNamespace(needs_response=False, leak_safe=False)
+    quiet_tool = SimpleNamespace(kind=None, needs_response=False, leak_safe=False)
     give_tools(monkeypatch, {"express": quiet_tool})
     done = ToolNotification(
         id="c1",
@@ -4997,56 +4872,6 @@ async def test_a_thought_that_did_not_complete_is_freed_not_reported(
 
     assert replies == [] and handler._thoughts == {}
     assert [kind for kind, _ in sent] == ["response.create"]
-
-
-# --- tools say what kind they are (companion ticket 40) -----------------------------------------
-
-
-def _kind_tool(kind: str | None) -> Any:
-    return type("T", (), {"kind": kind})
-
-
-def test_tool_kind_reads_what_the_tool_declares() -> None:
-    registry = {"lookup_thing": _kind_tool("lookup"), "web_search": _kind_tool("plain")}
-    assert hf_mod.tool_kind("lookup_thing", registry) == "lookup"
-    assert (
-        hf_mod.tool_kind("web_search", registry) == "plain"
-    )  # a declaration, not the name, decides
-    assert hf_mod.tool_kind("flights", {"flights": _kind_tool(None)}) == "plain"
-
-
-def test_with_the_companion_every_tool_declares_its_kind(companion_on: Any) -> None:
-    """The join: the companion's app tools declare the kind he treats them by."""
-    import ast
-
-    old_names = {
-        "boats": "lookup",
-        "flights": "lookup",
-        "transit": "lookup",
-        "events": "lookup",
-        "why_lit": "lookup",
-        "weather": "lookup",
-        "web_search": "search",
-        "express": "gesture",
-    }
-    declared: dict[str, Any] = {}
-    for path in sorted((companion_on / "app_tools").glob("companion_*.py")):
-        for node in ast.walk(ast.parse(path.read_text())):
-            if isinstance(node, ast.ClassDef):
-                attrs = {
-                    t.id: n.value.value
-                    for n in node.body
-                    if isinstance(n, ast.Assign) and isinstance(n.value, ast.Constant)
-                    for t in n.targets
-                    if isinstance(t, ast.Name)
-                }
-                if "name" in attrs:
-                    declared[attrs["name"]] = attrs.get("kind")
-    for name, kind in old_names.items():
-        assert declared.get(name) == kind, name
-    assert all(
-        hf_mod.tool_kind(n, {n: _kind_tool(k)}) == (k or "plain") for n, k in declared.items()
-    )
 
 
 @pytest.mark.asyncio

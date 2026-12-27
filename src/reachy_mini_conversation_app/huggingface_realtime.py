@@ -4,7 +4,6 @@ import json
 import logging
 import mimetypes
 import random
-import re
 import time
 import uuid
 from collections import deque
@@ -49,6 +48,7 @@ from reachy_mini_conversation_app.conversation_handler import (
     drop_pending_responses,
 )
 from reachy_mini_conversation_app.leaked_markup import LeakedMarkup, leakable_names
+from reachy_mini_conversation_app.missed_call import MissedCallGuard
 from reachy_mini_conversation_app.output_gate import (
     CUT,
     CUT_AND_EXECUTE,
@@ -71,7 +71,6 @@ from reachy_mini_conversation_app.response_requests import (
     is_in_band,
     is_nudge,
     is_out_of_band,
-    nudge_request,
     out_of_band_request,
     response_id,
     response_tag,
@@ -152,31 +151,6 @@ def _build_openai_compatible_client_from_realtime_url(
 # nothing more: before, every glance cost a second upload and a vision pass there,
 # serialised against the household's turn (the cold-open brief).
 
-# Reliable search (the companion, 2026-10-09). At 09:50:26 "Let me check." was spoken
-# as a response of its own and no call followed, twice. The app now speaks the filler
-# itself (an out-of-band audio response, tagged), and a response that promises a lookup
-# without a call gets one nudge per user turn.
-FILLER_LINES = (
-    "Let me check.",
-    "One moment.",
-    "Let me look that up.",
-    "Just a second.",
-)
-FILLER_AFTER_S = 1.0  # a lookup tool still running this long gets a filler
-# A tool says what kind it is with its `kind` attribute (speech/tool.py's Tool).
-
-
-def tool_kind(name: str, registry: dict[str, Any]) -> str:
-    """Return the kind the named tool declares ("plain" when it declares none)."""
-    declared = getattr(registry.get(name), "kind", None)
-    return "plain" if declared is None else str(declared)
-
-
-LOOKUP_PROMISE = re.compile(
-    r"\b(let me (check|look|find out|search)(?! at you)|let me see (what|if|whether)"
-    r"|(looking|look) (it|that|this) up|i'?ll (check|find out|look (it|that|this) up))\b",
-    re.IGNORECASE,
-)
 MISSED_CALL_NOTE = (
     "You said you would look that up but called no tool. Call the tool you meant now "
     "(web_search for facts from the web) with the person's question."
@@ -459,20 +433,17 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # Set by shutdown(), cleared when start_up begins: a close during the client's build
         # opens no session.
         self._closing_on_request = False
-        # Reliable search: this response's transcript and whether it called a tool; this
-        # user turn's guard and filler, each used at most once; the last filler line.
-        self._resp_text = ""
-        self._resp_called = False
-        self._turn_guarded = False
-        self._turn_filled = False
-        self._last_filler: str | None = None
-        self._filler_tasks: set[asyncio.Task[None]] = set()
+        self._missed_calls = MissedCallGuard(
+            self._turn_marks,
+            ask=self.pending_responses.put_nowait,
+            is_connected=self.is_connected,
+            is_call_running=lambda call_id: call_id in self._in_flight_tool_calls,
+            tools=ports.tools,
+            choose_line=random.choice,
+        )
         self._tool_batch_needs_response = False
         # Whether every tool in this batch so far is a gesture whose response already spoke.
         self._tool_batch_only_gestured = True
-        # Whether this response spoke; the recent responses that did, by id (2026-10-23).
-        self._resp_spoke = False
-        self._spoken_responses: deque[str] = deque(maxlen=64)
         # Each frame added to the conversation, handed to the companion for its sight
         # note (Claude Haiku, 2026-10-17): (base64 JPEG, source). Set by the console.
         self.on_sight: Callable[..., None] | None = None
@@ -938,96 +909,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     def _flush_player(self) -> object:
         """Empty the sound waiting to play, and return what the app says of it (`clear_queue`)."""
         return self.clear_queue() if self.clear_queue else None
-
-    # --- reliable search (the companion, 2026-10-09) ------------------------------------
-
-    def _start_user_turn(self) -> None:
-        self._turn_guarded = False
-        self._turn_filled = False
-
-    def _response_started(self) -> None:
-        self._resp_text = ""
-        self._resp_called = False
-        self._resp_spoke = False
-
-    def _response_spoke(self) -> None:
-        self._resp_spoke = True
-
-    def _record_spoken_response(self, event: Any) -> None:
-        """Remember a finished response that was heard, for its tools' follow-up."""
-        done_id = response_id(event)
-        # A cut response was never heard: its tools keep their follow-up.
-        if self._resp_spoke and not self._gate.is_cut and done_id is not None:
-            self._spoken_responses.append(done_id)
-
-    def _spoke_and_only_gestured(self, completed_tool: ToolNotification) -> bool:
-        return (
-            tool_kind(completed_tool.tool_name, core_tools.get_tools()) == "gesture"
-            and completed_tool.error is None
-            and completed_tool.turn_id in self._spoken_responses
-        )
-
-    def _response_transcript(self, text: str) -> None:
-        self._resp_text += " " + (text or "")
-
-    def _response_called_a_tool(self) -> None:
-        self._resp_called = True
-
-    async def _response_finished(self, event: Any) -> bool:
-        """Nudge a response that promised a lookup and called nothing, once per user turn.
-
-        The missed-call guard. True when it nudged.
-        """
-        if response_tag(event) == FILLER_TAG:
-            return False  # the app's own line
-        done_id = response_id(event)
-        if done_id is not None and done_id == self._interrupted_id:
-            return False  # the companion stopped it: nothing more is to be said
-        text = self._resp_text.strip()
-        if self._resp_called or self._turn_guarded or not LOOKUP_PROMISE.search(text):
-            return False
-        self._turn_guarded = True
-        logger.warning("missed tool call: %r", text)
-        if not self.connection:
-            return False
-        # Its own reply; the instructions are built at the send (_response_sender_loop).
-        await self._safe_response_create(**nudge_request())
-        return True
-
-    async def _tool_started(self, tool_name: str, call_id: str) -> None:
-        """Play a filler while a lookup runs.
-
-        At once for a search, after FILLER_AFTER_S for another lookup tool. Never for a
-        tool that is itself the response.
-        """
-        kind = tool_kind(tool_name or "", core_tools.get_tools())
-        if kind == "search":
-            await self._play_filler()
-        elif kind == "lookup":
-            task = asyncio.create_task(self._filler_if_slow(call_id))
-            self._filler_tasks.add(task)  # held until done, so it is not collected early
-            task.add_done_callback(self._filler_tasks.discard)
-
-    async def _filler_if_slow(self, call_id: str) -> None:
-        await asyncio.sleep(FILLER_AFTER_S)
-        if call_id in self._in_flight_tool_calls:
-            await self._play_filler()
-
-    async def _play_filler(self) -> None:
-        """Speak one short line in his voice, once per turn, never over his own audio."""
-        if self._turn_filled or self._turn_marks.has_sounded or not self.connection:
-            return
-        self._turn_filled = True
-        line = random.choice([x for x in FILLER_LINES if x != self._last_filler])
-        self._last_filler = line
-        await self._safe_response_create(
-            **out_of_band_request(
-                tagged(FILLER_TAG),
-                ["audio"],
-                f"Say exactly these words, briefly, and nothing else: {line}",
-                [{"type": "input_text", "text": "(Say the line now.)"}],
-            )
-        )
 
     def _log_tool_latency(self, completed: Any) -> None:
         ms, size = _tool_duration_ms_and_bytes(completed)
@@ -1724,7 +1605,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     async def _handle_tool_result(self, completed_tool: ToolNotification) -> None:
         """Process the result of a tool call."""
         self._log_tool_latency(completed_tool)
-        if tool_kind(completed_tool.tool_name, core_tools.get_tools()) == "search":
+        if self.ports.tools().kind(completed_tool.tool_name) == "search":
             self._turn_marks.search_result_came()
         if completed_tool.error is not None:
             logger.error(
@@ -1876,7 +1757,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 completed_tool.error is not None or tool is None or tool.needs_response
             ):
                 self._tool_batch_needs_response = True
-                if not self._spoke_and_only_gestured(completed_tool):
+                if not self._missed_calls.only_gestured(completed_tool):
                     self._tool_batch_only_gestured = False
 
             # Parallel tool calls in one turn: respond once every result is in, not per tool.
@@ -2118,7 +1999,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         logger.debug("response completed")
 
                     if event.type == "response.output_text.delta":
-                        self._response_spoke()
+                        self._missed_calls.spoke()
                         self._out_text += getattr(event, "delta", "") or ""
                         logger.debug("response text delta")
 
@@ -2139,7 +2020,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         if self._followup_pending and is_in_band(event):
                             self._followup_pending, self._followup_live = False, True
                         self._mark_answers(event)  # before the latency marker below is set
-                        self._response_started()
+                        self._missed_calls.response_created()
                         self._gate.response_created()
                         self._out_text = ""
                         thought = response_tag(event) == THOUGHT_TAG
@@ -2189,8 +2070,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             self._after_reply(usage)
                         self._gate.response_done()
                         # Before the first await: a finished tool waits on this response's done.
-                        self._record_spoken_response(event)
-                        await self._response_finished(event)
+                        self._missed_calls.response_done(
+                            response_id(event), was_cut=self._gate.is_cut
+                        )
+                        done_id = response_id(event)
+                        self._missed_calls.nudge_if_missed(
+                            is_filler=response_tag(event) == FILLER_TAG,
+                            was_interrupted=done_id is not None and done_id == self._interrupted_id,
+                        )
 
                     if event.type == "conversation.item.input_audio_transcription.delta":
                         self._mark_activity("user_transcription_delta")
@@ -2249,7 +2136,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         # new session clears the set.
                         self._tool_batch_needs_response = False
                         self._tool_batch_only_gestured = True
-                        self._start_user_turn()
+                        self._missed_calls.turn_heard()
 
                         await self.output_queue.put(
                             AdditionalOutputs({"role": "user", "content": transcript})
@@ -2266,7 +2153,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     # Handle assistant transcription
                     if event.type == "response.output_audio_transcript.delta":
                         if getattr(event, "delta", ""):
-                            self._response_spoke()
+                            self._missed_calls.spoke()
                         self._gate.add_words(getattr(event, "delta", "") or "")
 
                     if event.type == "response.output_audio_transcript.done":
@@ -2294,7 +2181,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                                 "assistant", said, final=True, artifact="leaked tool call"
                             )
                         self._leaks.act_on(said, is_marked=was_cut or kept != said)
-                        self._response_transcript(event.transcript or "")
+                        self._missed_calls.said(event.transcript or "")
 
                     # Handle audio delta
                     if event.type == "response.output_audio.delta" and self._dropping_cancelled:
@@ -2307,7 +2194,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         )
                         self._mark_activity("assistant_audio_delta")
                         self._note_first_audio(getattr(event, "response_id", None))
-                        self._response_spoke()
+                        self._missed_calls.spoke()
                         self._turn_marks.sound_came()
                         self._gate.take_sound((self.SAMPLE_RATE, decoded_pcm))
                     # ---- tool-calling plumbing ----
@@ -2337,12 +2224,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                         self._in_flight_tool_calls.add(call_id)
                         self._owe_output(call_id)
-                        self._response_called_a_tool()
-                        # The tool-call-log brief: who asked -- the missed-call guard's
-                        # nudge, still in force for the rest of this user turn, or an
-                        # ordinary turn. is_idle_tool_call (never True here) covers the
-                        # third case, the model unprompted via the idle policy.
-                        source = "missed_call_guard" if self._turn_guarded else "turn"
+                        self._missed_calls.called_tool()
                         background_tool = await self.tool_manager.start_tool(
                             call_id=call_id,
                             tool_call_routine=ToolCallRoutine(
@@ -2351,7 +2233,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                                 deps=self.deps,
                             ),
                             is_idle_tool_call=False,
-                            source=source,
+                            source=self._missed_calls.call_source,
                             turn_id=getattr(event, "response_id", None),
                         )
 
@@ -2369,7 +2251,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             background_tool.tool_id,
                             call_id,
                         )
-                        await self._tool_started(tool_name, call_id)
+                        self._missed_calls.tool_started(tool_name, call_id)
 
                     if event.type == "error":
                         await self._on_error(event)
