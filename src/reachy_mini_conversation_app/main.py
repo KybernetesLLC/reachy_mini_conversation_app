@@ -15,7 +15,7 @@ from fastapi import FastAPI
 from reachy_companion.speech.speech_ports import SpeechPorts
 from reachy_mini import ReachyMini, ReachyMiniApp
 
-from reachy_mini_conversation_app import app_lifecycle, startup
+from reachy_mini_conversation_app import startup
 from reachy_mini_conversation_app.tools import camera as camera_tool
 from reachy_mini_conversation_app.tools import core_tools
 from reachy_mini_conversation_app.utils import (
@@ -176,7 +176,7 @@ def run(
         stream_manager._init_settings_ui_if_needed()
 
     try:
-        app_lifecycle.initialize_tools_with_default_fallback(instance_path, logger)
+        core_tools.initialize_tools(instance_path)
     except Exception as e:
         logger.error("Failed to initialize tools: %s", e)
         sys.exit(1)

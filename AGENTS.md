@@ -100,14 +100,13 @@ src/reachy_mini_conversation_app/
   profile_store.py        # profile loading
   tools/                  # LLM-callable tools (one file per tool)
   audio/, memory/, sounds/
-profiles/                 # bundled personalities (one dir per profile)
 tests/                    # pytest suite, mirrors the src layout
 ```
 
 Architecture overview: [`README.md`](README.md#architecture).
 
 - **Adding a tool:** subclass `Tool` from `tools/core_tools.py` in its own file under `tools/`. Define `name`, `description`, `parameters_schema`, and an async `__call__(self, deps: ToolDependencies, **kwargs)` returning a `dict`. Return `{"error": ...}` on failure instead of raising into the loop. Copy an existing tool such as `tools/move_head.py`.
-- **Adding a personality:** add a directory under `profiles/`, following an existing one (e.g. `profiles/default/`).
+- **His profile:** the profiles are in the companion's `profiles/`; the app has none of its own.
 
 ## Commands
 

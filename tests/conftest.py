@@ -56,13 +56,6 @@ def _put_companion_on_the_import_path() -> None:
 _put_companion_on_the_import_path()
 
 
-def _forget_companion() -> None:
-    for name in [
-        m for m in sys.modules if m == "reachy_companion" or m.startswith("reachy_companion.")
-    ]:
-        del sys.modules[name]
-
-
 @pytest.fixture
 def companion_on(monkeypatch: pytest.MonkeyPatch):
     """Point the app at the companion checkout the way the deploy does (its app tools folder)."""
@@ -77,6 +70,4 @@ def companion_on(monkeypatch: pytest.MonkeyPatch):
     monkeypatch.setattr(sys, "dont_write_bytecode", True)
     monkeypatch.setattr(companion, "_found", {})
     monkeypatch.setenv(companion.TOOLS_ENV, str(checkout / "app_tools"))
-    _forget_companion()
     yield checkout
-    _forget_companion()
