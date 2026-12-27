@@ -26,12 +26,30 @@ from openai.types.realtime import (
     RealtimeToolsConfigParam,
 )
 from openai.types.realtime.realtime_audio_input_turn_detection_param import ServerVad
+from reachy_companion.base.told_part import CHARS_PER_TOKEN
+from reachy_companion.speech.leaked_markup import LeakedMarkup, leakable_names
+from reachy_companion.speech.missed_call import MissedCallGuard
+from reachy_companion.speech.reply_gate import ReplyGate
+from reachy_companion.speech.reply_queue import ReplyQueue
+from reachy_companion.speech.response_requests import (
+    ANNOUNCEMENT,
+    FILLER_TAG,
+    NUDGE_TAG,
+    THOUGHT_TAG,
+    is_in_band,
+    out_of_band_request,
+    response_id,
+    response_tag,
+    tagged,
+)
+from reachy_companion.speech.response_tracker import ResponseTracker
 from reachy_companion.speech.speech_ports import SpeechPorts
 from reachy_companion.speech.tool_calls import FACT_KEYS
+from reachy_companion.speech.turn_marks import TurnMarks
 from typing_extensions import TypedDict
 from websockets.exceptions import ConnectionClosedError
 
-from reachy_mini_conversation_app import companion, instructions_writer, talk_prune, wire_log
+from reachy_mini_conversation_app import instructions_writer, talk_prune, wire_log
 from reachy_mini_conversation_app.config import (
     HF_LOCAL_CONNECTION_MODE,
     config,
@@ -45,8 +63,6 @@ from reachy_mini_conversation_app.conversation_handler import (
     ConversationHandler,
     HandlerOutput,
 )
-from reachy_mini_conversation_app.leaked_markup import LeakedMarkup, leakable_names
-from reachy_mini_conversation_app.missed_call import MissedCallGuard
 from reachy_mini_conversation_app.output_gate import (
     CUT,
     CUT_AND_EXECUTE,
@@ -60,20 +76,6 @@ from reachy_mini_conversation_app.prompts import (
     get_thought_instructions,
     read_session_block,
 )
-from reachy_mini_conversation_app.reply_gate import ReplyGate
-from reachy_mini_conversation_app.reply_queue import ReplyQueue
-from reachy_mini_conversation_app.response_requests import (
-    ANNOUNCEMENT,
-    FILLER_TAG,
-    NUDGE_TAG,
-    THOUGHT_TAG,
-    is_in_band,
-    out_of_band_request,
-    response_id,
-    response_tag,
-    tagged,
-)
-from reachy_mini_conversation_app.response_tracker import ResponseTracker
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16, wait_for_item
 from reachy_mini_conversation_app.tools import core_tools
 from reachy_mini_conversation_app.tools.background_tool_manager import (
@@ -87,7 +89,6 @@ from reachy_mini_conversation_app.tools.core_tools import (
     get_tool_specs,
 )
 from reachy_mini_conversation_app.tools.tool_constants import ToolState
-from reachy_mini_conversation_app.turn_marks import TurnMarks
 from reachy_mini_conversation_app.utils import b64_size
 
 if TYPE_CHECKING:
@@ -207,16 +208,15 @@ class _Thought(NamedTuple):
 
 def session_size(session: Any) -> str:
     """What a session.update sends, sized: instructions and tool definitions, with a rough
-    token count (the companion's context_size.CHARS_PER_TOKEN, 4 characters a token). The owner,
+    token count (CHARS_PER_TOKEN characters a token). The owner,
     2026-10-20: leaks grew with the context.
     """
     instructions = str(session.get("instructions") or "")
     tools = list(session.get("tools") or [])
     tools_chars = len(json.dumps(tools, default=str))
-    chars_per_token = companion.value("talk.context_size", "CHARS_PER_TOKEN", 4)
     return (
         f"instructions {len(instructions)} chars, {len(tools)} tools {tools_chars} chars, "
-        f"~{(len(instructions) + tools_chars) // chars_per_token} tokens"
+        f"~{(len(instructions) + tools_chars) // CHARS_PER_TOKEN} tokens"
     )
 
 

@@ -12,22 +12,21 @@ from unittest.mock import AsyncMock, MagicMock
 import numpy as np
 import pytest
 from reachy_companion.base.told_part import Part
-from reachy_companion.speech import told_parts, told_text
-from reachy_companion.speech.tool_registry import ToolRegistry
-from websockets.exceptions import ConnectionClosedError
-
-import reachy_mini_conversation_app.huggingface_realtime as hf_mod
-import reachy_mini_conversation_app.prompts as prompts_mod
-from reachy_mini_conversation_app import reply_gate, reply_queue, response_tracker
-from reachy_mini_conversation_app.config import config, get_default_voice
-from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
-from reachy_mini_conversation_app.instructions_writer import is_tail_item
-from reachy_mini_conversation_app.response_requests import (
+from reachy_companion.speech import reply_gate, reply_queue, response_tracker, told_parts, told_text
+from reachy_companion.speech.response_requests import (
     NUDGE_TAG,
     is_nudge,
     nudge_request,
     tagged,
 )
+from reachy_companion.speech.tool_registry import ToolRegistry
+from websockets.exceptions import ConnectionClosedError
+
+import reachy_mini_conversation_app.huggingface_realtime as hf_mod
+import reachy_mini_conversation_app.prompts as prompts_mod
+from reachy_mini_conversation_app.config import config, get_default_voice
+from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
+from reachy_mini_conversation_app.instructions_writer import is_tail_item
 from reachy_mini_conversation_app.streaming import AdditionalOutputs
 from reachy_mini_conversation_app.tools.background_tool_manager import ToolNotification
 from reachy_mini_conversation_app.tools.core_tools import Tool, ToolDependencies
