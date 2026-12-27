@@ -1,26 +1,52 @@
-"""The companion's read functions, with the companion importable and not (companion ticket 33)."""
+"""The companion's read functions, which the app imports from the companion's checkout."""
 
 from __future__ import annotations
+import os
+import sys
 import json
 import logging
 import sqlite3
-import datetime
+import subprocess
+from pathlib import Path
 
-import numpy as np
 import pytest
 
 from reachy_mini_conversation_app import wire_log, companion
-from reachy_mini_conversation_app.tools import camera as camera_mod
-
 
 # --- the helper ----------------------------------------------------------------------------
 
+APP_SOURCE = Path(__file__).resolve().parent.parent / "src"
+COMPANION_SOURCE_ON_PATH = (
+    "import sys, reachy_mini_conversation_app, reachy_mini_conversation_app.companion as c;"
+    "print(str(c.src_dir()) in sys.path)"
+)
 
-def test_without_the_companion_each_read_is_the_apps_own_and_logged_once(companion_off, caplog) -> None:
-    caplog.set_level(logging.WARNING, logger=companion.__name__)
-    assert companion.function("base.data_paths", "deployed_commit") is None
-    assert companion.function("base.data_paths", "deployed_commit") is None
-    assert len([r for r in caplog.records if "base.data_paths.deployed_commit" in r.getMessage()]) == 1
+
+def _import_the_app(tmp_path, tools_folder: str | None) -> subprocess.CompletedProcess[str]:
+    """Import the app's package in a fresh interpreter, with a tools folder named or none."""
+    env = {k: v for k, v in os.environ.items() if k != "REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY"}
+    env["PYTHONPATH"] = str(APP_SOURCE)
+    if tools_folder is not None:
+        env["REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY"] = tools_folder
+    return subprocess.run(
+        [sys.executable, "-c", COMPANION_SOURCE_ON_PATH],
+        cwd=tmp_path,
+        env=env,
+        capture_output=True,
+        text=True,
+    )
+
+
+def test_importing_the_app_puts_the_companions_src_on_the_import_path(tmp_path) -> None:
+    """Import the app's package, and find the companion's src on the path."""
+    done = _import_the_app(tmp_path, str(tmp_path / "checkout" / "app_tools"))
+    assert done.returncode == 0 and done.stdout.strip() == "True", done.stderr
+
+
+def test_the_app_does_not_start_without_a_companion(tmp_path) -> None:
+    """Fail to import the app's package when no tools folder, and so no companion, is named."""
+    done = _import_the_app(tmp_path, None)
+    assert done.returncode != 0 and "names no companion" in done.stderr
 
 
 def test_the_companion_is_found_beside_its_app_tools(companion_on) -> None:
@@ -39,12 +65,12 @@ def test_an_older_companion_without_the_function_falls_back(companion_on, caplog
 
 
 def test_the_deployed_commit_is_the_companions(companion_on) -> None:
-    assert wire_log._companion_commit() == companion.function("base.data_paths", "deployed_commit")()
+    assert (
+        wire_log._companion_commit() == companion.function("base.data_paths", "deployed_commit")()
+    )
 
 
-@pytest.mark.parametrize("on", [False, True])
-def test_a_new_wire_log_is_incrementally_vacuumed(tmp_path, request, on) -> None:
-    request.getfixturevalue("companion_on" if on else "companion_off")
+def test_a_new_wire_log_is_incrementally_vacuumed(tmp_path, companion_on) -> None:
     log = wire_log.WireLog(tmp_path / "w" / "wire.db", retention=90)
     log.open_session()
     log.flush()
@@ -80,7 +106,9 @@ def _kept_days(monkeypatch, tmp_path, days) -> None:
 
 
 @pytest.mark.parametrize("raw", ["x", 0, 4000])
-def test_a_retention_the_supervisor_refuses_keeps_the_log_off(tmp_path, monkeypatch, companion_on, raw, caplog) -> None:
+def test_a_retention_the_supervisor_refuses_keeps_the_log_off(
+    tmp_path, monkeypatch, companion_on, raw, caplog
+) -> None:
     monkeypatch.setattr(wire_log, "_LOG", None)
     monkeypatch.setenv(wire_log.ENV, str(tmp_path / "wire.db"))
     _kept_days(monkeypatch, tmp_path, raw)
@@ -89,11 +117,6 @@ def test_a_retention_the_supervisor_refuses_keeps_the_log_off(tmp_path, monkeypa
     assert "wire log: off" in caplog.text and not (tmp_path / "wire.db").exists()
     _kept_days(monkeypatch, tmp_path, 30)
     assert wire_log.retention_days() == 30
-
-
-def test_without_the_companion_a_bad_retention_is_still_ninety(monkeypatch, companion_off) -> None:
-    monkeypatch.setenv(wire_log.RETENTION_ENV, "x")
-    assert wire_log.retention_days() == 90
 
 
 # --- the camera: a grab request to the companion (its unit 62b) -----------------------------
@@ -113,12 +136,9 @@ async def test_the_grab_is_the_companions_request(tmp_path, companion_on) -> Non
     [(kind, status, detail)] = con.execute("SELECT kind, status, detail FROM requests").fetchall()
     con.close()
     assert (kind, status) == ("grab", "canceled")
-    assert json.loads(detail)["closer"] == "held" and json.loads(detail)["question"] == "what is it?"
-
-
-def test_without_the_companion_the_tool_has_no_camera(companion_off) -> None:
-    """Find no request writer and cancel nothing without the companion."""
-    assert companion.function("body.grab_request", "ask") is None and camera_mod.cancel_grabs("x") == 0
+    assert (
+        json.loads(detail)["closer"] == "held" and json.loads(detail)["question"] == "what is it?"
+    )
 
 
 # --- shared constants and helpers (companion ticket 38) --------------------------------------
@@ -133,15 +153,33 @@ def test_the_fallback_literals_equal_the_companions_constants(companion_on) -> N
     """The fork keeps its own figure for each constant it reads; a pin that the two agree today."""
     from reachy_mini_conversation_app import moves, console
 
-    assert companion.value("perception.facing", "TURN_LEFT_DEFAULT_DEG", None) == moves.TURN_LEFT_DEFAULT_DEG == 106.0
-    assert companion.value("perception.facing", "TURN_RIGHT_DEFAULT_DEG", None) == moves.TURN_RIGHT_DEFAULT_DEG == 115.0
-    assert tuple(companion.value("perception.facing", "TURN_RANGE_DEG", None)) == moves.TURN_RANGE_DEG == (10.0, 160.0)
+    assert (
+        companion.value("perception.facing", "TURN_LEFT_DEFAULT_DEG", None)
+        == moves.TURN_LEFT_DEFAULT_DEG
+        == 106.0
+    )
+    assert (
+        companion.value("perception.facing", "TURN_RIGHT_DEFAULT_DEG", None)
+        == moves.TURN_RIGHT_DEFAULT_DEG
+        == 115.0
+    )
+    assert (
+        tuple(companion.value("perception.facing", "TURN_RANGE_DEG", None))
+        == moves.TURN_RANGE_DEG
+        == (10.0, 160.0)
+    )
     assert companion.value("perception.facing", "TURN_SPEED", None) == moves.TURN_SPEED
-    assert tuple(companion.value("mood.idle", "BREATHING_SCALE_RANGE", None)) == console.BREATHING_SCALE_RANGE
+    assert (
+        tuple(companion.value("mood.idle", "BREATHING_SCALE_RANGE", None))
+        == console.BREATHING_SCALE_RANGE
+    )
     assert companion.value("mood.idle", "BREATHING_PITCH_MAX", None) == console.BREATHING_PITCH_MAX
     from reachy_companion.mood import mood_expression as me  # re-exports the names it had
 
-    assert me.SCALE_RANGE == console.BREATHING_SCALE_RANGE and me.PITCH_MAX_RADIANS == console.BREATHING_PITCH_MAX
+    assert (
+        me.SCALE_RANGE == console.BREATHING_SCALE_RANGE
+        and me.PITCH_MAX_RADIANS == console.BREATHING_PITCH_MAX
+    )
 
 
 def test_the_chars_per_token_is_the_companions(companion_on) -> None:
@@ -160,21 +198,27 @@ def test_the_model_image_is_sized_as_the_companions_glance(companion_on) -> None
     glance_size = companion.function("presence.glance_images", "glance_size")
     long_side = model_image.MODEL_IMAGE.long_side
     assert long_side == companion.value("presence.glance_images", "GLANCE_LONG_SIDE", None)
-    for width, height in [(1920, 1080), (1080, 1920), (1056, 1056), (640, 480), (3, 1), (4000, 3001), (1057, 33)]:
+    for width, height in [
+        (1920, 1080),
+        (1080, 1920),
+        (1056, 1056),
+        (640, 480),
+        (3, 1),
+        (4000, 3001),
+        (1057, 33),
+    ]:
         assert model_image._target_size(width, height, long_side) == glance_size(width, height)
 
 
-def test_an_atomic_write_leaves_no_temp_file_and_falls_back_without_the_companion(tmp_path, request) -> None:
+def test_an_atomic_write_leaves_no_temp_file(tmp_path, companion_on) -> None:
+    """Replace a file whole, and leave no temporary file beside it."""
     from reachy_mini_conversation_app.utils import write_text_atomic
 
-    for on in (True, False):
-        request.getfixturevalue("companion_on" if on else "companion_off")
-        target = tmp_path / ("on" if on else "off") / "settings.json"
-        target.parent.mkdir()
-        write_text_atomic(target, "oneé\n")
-        write_text_atomic(target, "twoé\n")
-        assert target.read_text(encoding="utf-8") == "twoé\n"
-        assert [p.name for p in target.parent.iterdir()] == ["settings.json"]
+    target = tmp_path / "settings.json"
+    write_text_atomic(target, "oneé\n")
+    write_text_atomic(target, "twoé\n")
+    assert target.read_text(encoding="utf-8") == "twoé\n"
+    assert [p.name for p in target.parent.iterdir()] == ["settings.json"]
 
 
 def test_every_name_the_app_reads_from_the_companion_resolves(companion_on) -> None:
@@ -186,7 +230,9 @@ def test_every_name_the_app_reads_from_the_companion_resolves(companion_on) -> N
     reads = {
         (module, name)
         for path in source.rglob("*.py")
-        for module, name in re.findall(r'companion\.(?:function|value)\(\s*"([\w.]+)",\s*(?:"(\w+)"|name\b)', path.read_text())
+        for module, name in re.findall(
+            r'companion\.(?:function|value)\(\s*"([\w.]+)",\s*(?:"(\w+)"|name\b)', path.read_text()
+        )
         if name
     }
     assert len(reads) >= 15
