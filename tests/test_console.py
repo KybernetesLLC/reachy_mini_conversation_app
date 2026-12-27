@@ -203,13 +203,11 @@ def test_status_payload_distinguishes_closed_on_purpose_from_broken() -> None:
     payload = stream._backend_connection_status()
     assert payload["session_wanted"] is False
     assert payload["backend_connected"] is False
-    assert payload["backend_connection_state"] == "session_closed"
 
     stream._session_wanted.set()
-    stream._backend_connection_state = "disconnected"
     payload = stream._backend_connection_status()
     assert payload["session_wanted"] is True
-    assert payload["backend_connection_state"] == "disconnected"
+    assert payload["backend_connected"] is False
 
 
 def test_conversation_session_opens_closes_and_reads_back() -> None:
@@ -261,7 +259,6 @@ def test_status_over_rpc_carries_session_wanted() -> None:
     _rpc_call(app, "conversation.session", {"open": False})
     status = _rpc_call(app, "conversation.status")["result"]
     assert status["session_wanted"] is False
-    assert status["backend_connection_state"] == "session_closed"
 
 
 def test_capture_verb_stops_and_starts_both_pipelines() -> None:
@@ -402,26 +399,6 @@ def test_pose_release_over_rpc_is_a_no_op_when_nothing_is_held() -> None:
     assert resp["result"] == {"holding": False}
     _drive_manager(manager)
     assert manager.state.current_move is breathing_move
-
-
-def test_pose_read_only_reports_without_changing_anything() -> None:
-    """An empty-params read reports current state and queues no command."""
-    _stream, manager, app = _pose_stream()
-
-    resp = _rpc_call(app, "conversation.pose", {})
-    assert resp["result"] == {"holding": False, "listening": False, "breathing": False}
-    assert manager._command_queue.empty()
-
-    _rpc_call(app, "conversation.pose", {"antennas": [0.1, -0.1], "duration": 0.5})
-    _drive_manager(manager)
-    assert manager.is_holding() is True
-
-    resp = _rpc_call(app, "conversation.pose", {})
-    assert resp["result"] == {"holding": True, "listening": False, "breathing": False}
-    assert manager._command_queue.empty()
-    assert manager.is_holding() is True
-    manager._is_listening = True  # the companion, 2026-10-19: readable without a debugger
-    assert _rpc_call(app, "conversation.pose", {})["result"]["listening"] is True
 
 
 @pytest.mark.parametrize(
@@ -693,34 +670,11 @@ def test_rest_api_is_removed_in_favor_of_rpc() -> None:
     assert "backend_connected" in _rpc_call(app, "conversation.status")["result"]
 
 
-def test_status_reports_backend_connection_failure(
+def test_backend_startup_failure_does_not_stop_localstream(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    """Settings API should expose backend connection failures without hiding controls."""
-    monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "local")
-    monkeypatch.setattr(config, "HF_REALTIME_SESSION_URL", None)
-    monkeypatch.setattr(config, "HF_REALTIME_WS_URL", "ws://127.0.0.1:8765/v1/realtime")
-
-    app = FastAPI()
-    handler = MagicMock()
-    handler.connection = None
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(handler, robot, settings_app=app, instance_path=str(tmp_path))
-    stream._set_backend_connection_state("disconnected", RuntimeError("connect failed"))
-    stream._init_settings_ui_if_needed()
-
-    data = _rpc_call(app, "conversation.status")["result"]
-    assert data["backend_connected"] is False
-    assert data["backend_connection_state"] == "disconnected"
-    assert data["backend_error"] == "RuntimeError: connect failed"
-
-
-def test_backend_startup_failure_is_recorded_without_raising(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Backend startup failures should become status state instead of killing LocalStream."""
+    """A backend startup failure is retried, not raised out of LocalStream."""
     monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "local")
     monkeypatch.setattr(config, "HF_REALTIME_SESSION_URL", None)
     monkeypatch.setattr(config, "HF_REALTIME_WS_URL", "ws://127.0.0.1:8765/v1/realtime")
@@ -756,8 +710,6 @@ def test_backend_startup_failure_is_recorded_without_raising(
     handler.start_up.assert_awaited_once()
     data = _rpc_call(app, "conversation.status")["result"]
     assert data["backend_connected"] is False
-    assert data["backend_connection_state"] == "disconnected"
-    assert data["backend_error"] == "RuntimeError: local server unavailable"
 
 
 def test_media_warmup_overlaps_audio_startup_config(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1898,8 +1850,12 @@ def test_an_unknown_cue_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
     assert len(manager.move_queue) == 0
 
 
+_EARLIER_DANCE_WAITERS: set[threading.Thread] = set()  # waiting threads of earlier tests' dances
+
+
 def _dance_stream() -> tuple[LocalStream, MovementManager, FastAPI]:
     """_pose_stream with a robot whose wobbling calls are recorded."""
+    _EARLIER_DANCE_WAITERS.update(thread for thread in threading.enumerate() if thread.name == "dance-wobble")
     stream, manager, app = _pose_stream()
     stream._robot.enable_wobbling = MagicMock()
     stream._robot.disable_wobbling = MagicMock()
@@ -1917,11 +1873,19 @@ _DANCE = {
 }
 
 
+def _dance_waiters() -> list[threading.Thread]:
+    """Return the threads waiting for the last move of a dance this test queued."""
+    return [
+        thread
+        for thread in threading.enumerate()
+        if thread.name == "dance-wobble" and thread not in _EARLIER_DANCE_WAITERS
+    ]
+
+
 def _wait_waiter(stream: LocalStream) -> None:
-    waiter = stream._dance_waiter
-    assert waiter is not None
-    waiter.join(timeout=2.0)
-    assert not waiter.is_alive()
+    for waiter in _dance_waiters():
+        waiter.join(timeout=2.0)
+        assert not waiter.is_alive()
 
 
 def test_a_dance_over_rpc_queues_its_moves_at_its_tempo() -> None:
@@ -2093,13 +2057,13 @@ def test_an_earlier_dance_never_brings_wobbling_back_during_a_later_one() -> Non
     """Only the latest dance's end turns wobbling back on."""
     stream, manager, app = _dance_stream()
     _rpc_call(app, "conversation.dance", _DANCE)
-    first = stream._dance_waiter
+    first = _dance_waiters()
     _drive_manager(manager)
     _rpc_call(app, "conversation.pose", {"antennas": [0.0, 0.0], "duration": 0.5})  # ends it
     _rpc_call(app, "conversation.dance", _DANCE)
     _drive_manager(manager)
-    assert first is not None
-    first.join(timeout=2.0)
+    for waiter in first:
+        waiter.join(timeout=2.0)
 
     stream._robot.enable_wobbling.assert_not_called()
 

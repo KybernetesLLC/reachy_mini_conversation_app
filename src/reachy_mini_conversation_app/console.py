@@ -22,7 +22,6 @@ from reachy_mini import ReachyMini
 from reachy_mini.utils import create_head_pose
 from reachy_mini.io.jsonrpc import JsonRpcError
 from reachy_mini.apps.jsonrpc_server import JsonRpcServer
-from reachy_mini.media.media_manager import MediaBackend
 from reachy_mini_conversation_app import parts as parts_record
 from reachy_mini_conversation_app import startup, companion, playback_health
 from reachy_mini_conversation_app.moves import BODY_YAW_LOW, BODY_YAW_HIGH
@@ -44,13 +43,8 @@ gi.require_version("Gst", "1.0")
 from gi.repository import Gst  # noqa: E402
 
 
-try:
-    # FastAPI is provided by the Reachy Mini Apps runtime
-    from fastapi import FastAPI
-    from pydantic import BaseModel
-except Exception:  # pragma: no cover - only loaded when settings_app is used
-    FastAPI = object  # type: ignore
-    BaseModel = object  # type: ignore
+from fastapi import FastAPI
+
 
 logger = logging.getLogger(__name__)
 
@@ -106,12 +100,6 @@ def _held_body_yaw(value: object) -> float:
         raise _bad_body_yaw()
     return yaw
 
-
-LOCAL_PLAYER_BACKEND = (
-    getattr(MediaBackend, "LOCAL", None)
-    or getattr(MediaBackend, "GSTREAMER", None)
-    or getattr(MediaBackend, "DEFAULT", None)
-)
 
 BACKEND_RETRY_DELAY_SECONDS = 5.0
 # At most this many seconds of recent mic frames are kept while no realtime
@@ -310,10 +298,8 @@ class LocalStream:
         self._send_stall_told = False
         self._now: Callable[[], float] = time.monotonic
         self._background: set[asyncio.Future[Any]] = set()
-        # conversation.dance: each dance's number, so only the latest brings wobbling back,
-        # and the thread waiting for its last move (tests join it).
+        # conversation.dance: each dance's number, so only the latest brings wobbling back.
         self._dance_number = 0
-        self._dance_waiter: threading.Thread | None = None
         # The unheard-reply trigger: replies pushed, judged against the speaker's monitor.
         self._replies = playback_health.ReplyTracker()
         self._speaker_sink_cache: dict[str, Any] = {}
@@ -350,8 +336,6 @@ class LocalStream:
         self._mic_muted = (
             False  # mic starts live; the UI toggles it via the settings API
         )
-        self._backend_connection_state = "not_started"
-        self._backend_error: str | None = None
         self._backend_retry_delay = BACKEND_RETRY_DELAY_SECONDS
         # JSON-RPC control surface (mounted at /rpc in _init_settings_ui_if_needed).
         # Notifications (conversation.turn/phase/transcript/activity) are pushed
@@ -541,13 +525,6 @@ class LocalStream:
                 self._last_turn_state = state
                 self._rpc.broadcast_threadsafe("conversation.turn", {"state": state})
 
-    def _emit_phase(self, phase: str, reason: Optional[str] = None) -> None:
-        """Push a conversation.phase notification to JSON-RPC clients."""
-        if self._rpc is not None:
-            self._rpc.broadcast_threadsafe(
-                "conversation.phase", {"phase": phase, "reason": reason}
-            )
-
     def _backend_connected(self) -> bool:
         """Return whether the active handler currently has a realtime connection."""
         try:
@@ -617,7 +594,6 @@ class LocalStream:
             name="dance-wobble",
             daemon=True,
         )
-        self._dance_waiter = waiter
         waiter.start()
         logger.info("Dance: %d moves at %.1f bpm over %.1fs", len(moves), bpm, seconds)
         return {"queued": len(moves), "seconds": seconds}
@@ -671,7 +647,6 @@ class LocalStream:
         """Park the startup loop while the realtime session is closed on request."""
         if self._session_wanted.is_set():
             return
-        self._set_backend_connection_state("session_closed")
         self._session_parked.set()
         logger.info(
             "Realtime session closed on request; waiting for conversation.session."
@@ -944,41 +919,11 @@ class LocalStream:
             if dropped:
                 logger.info("Dropped %d queued response(s) on session close.", dropped)
 
-    @staticmethod
-    def _format_backend_error(error: BaseException | str) -> str:
-        """Return a compact user-facing backend error string."""
-        if isinstance(error, str):
-            return error
-        message = str(error).strip()
-        if message:
-            return f"{type(error).__name__}: {message}"
-        return type(error).__name__
-
-    def _set_backend_connection_state(
-        self, state: str, error: BaseException | str | None = None
-    ) -> None:
-        """Update backend connection status exposed through the settings UI."""
-        self._backend_connection_state = state
-        if error is not None:
-            self._backend_error = self._format_backend_error(error)
-        elif state != "disconnected":
-            self._backend_error = None
-
     def _backend_connection_status(self) -> dict[str, object]:
-        """Return the backend connection state exposed in the settings API."""
-        connected = self._backend_connected()
-        wanted = self._session_wanted.is_set()
-        if connected:
-            state = "connected"
-        elif not wanted:
-            state = "session_closed"
-        else:
-            state = self._backend_connection_state
+        """Return whether the backend is connected and whether a session is wanted."""
         return {
-            "backend_connected": connected,
-            "backend_connection_state": state,
-            "backend_error": None if connected else self._backend_error,
-            "session_wanted": wanted,
+            "backend_connected": self._backend_connected(),
+            "session_wanted": self._session_wanted.is_set(),
         }
 
     def _start_media_if_wanted(self) -> None:
@@ -1399,7 +1344,7 @@ class LocalStream:
 
         @rpc.method("conversation.pose")  # type: ignore[untyped-decorator]
         def _rpc_pose(params: dict[str, object]) -> dict[str, object]:
-            """Hold the body in a target pose until released, or report the current state.
+            """Hold the body in a target pose until released.
 
             Holding queues an infinite move as the movement manager's current
             move, which blocks its own idle breathing: moves.py's
@@ -1429,16 +1374,6 @@ class LocalStream:
                 manager.release_hold()
                 manager.turn_idle_body(turn_yaw, turn_seconds)
                 return {"holding": False, "body_yaw": turn_yaw}
-
-            if not params:
-                # The companion (2026-10-19): what holds breathing off, readable without a
-                # debugger (listening stuck on stopped every idle body turn for 20 min).
-                status = manager.get_status()
-                return {
-                    "holding": manager.is_holding(),
-                    "listening": bool(status["is_listening"]),
-                    "breathing": bool(status["breathing_active"]),
-                }
 
             antennas_raw = params.get("antennas")
             if not isinstance(antennas_raw, (list, tuple)) or len(antennas_raw) != 2:
@@ -1727,20 +1662,15 @@ class LocalStream:
             if self._stop_event.is_set():
                 return
             if not has_hf_realtime_target():
-                self._set_backend_connection_state(
-                    "waiting_for_config", f"{HF_REALTIME_WS_URL_ENV} is not configured."
-                )
                 await self._sleep_until_gate_changes(0.5)
                 continue
 
-            self._set_backend_connection_state("connecting")
             preroll_watch = asyncio.ensure_future(self._settle_preroll_on_connect())
             try:
                 await self.handler.start_up()
             except asyncio.CancelledError:
                 raise
             except Exception as e:
-                self._set_backend_connection_state("disconnected", e)
                 logger.warning(
                     "Backend failed to start: %s. retrying in %.1f seconds.",
                     e,
@@ -1750,7 +1680,6 @@ class LocalStream:
             else:
                 if self._stop_event.is_set():
                     return
-                self._set_backend_connection_state("disconnected")
                 logger.info(
                     "Backend session ended. retrying in %.1f seconds.",
                     self._backend_retry_delay,
@@ -1797,9 +1726,6 @@ class LocalStream:
         self._init_settings_ui_if_needed()
 
         if not has_hf_realtime_target():
-            self._set_backend_connection_state(
-                "waiting_for_config", f"{HF_REALTIME_WS_URL_ENV} is not configured."
-            )
             logger.error(
                 "%s not found. Set it in the app .env before starting the Hugging Face backend.",
                 HF_REALTIME_WS_URL_ENV,
