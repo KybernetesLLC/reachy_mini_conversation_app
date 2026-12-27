@@ -28,7 +28,6 @@ async def test_move_head_queues_goto_move() -> None:
     assert result == {"status": "looking left"}
     queued_move = deps.movement_manager.queue_watched_move.call_args.args[0]
     assert isinstance(queued_move, GotoQueueMove)
-    deps.movement_manager.set_moving_state.assert_called_once_with(deps.motion_duration_s)
 
 
 @pytest.mark.asyncio

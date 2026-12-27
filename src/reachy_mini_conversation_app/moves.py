@@ -29,7 +29,7 @@ import time
 import logging
 import threading
 from queue import Empty, Queue
-from typing import Any, Dict, Tuple
+from typing import Any, Tuple
 from collections import deque
 from dataclasses import dataclass
 
@@ -47,7 +47,7 @@ from reachy_mini.utils.interpolation import (
     linear_pose_interpolation,
 )
 from reachy_mini_conversation_app import companion
-from reachy_mini_conversation_app.utils import env_number, finite_number
+from reachy_mini_conversation_app.utils import finite_number
 
 
 logger = logging.getLogger(__name__)
@@ -230,9 +230,9 @@ class BreathingMove(Move):  # type: ignore
         # Breathing parameters
         # The owner, 2026-09-30: a calmer idle, so the motor loop's brief stalls
         # (one per presence check) do not show as a stutter in a wide, fast sway.
-        self.breathing_z_amplitude = env_number("REACHY_BREATHING_Z_MM", 3.0) / 1000.0
-        self.antenna_sway_amplitude = np.deg2rad(env_number("REACHY_BREATHING_ANTENNA_DEG", 5.0))
-        self.antenna_frequency = env_number("REACHY_BREATHING_ANTENNA_HZ", 0.25)
+        self.breathing_z_amplitude = 3.0 / 1000.0
+        self.antenna_sway_amplitude = np.deg2rad(5.0)
+        self.antenna_frequency = 0.25
         self.breathing_frequency = 0.1  # Hz (6 breaths per minute)
 
         # The companion's mood (task 8.2): read each cycle (the movement
@@ -496,25 +496,6 @@ class MovementState:
         self.last_activity_time = time.monotonic()
 
 
-@dataclass
-class LoopFrequencyStats:
-    """Track rolling loop frequency statistics."""
-
-    mean: float = 0.0
-    m2: float = 0.0
-    min_freq: float = float("inf")
-    count: int = 0
-    last_freq: float = 0.0
-    potential_freq: float = 0.0
-
-    def reset(self) -> None:
-        """Reset accumulators while keeping the last potential frequency."""
-        self.mean = 0.0
-        self.m2 = 0.0
-        self.min_freq = float("inf")
-        self.count = 0
-
-
 class MovementManager:
     """Coordinate sequential moves and robot output at 100 Hz.
 
@@ -601,8 +582,6 @@ class MovementManager:
         self._shared_last_activity_time = self.state.last_activity_time
         self._shared_is_listening = self._is_listening
         self._status_lock = threading.Lock()
-        self._freq_stats = LoopFrequencyStats()
-        self._freq_snapshot = LoopFrequencyStats()
 
     def play_sequence(self, frames: list[SequenceFrame]) -> None:
         """Queue a pose sequence starting from the last commanded pose; thread-safe."""
@@ -711,14 +690,6 @@ class MovementManager:
         if isinstance(self.state.current_move, HoldPoseMove):
             return True
         return any(isinstance(move, HoldPoseMove) for move in tuple(self.move_queue))
-
-    def set_moving_state(self, duration: float) -> None:
-        """Mark the robot as actively moving for the provided duration.
-
-        Legacy hook used by goto helpers to keep inactivity and breathing logic
-        aware of manual motions. Thread-safe via the command queue.
-        """
-        self._command_queue.put(("set_moving_state", duration))
 
     def adopt_client(self, client: WSClient) -> threading.Event:
         """Command the robot through `client` from the next tick, starting from his present pose.
@@ -910,15 +881,6 @@ class MovementManager:
             self.breathing_feel = (rate, depth, pitch)
             if isinstance(self.state.current_move, BreathingMove):
                 self.apply_breathing_feel(self.state.current_move)
-        elif command == "set_moving_state":
-            try:
-                duration = float(payload)
-            except (TypeError, ValueError):
-                logger.warning("Invalid moving state duration: %s", payload)
-                return
-            self.state.update_activity()
-        elif command == "mark_activity":
-            self.state.update_activity()
         elif command == "set_listening":
             desired_state = bool(payload)
             now = self._now()
@@ -1185,59 +1147,9 @@ class MovementManager:
             with self._status_lock:
                 self._last_commanded_pose = clone_full_body_pose((head, antennas, body_yaw))
 
-    def _update_frequency_stats(
-        self,
-        loop_start: float,
-        prev_loop_start: float,
-        stats: LoopFrequencyStats,
-    ) -> LoopFrequencyStats:
-        """Update frequency statistics based on the current loop start time."""
-        period = loop_start - prev_loop_start
-        if period > 0:
-            stats.last_freq = 1.0 / period
-            stats.count += 1
-            delta = stats.last_freq - stats.mean
-            stats.mean += delta / stats.count
-            stats.m2 += delta * (stats.last_freq - stats.mean)
-            stats.min_freq = min(stats.min_freq, stats.last_freq)
-        return stats
-
-    def _schedule_next_tick(self, loop_start: float, stats: LoopFrequencyStats) -> Tuple[float, LoopFrequencyStats]:
-        """Compute sleep time to maintain target frequency and update potential freq."""
-        computation_time = self._now() - loop_start
-        stats.potential_freq = 1.0 / computation_time if computation_time > 0 else float("inf")
-        sleep_time = max(0.0, self.target_period - computation_time)
-        return sleep_time, stats
-
-    def _record_frequency_snapshot(self, stats: LoopFrequencyStats) -> None:
-        """Store a thread-safe snapshot of current frequency statistics."""
-        with self._status_lock:
-            self._freq_snapshot = LoopFrequencyStats(
-                mean=stats.mean,
-                m2=stats.m2,
-                min_freq=stats.min_freq,
-                count=stats.count,
-                last_freq=stats.last_freq,
-                potential_freq=stats.potential_freq,
-            )
-
-    def _maybe_log_frequency(self, loop_count: int, print_interval_loops: int, stats: LoopFrequencyStats) -> None:
-        """Emit frequency telemetry when enough loops have elapsed."""
-        if loop_count % print_interval_loops != 0 or stats.count == 0:
-            return
-
-        variance = stats.m2 / stats.count if stats.count > 0 else 0.0
-        lowest = stats.min_freq if stats.min_freq != float("inf") else 0.0
-        logger.debug(
-            "Loop freq - avg: %.2fHz, variance: %.4f, min: %.2fHz, last: %.2fHz, potential: %.2fHz, target: %.1fHz",
-            stats.mean,
-            variance,
-            lowest,
-            stats.last_freq,
-            stats.potential_freq,
-            self.target_frequency,
-        )
-        stats.reset()
+    def _sleep_seconds(self, loop_start: float) -> float:
+        """Return the seconds to sleep so the next tick starts one period after this one."""
+        return max(0.0, self.target_period - (self._now() - loop_start))
 
     def start(self, hold_still: bool = False) -> None:
         """Start the worker thread that drives the 100 Hz control loop.
@@ -1300,19 +1212,13 @@ class MovementManager:
             self._last_commanded_pose = clone_full_body_pose(pose)
         self._listening_antennas = pose[1]
 
-    def stop(self, reset_to_neutral: bool = True) -> None:
-        """Request the worker thread to stop and wait for it to exit.
-
-        Optionally resets the robot to a neutral position after stopping.
-        """
+    def stop(self) -> None:
+        """Request the worker thread to stop and wait for it to exit."""
         if self._thread is None or not self._thread.is_alive():
             logger.debug("Move worker not running; stop() ignored")
             return
 
-        if reset_to_neutral:
-            logger.info("Stopping movement manager and resetting to neutral position...")
-        else:
-            logger.info("Stopping movement manager...")
+        logger.info("Stopping movement manager...")
 
         # Clear any queued moves and stop current move
         self.clear_move_queue()
@@ -1324,79 +1230,12 @@ class MovementManager:
             self._thread = None
         logger.debug("Move worker stopped")
 
-        if not reset_to_neutral:
-            return
-
-        # Reset to neutral position using goto_target (same approach as wake_up)
-        try:
-            neutral_head_pose = create_head_pose(0, 0, 0, 0, 0, 0, degrees=True)
-            neutral_antennas = [-0.1745, 0.1745]  # ~10° offset to reduce shaking
-            neutral_body_yaw = 0.0
-
-            # Use goto_target directly on the robot
-            self.current_robot.goto_target(
-                head=neutral_head_pose,
-                antennas=neutral_antennas,
-                duration=2.0,
-                body_yaw=neutral_body_yaw,
-            )
-
-            logger.info("Reset to neutral position completed")
-
-        except Exception as e:
-            logger.error(f"Failed to reset to neutral position: {e}")
-
-    def get_status(self) -> Dict[str, Any]:
-        """Return a lightweight status snapshot for observability."""
-        with self._status_lock:
-            pose_snapshot = clone_full_body_pose(self._last_commanded_pose)
-            freq_snapshot = LoopFrequencyStats(
-                mean=self._freq_snapshot.mean,
-                m2=self._freq_snapshot.m2,
-                min_freq=self._freq_snapshot.min_freq,
-                count=self._freq_snapshot.count,
-                last_freq=self._freq_snapshot.last_freq,
-                potential_freq=self._freq_snapshot.potential_freq,
-            )
-
-        head_matrix = pose_snapshot[0].tolist() if pose_snapshot else None
-        antennas = pose_snapshot[1] if pose_snapshot else None
-        body_yaw = pose_snapshot[2] if pose_snapshot else None
-
-        return {
-            "queue_size": len(self.move_queue),
-            "is_listening": self._is_listening,
-            "breathing_active": self._breathing_active,
-            "last_commanded_pose": {
-                "head": head_matrix,
-                "antennas": antennas,
-                "body_yaw": body_yaw,
-            },
-            "loop_frequency": {
-                "last": freq_snapshot.last_freq,
-                "mean": freq_snapshot.mean,
-                "min": freq_snapshot.min_freq,
-                "potential": freq_snapshot.potential_freq,
-                "samples": freq_snapshot.count,
-            },
-        }
-
     def working_loop(self) -> None:
         """Run the primary-move control loop with a single set_target() call per tick."""
         logger.debug("Starting enhanced movement control loop (100Hz)")
 
-        loop_count = 0
-        prev_loop_start = self._now()
-        print_interval_loops = max(1, int(self.target_frequency * 2))
-        freq_stats = self._freq_stats
-
         while not self._stop_event.is_set():
             loop_start = self._now()
-            loop_count += 1
-
-            if loop_count > 1:
-                freq_stats = self._update_frequency_stats(loop_start, prev_loop_start, freq_stats)
-            prev_loop_start = loop_start
 
             # 1) Poll external commands
             self._poll_signals(loop_start)
@@ -1414,12 +1253,8 @@ class MovementManager:
             self._issue_control_command(head, antennas_cmd, body_yaw)
 
             # 6) Adaptive sleep to align to next tick, then publish shared state
-            sleep_time, freq_stats = self._schedule_next_tick(loop_start, freq_stats)
+            sleep_time = self._sleep_seconds(loop_start)
             self._publish_shared_state()
-            self._record_frequency_snapshot(freq_stats)
-
-            # 7) Periodic telemetry on loop frequency
-            self._maybe_log_frequency(loop_count, print_interval_loops, freq_stats)
 
             if sleep_time > 0:
                 time.sleep(sleep_time)

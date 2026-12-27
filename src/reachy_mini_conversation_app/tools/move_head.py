@@ -79,7 +79,6 @@ class MoveHead(Tool):
             )
 
             done = movement_manager.queue_watched_move(goto_move)
-            movement_manager.set_moving_state(deps.motion_duration_s)
             # Look closer (11-09): return once the move has played or was dropped, so a picture
             # asked after it shows the new view; the deadline covers a queue that never plays.
             played = await asyncio.to_thread(done.wait, deps.motion_duration_s + MOVE_WAIT_GRACE_SECONDS)

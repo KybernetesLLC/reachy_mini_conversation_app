@@ -211,7 +211,7 @@ def run(
         daemon_link.stop()
         # Stop the motion writes without changing the robot's posture: it stays
         # awake and the daemon returns it to neutral once the process exits.
-        movement_manager.stop(reset_to_neutral=False)
+        movement_manager.stop()
         try:
             robot.disable_wobbling()
         except Exception as e:

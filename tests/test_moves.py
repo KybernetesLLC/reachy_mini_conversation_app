@@ -18,7 +18,6 @@ from reachy_mini_conversation_app.moves import (
     BreathingMove,
     MovementManager,
     PoseSequenceMove,
-    LoopFrequencyStats,
     clone_full_body_pose,
 )
 from reachy_mini_conversation_app.dance_emotion_moves import GotoQueueMove
@@ -60,7 +59,7 @@ def test_stop_can_skip_neutral_reset(monkeypatch: pytest.MonkeyPatch) -> None:
     manager.start()
     assert started.wait(timeout=1.0)
 
-    manager.stop(reset_to_neutral=False)
+    manager.stop()
 
     assert manager._thread is None
     robot.goto_target.assert_not_called()
@@ -75,18 +74,6 @@ def test_clone_full_body_pose_is_a_deep_copy() -> None:
     assert clone[0][0, 0] != 999.0
     assert clone[1] == (1.0, 2.0)
     assert clone[2] == 3.0
-
-
-def test_loop_frequency_stats_reset_keeps_last_potential() -> None:
-    """Reset clears accumulators but preserves last/potential frequency."""
-    stats = LoopFrequencyStats(mean=5.0, m2=2.0, min_freq=1.0, count=10, last_freq=59.0, potential_freq=61.0)
-    stats.reset()
-    assert stats.mean == 0.0
-    assert stats.m2 == 0.0
-    assert stats.count == 0
-    assert stats.min_freq == float("inf")
-    assert stats.last_freq == 59.0
-    assert stats.potential_freq == 61.0
 
 
 def test_breathing_move_interpolates_then_breathes() -> None:
@@ -433,32 +420,12 @@ def _move() -> BreathingMove:
     )
 
 
-def test_the_idle_sway_is_calm_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Breathing move uses calm defaults when environment variables are unset."""
-    for name in ("REACHY_BREATHING_ANTENNA_DEG", "REACHY_BREATHING_ANTENNA_HZ", "REACHY_BREATHING_Z_MM"):
-        monkeypatch.delenv(name, raising=False)
+def test_the_idle_sway_is_calm() -> None:
+    """The breathing move's sway is small and slow."""
     move = _move()
     assert move.antenna_sway_amplitude == pytest.approx(math.radians(5.0))
     assert move.antenna_frequency == pytest.approx(0.25)
     assert move.breathing_z_amplitude == pytest.approx(0.003)
-
-
-def test_the_sway_can_be_tuned_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Breathing move reads tuning parameters from environment variables."""
-    monkeypatch.setenv("REACHY_BREATHING_ANTENNA_DEG", "8")
-    monkeypatch.setenv("REACHY_BREATHING_ANTENNA_HZ", "0.2")
-    monkeypatch.setenv("REACHY_BREATHING_Z_MM", "0")
-    move = _move()
-    assert move.antenna_sway_amplitude == pytest.approx(math.radians(8.0))
-    assert move.antenna_frequency == pytest.approx(0.2)
-    assert move.breathing_z_amplitude == 0.0
-
-
-@pytest.mark.parametrize("bad", ["", "lots", "-3", "nan", "inf"])
-def test_a_bad_value_falls_back_to_the_default(monkeypatch: pytest.MonkeyPatch, bad: str) -> None:
-    """Invalid environment values (empty, non-numeric, negative, non-finite) fall back to defaults."""
-    monkeypatch.setenv("REACHY_BREATHING_ANTENNA_DEG", bad)
-    assert _move().antenna_sway_amplitude == pytest.approx(math.radians(5.0))
 
 
 # --- the companion's facing (decision 026) ------------------------------------
@@ -600,7 +567,7 @@ def test_start_commands_the_robots_present_pose_not_neutral() -> None:
         assert first["body_yaw"] == pytest.approx(0.5)
         assert first["antennas"] == pytest.approx((-0.1745, 0.1745))
     finally:
-        manager.stop(reset_to_neutral=False)
+        manager.stop()
 
 
 # --- the companion's wake from the fold ---------------------------------------
