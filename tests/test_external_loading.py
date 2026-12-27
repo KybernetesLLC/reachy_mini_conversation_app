@@ -7,7 +7,7 @@ from pathlib import Path
 from types import ModuleType
 
 import pytest
-from reachy_companion.conversation_tools.tool_list import his_tools
+from reachy_companion.conversation_tools.his_tools import his_tools
 
 import reachy_mini_conversation_app.config as config_mod
 from profile_files import write_profile

@@ -196,7 +196,7 @@ Create one Python module per tool, with the file name matching the tool's unique
 
 Each tool subclasses `Tool` and defines `name`, a model-facing `description`, an object-shaped JSON Schema in `parameters_schema`, and an async `__call__` method. Use `ToolDependencies` for runtime services, and set `needs_response = False` for actions that should not trigger a spoken follow-up. Catch expected operational failures, log them with the module logger, and return `{"error": "..."}` so the conversation can continue.
 
-Add the tool to the companion's `reachy_companion.conversation_tools` package and to its `tool_list.his_tools`, and restart the app. Add its name to a profile's `default_tools` in `profile.md` to enable it. See [External profiles and tools](#external-profiles-and-tools) for autoload behavior.
+Add the tool to the companion's `reachy_companion.conversation_tools` package and to its `his_tools.his_tools`, and restart the app. Add its name to a profile's `default_tools` in `profile.md` to enable it. See [External profiles and tools](#external-profiles-and-tools) for autoload behavior.
 
 ## Advanced features
 

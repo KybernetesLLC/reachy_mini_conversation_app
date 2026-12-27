@@ -3,7 +3,7 @@ import threading
 from collections.abc import Mapping, Sequence
 from pathlib import Path
 
-from reachy_companion.conversation_tools.tool_list import his_tools
+from reachy_companion.conversation_tools.his_tools import his_tools
 from reachy_companion.speech.tool import (
     Tool,
     ToolDependencies,
