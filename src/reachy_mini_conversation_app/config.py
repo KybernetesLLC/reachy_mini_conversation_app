@@ -157,10 +157,6 @@ class Config(ServiceSettings):
         logger.debug("Custom Profile: %s", self.REACHY_MINI_CUSTOM_PROFILE)
         self._check_folders()
 
-    def resolve_profile_dir(self, profile: str) -> Path:
-        """Return the directory a profile of this name is read from."""
-        return self.PROFILES_DIRECTORY / profile
-
     def _check_folders(self) -> None:
         """Raise on a tool name in two folders, then log the folders in use."""
         if self.TOOLS_DIRECTORY is not None:
