@@ -8,11 +8,12 @@ against the robot's journal, it lists every idle stretch over a threshold in hou
 """
 
 from __future__ import annotations
+
+import datetime
 import re
 import sys
-import datetime
-from typing import Iterable, NamedTuple
-
+from collections.abc import Iterable
+from typing import NamedTuple
 
 # Journal lines that mean the speech stream was written to or made new, and the line that
 # closes it (capture off sets the pipeline to NULL).

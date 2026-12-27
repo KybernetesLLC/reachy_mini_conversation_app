@@ -16,13 +16,14 @@ and "heard" is measured on the speaker's monitor source, past the server's queue
 """
 
 from __future__ import annotations
+
+import logging
+import math
 import os
 import re
-import math
-import time
-import logging
-import threading
 import subprocess
+import threading
+import time
 from types import SimpleNamespace
 from typing import Any
 
@@ -31,7 +32,6 @@ import pytest
 
 from reachy_mini_conversation_app import playback_health as ph
 from reachy_mini_conversation_app.utils import env_number
-
 
 USE_SDK_DEVICES = os.environ.get("REACHY_PLAYBACK_TEST_SINK") == "sdk"
 # A stall of the PipeWire daemon itself: container only, never on the robot.
@@ -59,7 +59,9 @@ MIC_FEED_PAUSE = "/tmp/reachy_mic_feed_paused"
         (65.5, False),
     ],
 )
-def test_playback_latency_is_bounded_up_to_the_limit(latency_s: float | None, bounded: bool) -> None:
+def test_playback_latency_is_bounded_up_to_the_limit(
+    latency_s: float | None, bounded: bool
+) -> None:
     """Over the bound is a violation; at or under it is fine; no number is no violation."""
     assert ph.latency_bounded(latency_s) is bounded
 
@@ -115,9 +117,7 @@ class Rig:
                 else:
                     sink = Gst.ElementFactory.make("fakesink")
                     sink.set_property("sync", True)
-                    sink.get_static_pad("sink").add_probe(
-                        Gst.PadProbeType.BUFFER, rig._on_rendered
-                    )
+                    sink.get_static_pad("sink").add_probe(Gst.PadProbeType.BUFFER, rig._on_rendered)
                 return sink
 
         self.audio = Playback()
@@ -203,9 +203,7 @@ class Rig:
                     continue
                 b = sample.get_buffer()
                 a = np.frombuffer(b.extract_dup(0, b.get_size()), dtype=np.float32)
-                self.rendered.append(
-                    (time.monotonic(), float(np.abs(a).max()) if a.size else 0.0)
-                )
+                self.rendered.append((time.monotonic(), float(np.abs(a).max()) if a.size else 0.0))
 
         threading.Thread(target=pull, daemon=True).start()
 
@@ -233,9 +231,7 @@ class Rig:
             time.sleep(0.025)
         return pushed_at
 
-    def heard_after(
-        self, after: float, level: float = 0.3, timeout: float = 3.0
-    ) -> float | None:
+    def heard_after(self, after: float, level: float = 0.3, timeout: float = 3.0) -> float | None:
         """Seconds from ``after`` until the reply at ``level`` is first heard, or None."""
         deadline = after + timeout
         while time.monotonic() < deadline:
@@ -263,18 +259,14 @@ class Rig:
         Gst = self.Gst
         until = time.monotonic() + seconds
         pid = None
-        if (
-            kind == "pipewire"
-        ):  # the daemon itself: capture and speaker together (container only)
+        if kind == "pipewire":  # the daemon itself: capture and speaker together (container only)
             pid = int(
                 subprocess.run(
                     ["pidof", "pipewire"], capture_output=True, text=True
                 ).stdout.split()[0]
             )
             os.kill(pid, 19)
-        elif (
-            kind == "micfeed"
-        ):  # a pipe-fed microphone starved, PipeWire healthy (container only)
+        elif kind == "micfeed":  # a pipe-fed microphone starved, PipeWire healthy (container only)
             open(MIC_FEED_PAUSE, "w").close()
         else:  # the capture thread, held in GStreamer: robot-safe
 
@@ -363,9 +355,7 @@ def test_playback_latency_stays_bounded_after_a_stall(rig: Rig) -> None:
     converged_after = None
     while time.monotonic() - stalled_at < RECOVERY_S:
         latencies.append(rig.reply_latency(levels[len(latencies) % len(levels)]))
-        if len(latencies) >= 3 and all(
-            lat is not None and lat < 1.0 for lat in latencies[-3:]
-        ):
+        if len(latencies) >= 3 and all(lat is not None and lat < 1.0 for lat in latencies[-3:]):
             converged_after = time.monotonic() - stalled_at
             break
     mic_after = rig.mic_rate()
@@ -395,9 +385,7 @@ def test_a_rebuilt_speaker_stream_plays_the_next_reply_and_keeps_the_microphone(
     # The first reply may wait for the new stream to start; the next plays at once.
     assert latencies[0] is not None and latencies[0] < 3.0, latencies
     assert latencies[1] is not None and latencies[1] < 1.0, latencies
-    assert (
-        rig.mic_rate(1.0) > 0.5 * mic_before
-    ), "the microphone stalled during the rebuild"
+    assert rig.mic_rate(1.0) > 0.5 * mic_before, "the microphone stalled during the rebuild"
 
 
 def test_the_watchdog_logs_one_info_line_and_does_nothing_when_healthy(
@@ -405,9 +393,7 @@ def test_the_watchdog_logs_one_info_line_and_does_nothing_when_healthy(
 ) -> None:
     """Drift data from day one: one INFO line per check, no action under the bound."""
     rig.start()
-    monkeypatch.setattr(
-        ph, "rebuild_sink", lambda sink: pytest.fail("rebuilt a healthy stream")
-    )
+    monkeypatch.setattr(ph, "rebuild_sink", lambda sink: pytest.fail("rebuilt a healthy stream"))
     with caplog.at_level(logging.INFO, logger=ph.logger.name):
         verdict = ph.check_playback(rig.pipeline)
     assert verdict.action in ("ok", "unmeasured")
@@ -446,13 +432,9 @@ def test_a_sound_stream_is_closed_at_its_end_on_the_sdks_own_loop(
         while ph.SOUNDS.state()[0] and time.monotonic() < deadline:
             time.sleep(0.02)
     messages = [r.getMessage() for r in caplog.records if r.name == ph.logger.name]
-    assert (
-        f"Sound stream opened: {path} (a second speaker stream)" in messages
-    ), messages
+    assert f"Sound stream opened: {path} (a second speaker stream)" in messages, messages
     assert f"Sound stream closed (the sound ended): {path}" in messages, messages
-    assert _until(
-        lambda: playbin.get_state(0)[1] == Gst.State.NULL
-    )  # set by the reaper
+    assert _until(lambda: playbin.get_state(0)[1] == Gst.State.NULL)  # set by the reaper
     # Speech is untouched by the second stream's end.
     assert rig.reply_latency(0.6) is not None  # heard within heard_after's deadline
 
@@ -474,11 +456,7 @@ def test_a_replaced_sound_is_closed_once_and_a_stop_ends_the_next(
         time.sleep(0.3)
         assert second.get_state(0)[1] == Gst.State.PLAYING  # the newer sound plays on
         assert ph.stop_sound()
-    closes = [
-        r.getMessage()
-        for r in caplog.records
-        if "Sound stream closed" in r.getMessage()
-    ]
+    closes = [r.getMessage() for r in caplog.records if "Sound stream closed" in r.getMessage()]
     assert closes == [
         f"Sound stream closed (replaced by a newer sound): {path}",
         f"Sound stream closed (stopped): {path}",
@@ -554,22 +532,14 @@ def test_a_rebuild_is_logged_once_with_its_trigger(
     order: list[str] = []
     audio = SimpleNamespace(_pipeline=_Pipeline())
     monkeypatch.setattr(ph, "speaker_sink", lambda pipeline: "sink")
-    monkeypatch.setattr(
-        ph, "rebuild_sink", lambda sink: order.append(f"rebuild:{sink}") or True
-    )
+    monkeypatch.setattr(ph, "rebuild_sink", lambda sink: order.append(f"rebuild:{sink}") or True)
     governor = ph.RebuildGovernor(clock=lambda: 100.0)
     with caplog.at_level(logging.INFO, logger=ph.logger.name):
-        assert (
-            governor.rebuild(audio, "unheard replies", "3 replies in a row not heard")
-            is True
-        )
+        assert governor.rebuild(audio, "unheard replies", "3 replies in a row not heard") is True
     assert order == ["rebuild:sink"]
     warnings = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert len(warnings) == 1
-    assert (
-        "unheard replies" in warnings[0]
-        and "3 replies in a row not heard" in warnings[0]
-    )
+    assert "unheard replies" in warnings[0] and "3 replies in a row not heard" in warnings[0]
 
 
 def test_a_second_trigger_inside_the_cooldown_is_held_back_and_logged(
@@ -599,17 +569,11 @@ def test_a_rebuild_never_touches_a_pipeline_that_capture_off_stopped(
 ) -> None:
     """A trigger racing conversation.capture {"on": false} finds the pipeline not PLAYING and leaves it."""
     audio = SimpleNamespace(_pipeline=_Pipeline(playing=False))
-    monkeypatch.setattr(
-        ph, "speaker_sink", lambda pipeline: pytest.fail("looked for the sink")
-    )
-    monkeypatch.setattr(
-        ph, "rebuild_sink", lambda sink: pytest.fail("rebuilt a stopped pipeline")
-    )
+    monkeypatch.setattr(ph, "speaker_sink", lambda pipeline: pytest.fail("looked for the sink"))
+    monkeypatch.setattr(ph, "rebuild_sink", lambda sink: pytest.fail("rebuilt a stopped pipeline"))
     governor = ph.RebuildGovernor(clock=lambda: 100.0)
     assert governor.rebuild(audio, "capture gap", "test") is False
-    assert (
-        governor.rebuild(audio, "capture gap", "test") is False
-    )  # and a skip uses no cooldown
+    assert governor.rebuild(audio, "capture gap", "test") is False  # and a skip uses no cooldown
 
 
 def test_the_latency_check_leaves_a_stopped_pipeline_alone(
@@ -628,9 +592,7 @@ def test_a_rebuild_waits_for_a_capture_change_in_progress(
     """MEDIA_LOCK: a rebuild requested mid capture-off runs after it, and finds the pipeline stopped."""
     pipeline = _Pipeline()
     audio = SimpleNamespace(_pipeline=pipeline)
-    monkeypatch.setattr(
-        ph, "rebuild_sink", lambda sink: pytest.fail("rebuilt mid capture-off")
-    )
+    monkeypatch.setattr(ph, "rebuild_sink", lambda sink: pytest.fail("rebuilt mid capture-off"))
     in_change = threading.Event()
     result: list[bool] = []
 
@@ -654,9 +616,7 @@ def test_a_rebuild_waits_for_a_capture_change_in_progress(
 # stretch (the capture watch's 5 s gap, the reply tracker's 5 s window), so a verdict either
 # would give by then has been given. 6 s; it was 15.
 IDLE_S = float(
-    os.environ.get(
-        "REACHY_PLAYBACK_TEST_IDLE_S", max(ph.CAPTURE_GAP_S, ph.UNHEARD_WINDOW_S) + 1.0
-    )
+    os.environ.get("REACHY_PLAYBACK_TEST_IDLE_S", max(ph.CAPTURE_GAP_S, ph.UNHEARD_WINDOW_S) + 1.0)
 )
 
 
@@ -671,9 +631,7 @@ IDLE_S = float(
         (75.0, "rebuild"),  # the container's stall
     ],
 )
-def test_a_capture_gap_over_the_bound_asks_for_a_rebuild(
-    gap_s: float, action: str
-) -> None:
+def test_a_capture_gap_over_the_bound_asks_for_a_rebuild(gap_s: float, action: str) -> None:
     """A gap in microphone frames longer than CAPTURE_GAP_S (5 s) rebuilds the speaker stream."""
     verdict = ph.capture_gap_decision(gap_s, limit_s=5.0)
     assert verdict.action == action
@@ -701,9 +659,7 @@ def test_the_capture_gap_cause_names_the_gap() -> None:
         (30.0, True, "ok"),
     ],
 )
-def test_a_capture_stall_is_reported_once(
-    age_s: float, warned: bool, action: str
-) -> None:
+def test_a_capture_stall_is_reported_once(age_s: float, warned: bool, action: str) -> None:
     """While no frames come, the stall is reported once."""
     assert ph.capture_stall_decision(age_s, warned, stall_s=3.0).action == action
 
@@ -729,15 +685,11 @@ def test_capture_off_is_not_a_gap() -> None:
     watch = ph.CaptureWatch()
     watch.frame(0.0)
     watch.reset()
-    assert (
-        watch.idle(100.0).action == "ok"
-    )  # the first poll after a restart only starts the wait
+    assert watch.idle(100.0).action == "ok"  # the first poll after a restart only starts the wait
     assert watch.frame(100.5).action == "ok"
     watch.reset()
     assert watch.idle(200.0).action == "ok"
-    assert (
-        watch.idle(203.5).action == "stalled"
-    )  # a pipeline that never delivers is reported
+    assert watch.idle(203.5).action == "stalled"  # a pipeline that never delivers is reported
 
 
 def test_short_gaps_never_trigger() -> None:
@@ -868,9 +820,7 @@ def test_a_reply_is_judged_by_the_speech_the_monitor_heard(
     ("count", "action"),
     [(0, "ok"), (1, "ok"), (2, "ok"), (3, "rebuild"), (4, "rebuild")],
 )
-def test_three_unheard_replies_in_a_row_ask_for_a_rebuild(
-    count: int, action: str
-) -> None:
+def test_three_unheard_replies_in_a_row_ask_for_a_rebuild(count: int, action: str) -> None:
     """The streak bound is UNHEARD_LIMIT = 3, and the cause carries the count."""
     verdict = ph.unheard_streak_decision(count, limit=3)
     assert verdict.action == action
@@ -886,26 +836,18 @@ def test_speech_seconds_count_only_audio_above_the_floor() -> None:
     assert ph.loud_seconds(np.zeros(0, dtype=np.float32), 16000) == (0.0, 0.0)
 
 
-def _reply(
-    tracker: ph.ReplyTracker, at: float, heard: bool, speech_s: float = 1.0
-) -> None:
+def _reply(tracker: ph.ReplyTracker, at: float, heard: bool, speech_s: float = 1.0) -> None:
     """Push one reply of ``speech_s`` at ``at`` in 100 ms chunks; the monitor hears it, or silence."""
     for i in range(int(speech_s * 10)):
         tracker.pushed(at + 0.025 * i, 0.1, 0.1)
     for i in range(50):  # 5 s of monitor buffers, 100 ms each
         t = at + 0.1 * i
-        tracker.monitored(
-            t, 0.1, 0.1 if heard and 0.2 <= t - at < 0.2 + speech_s else 0.0
-        )
+        tracker.monitored(t, 0.1, 0.1 if heard and 0.2 <= t - at < 0.2 + speech_s else 0.0)
 
 
 def _judge(tracker: ph.ReplyTracker, now: float) -> list[str]:
     """Return the unheard trigger's verdicts; the measured lags are tested on their own."""
-    return [
-        v.action
-        for v in tracker.tick(now)
-        if v.action not in ("heard_after", "heard_late")
-    ]
+    return [v.action for v in tracker.tick(now) if v.action not in ("heard_after", "heard_late")]
 
 
 def test_the_third_unheard_reply_in_a_row_rebuilds_and_starts_the_count_again() -> None:
@@ -996,9 +938,7 @@ def test_a_stalled_monitor_counts_nothing() -> None:
 # --- the measured lag: first push to sound on the speaker's monitor -------------------------
 
 
-def _push(
-    tracker: ph.ReplyTracker, at: float, seconds: float, chunk_s: float = 0.1
-) -> None:
+def _push(tracker: ph.ReplyTracker, at: float, seconds: float, chunk_s: float = 0.1) -> None:
     """Push ``seconds`` of speech from ``at``, four times faster than real time, as the app does."""
     for i in range(int(round(seconds / chunk_s))):
         tracker.pushed(at + 0.025 * i, chunk_s, chunk_s)
@@ -1194,9 +1134,7 @@ def test_the_minute_check_reports_without_rebuilding(
         "speaker_sink",
         lambda pipeline: SimpleNamespace(get_name=lambda: "pulsesink0"),
     )
-    monkeypatch.setattr(
-        ph, "rebuild_sink", lambda sink: pytest.fail("the minute check rebuilt")
-    )
+    monkeypatch.setattr(ph, "rebuild_sink", lambda sink: pytest.fail("the minute check rebuilt"))
     with caplog.at_level(logging.INFO, logger=ph.logger.name):
         ph.check_playback(_Pipeline(), replies=tracker, now=40.0)
     lines = [r.getMessage() for r in caplog.records if r.name == ph.logger.name]
@@ -1279,9 +1217,7 @@ def _drive_reply_tracker(
             for verdict in tracker.tick(time.monotonic()):
                 verdicts.append(verdict)
                 trigger = {"rebuild": "unheard replies"}.get(verdict.action)
-                if (
-                    trigger is not None
-                ):  # as LocalStream._judge_replies does; heard_late only warns
+                if trigger is not None:  # as LocalStream._judge_replies does; heard_late only warns
                     threading.Thread(
                         target=ph.GOVERNOR.rebuild,
                         args=(rig.audio, trigger, verdict.cause),
@@ -1302,9 +1238,7 @@ def _wait_judged(verdicts: list[ph.Verdict], count: int, timeout: float = 8.0) -
 
 def _judged(verdicts: list[ph.Verdict]) -> list[ph.Verdict]:
     """Return the unheard trigger's verdicts, one per reply."""
-    return [
-        v for v in verdicts if v.action not in ("rebuild", "heard_after", "heard_late")
-    ]
+    return [v for v in verdicts if v.action not in ("rebuild", "heard_after", "heard_late")]
 
 
 def _wait_lags(verdicts: list[ph.Verdict], count: int, timeout: float) -> list[float]:
@@ -1354,9 +1288,7 @@ def test_three_unheard_replies_rebuild_the_speaker_and_the_next_is_heard(
             _wait_judged(verdicts, 5)
     finally:
         stop.set()
-    actions = [
-        v.action for v in verdicts if v.action not in ("heard_after", "heard_late")
-    ]
+    actions = [v.action for v in verdicts if v.action not in ("heard_after", "heard_late")]
     assert actions == [
         "heard",
         "unheard",
@@ -1382,9 +1314,7 @@ def test_the_triggers_stay_quiet_through_speech_barge_ins_and_idle(
     The capture gap trigger sees no stall and no gap; the unheard trigger judges every reply
     heard or flushed; nothing rebuilds.
     """
-    monkeypatch.setattr(
-        ph, "rebuild_sink", lambda sink: pytest.fail("rebuilt a healthy stream")
-    )
+    monkeypatch.setattr(ph, "rebuild_sink", lambda sink: pytest.fail("rebuilt a healthy stream"))
     rig.start()
     acted = _drive_capture_watch(rig)
     stop = threading.Event()
@@ -1410,9 +1340,7 @@ def test_the_triggers_stay_quiet_through_speech_barge_ins_and_idle(
     assert "heard_late" not in actions, verdicts
     actions = [v.action for v in _judged(verdicts)]
     assert (
-        actions[:2] == ["heard", "heard"]
-        and "unheard" not in actions
-        and "rebuild" not in actions
+        actions[:2] == ["heard", "heard"] and "unheard" not in actions and "rebuild" not in actions
     ), verdicts
     assert tracker.unheard_in_a_row == 0
 
@@ -1425,9 +1353,7 @@ def test_a_reply_lag_is_measured_during_speech_and_reported_each_minute(
     In the trixie container (REACHY_PLAYBACK_TEST_SINK=sdk) it is the app's SpeakerMonitor
     on pulsesink's monitor source, as on the robot (measured there: about 0.3 s).
     """
-    monkeypatch.setattr(
-        ph, "rebuild_sink", lambda sink: pytest.fail("rebuilt a healthy stream")
-    )
+    monkeypatch.setattr(ph, "rebuild_sink", lambda sink: pytest.fail("rebuilt a healthy stream"))
     rig.start()
     stop = threading.Event()
     try:
@@ -1444,15 +1370,9 @@ def test_a_reply_lag_is_measured_during_speech_and_reported_each_minute(
     assert all(low <= lag <= 0.5 for lag in lags), lags
     with caplog.at_level(logging.INFO, logger=ph.logger.name):
         ph.check_playback(rig.pipeline, replies=tracker)
-    line = [
-        r.getMessage()
-        for r in caplog.records
-        if r.getMessage().startswith("Playback latency")
-    ]
+    line = [r.getMessage() for r in caplog.records if r.getMessage().startswith("Playback latency")]
     print(line)
-    assert (
-        len(line) == 1 and f"last reply heard after {lags[-1]:.2f} s" in line[0]
-    ), line
+    assert len(line) == 1 and f"last reply heard after {lags[-1]:.2f} s" in line[0], line
 
 
 @pytest.mark.skipif(
@@ -1489,9 +1409,7 @@ def test_a_reply_heard_over_5_s_late_is_logged_and_never_rebuilds(
     finally:
         stop.set()
     minute = [
-        r.getMessage()
-        for r in caplog.records
-        if r.getMessage().startswith("Playback latency")
+        r.getMessage() for r in caplog.records if r.getMessage().startswith("Playback latency")
     ]
     print(f"\nmeasured lags: {lags}")
     print(f"verdicts: {verdicts}")
@@ -1500,13 +1418,10 @@ def test_a_reply_heard_over_5_s_late_is_logged_and_never_rebuilds(
     late = [v.cause for v in verdicts if v.action == "heard_late"]
     assert (
         len(late) == 1
-        and f"heard {lags[1]:.1f} s after its first push, over the 5.0 s bound"
-        in late[0]
+        and f"heard {lags[1]:.1f} s after its first push, over the 5.0 s bound" in late[0]
     ), late
     assert not [m for m in lines if "ebuil" in m], lines
-    assert (
-        len(minute) == 1 and f"last reply heard after {lags[1]:.2f} s" in minute[0]
-    ), minute
+    assert len(minute) == 1 and f"last reply heard after {lags[1]:.2f} s" in minute[0], minute
 
 
 # --- both triggers against the behind case (the trixie container) ---------------------------
@@ -1519,9 +1434,7 @@ BEHIND = os.environ.get("REACHY_PLAYBACK_TEST_BEHIND", "")
     not (USE_SDK_DEVICES and BEHIND),
     reason="the trixie container's behind-case reproduction only",
 )
-def test_the_triggers_recover_the_behind_case(
-    rig: Rig, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_the_triggers_recover_the_behind_case(rig: Rig, caplog: pytest.LogCaptureFixture) -> None:
     """Both triggers live, the speaker desynced behind the server's read pointer, replies heard again.
 
     Run on the microphone's clock (6522fb7 reverted), where a stall leaves pulsesink
@@ -1538,9 +1451,7 @@ def test_the_triggers_recover_the_behind_case(
         tracker, verdicts = _drive_reply_tracker(rig, stop)
         with caplog.at_level(logging.INFO, logger=ph.logger.name):
             before = rig.reply_latency(0.3)
-            assert (
-                before is not None and before < 1.0
-            ), f"baseline reply latency {before}"
+            assert before is not None and before < 1.0, f"baseline reply latency {before}"
             time.sleep(5.0)
             assert tracker.armed, verdicts
             rig.stall(STALL_KIND, STALL_S)
@@ -1558,20 +1469,12 @@ def test_the_triggers_recover_the_behind_case(
                 )
                 time.sleep(1.0)  # a pause: each reply is its own
                 rebuilds = [
-                    r
-                    for r in caplog.records
-                    if "Rebuilding the speaker stream" in r.getMessage()
+                    r for r in caplog.records if "Rebuilding the speaker stream" in r.getMessage()
                 ]
                 if rebuilds and rebuilt_at is None:
                     rebuilt_at = time.monotonic() - stalled_at
-                heard = [
-                    lat
-                    for t, lat in latencies
-                    if rebuilt_at is not None and t > rebuilt_at
-                ]
-                if len(heard) >= 3 and all(
-                    lat is not None and lat < 1.0 for lat in heard[-3:]
-                ):
+                heard = [lat for t, lat in latencies if rebuilt_at is not None and t > rebuilt_at]
+                if len(heard) >= 3 and all(lat is not None and lat < 1.0 for lat in heard[-3:]):
                     break
     finally:
         stop.set()
@@ -1585,9 +1488,7 @@ def test_the_triggers_recover_the_behind_case(
     print(f"first rebuild {rebuilt_at} s after the stall")
     assert any(f"trigger: {BEHIND}" in m for m in rebuild_lines), rebuild_lines
     after = [lat for t, lat in latencies if rebuilt_at is not None and t > rebuilt_at]
-    assert len(after) >= 3 and all(
-        lat is not None and lat < 1.0 for lat in after[-3:]
-    ), latencies
+    assert len(after) >= 3 and all(lat is not None and lat < 1.0 for lat in after[-3:]), latencies
 
 
 def test_the_reply_tracker_keeps_the_last_push_time() -> None:
@@ -1663,9 +1564,7 @@ def test_an_idle_verdict_says_why_it_ran_and_why_it_waited() -> None:
     governor = ph.RebuildGovernor(clock=lambda: 12000.0)
     assert governor.idle_verdict(4500.0, OPEN, (0.0,)).cause == "75 min idle"
     assert governor.idle_verdict(12000.0, TICK, (0.0,)).cause == "200 min idle"
-    held = governor.idle_verdict(
-        12000.0, TICK, (0.0,), ("a session is open", "a sound is playing")
-    )
+    held = governor.idle_verdict(12000.0, TICK, (0.0,), ("a session is open", "a sound is playing"))
     assert held.cause == "held: a session is open, a sound is playing"
 
 
@@ -1677,9 +1576,7 @@ def test_a_tried_rebuild_backs_the_tick_off_but_not_the_open() -> None:
     assert governor.last_attempt_at == 12000.0
     for t, action in ((12060.0, "ok"), (12599.0, "ok"), (12601.0, "rebuild")):
         assert governor.idle_verdict(t, TICK, (0.0,)).action == action, t
-    assert (
-        governor.idle_verdict(12060.0, OPEN, (0.0,)).action == "rebuild"
-    )  # no back-off
+    assert governor.idle_verdict(12060.0, OPEN, (0.0,)).action == "rebuild"  # no back-off
 
 
 def test_the_rebuilding_line_level_comes_from_the_trigger(
@@ -1695,9 +1592,7 @@ def test_the_rebuilding_line_level_comes_from_the_trigger(
         for trigger in ("idle rebuild", "idle refresh", "unheard replies"):
             assert governor.rebuild(audio, trigger, "x")
             now[0] += 1000.0
-    rebuilding = [
-        r for r in caplog.records if r.getMessage().startswith("Rebuilding the speaker")
-    ]
+    rebuilding = [r for r in caplog.records if r.getMessage().startswith("Rebuilding the speaker")]
     assert [r.levelno for r in rebuilding] == [
         logging.INFO,
         logging.WARNING,
@@ -1778,9 +1673,7 @@ def test_the_idle_thresholds_come_from_the_environment(
     """Seconds, 0 for off; anything missing or invalid keeps the default."""
     env, default = setting
     environ = {} if raw is None else {env: raw}
-    assert env_number(*setting, environ) == (
-        default if expected is None else expected
-    )
+    assert env_number(*setting, environ) == (default if expected is None else expected)
 
 
 def test_the_two_policies_come_from_the_environment(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1908,9 +1801,7 @@ def _closes(caplog: pytest.LogCaptureFixture) -> list[tuple[int, str]]:
     return [(r.levelno, r.getMessage()) for r in closes]
 
 
-@pytest.mark.parametrize(
-    ("kind", "cause"), [("eos", "the sound ended"), ("error", "error: boom")]
-)
+@pytest.mark.parametrize(("kind", "cause"), [("eos", "the sound ended"), ("error", "error: boom")])
 def test_a_sound_is_closed_by_its_end_or_its_error(
     glib_loop: Any, caplog: pytest.LogCaptureFixture, kind: str, cause: str
 ) -> None:
@@ -1927,9 +1818,7 @@ def test_a_sound_is_closed_by_its_end_or_its_error(
         time.sleep(0.2)
     assert playbin.states == [Gst.State.NULL]
     assert audio._playbin is playbin  # the SDK's handle, left alone
-    assert _closes(caplog) == [
-        (logging.INFO, f"Sound stream closed ({cause}): ring.wav")
-    ]
+    assert _closes(caplog) == [(logging.INFO, f"Sound stream closed ({cause}): ring.wav")]
 
 
 def test_a_replaced_sound_is_closed_once_by_the_wrap(
@@ -1987,9 +1876,7 @@ def test_a_stop_closes_the_sound_once_at_once(
         audio.made[0].post("eos")
         time.sleep(0.3)
     assert audio.made[0].states == [Gst.State.NULL]
-    assert _closes(caplog) == [
-        (logging.INFO, "Sound stream closed (stopped): ring.wav")
-    ]
+    assert _closes(caplog) == [(logging.INFO, "Sound stream closed (stopped): ring.wav")]
 
 
 @pytest.mark.parametrize(
@@ -2046,9 +1933,7 @@ def test_no_thread_is_made_per_sound(glib_loop: Any) -> None:
 
 
 @pytest.mark.parametrize("caller", ["conversation.sound", "app tools", "play_move"])
-def test_every_play_sound_caller_is_closed_at_its_end(
-    glib_loop: Any, caller: str
-) -> None:
+def test_every_play_sound_caller_is_closed_at_its_end(glib_loop: Any, caller: str) -> None:
     """The route and play_move through the real MediaManager.play_sound, and a direct call."""
     from reachy_mini.media.media_manager import MediaManager
 
@@ -2058,9 +1943,7 @@ def test_every_play_sound_caller_is_closed_at_its_end(
     if caller == "app tools":
         audio.play_sound("express.wav")
     else:  # conversation.sound's media.play_sound and ReachyMini.play_move both reach this
-        media = SimpleNamespace(
-            audio=audio, logger=ph.logger
-        )  # MediaManager.play_sound's self
+        media = SimpleNamespace(audio=audio, logger=ph.logger)  # MediaManager.play_sound's self
         MediaManager.play_sound(media, "ring.wav")  # type: ignore[arg-type]
     audio.made[0].post("eos")
     assert _until(lambda: audio.made[0].states == [Gst.State.NULL])
@@ -2091,16 +1974,10 @@ def test_a_sound_playing_before_the_wrap_is_watched_from_then(
         assert ph.install_sound_wrap(audio)
         assert ph.SOUNDS.state()[0] is True
         audio.play_sound = lambda path: None
-        assert ph.install_sound_wrap(
-            audio
-        )  # a fresh method: already open, not opened twice
+        assert ph.install_sound_wrap(audio)  # a fresh method: already open, not opened twice
         started.post("eos")
         assert _until(lambda: ph.SOUNDS.state()[0] is False)
-    opened = [
-        r.getMessage()
-        for r in caplog.records
-        if "Sound stream opened" in r.getMessage()
-    ]
+    opened = [r.getMessage() for r in caplog.records if "Sound stream opened" in r.getMessage()]
     before = "(a sound started before the wrap)"
     assert opened == [f"Sound stream opened: {before} (a second speaker stream)"]
     ended = SimpleNamespace(_playbin=_SoundPlaybin("old"), play_sound=lambda path: None)
@@ -2204,18 +2081,12 @@ def test_a_sound_with_no_watch_is_closed_by_the_sweep_at_its_end(
         time.sleep(0.1)
         assert playbin.states == [] and _closes(caplog) == []
         return
-    assert _until(
-        lambda: playbin.states == [Gst.State.NULL]
-    )  # queued through the reaper
+    assert _until(lambda: playbin.states == [Gst.State.NULL])  # queued through the reaper
     ((level, line),) = _closes(caplog)
-    assert level == logging.INFO and line.startswith(
-        "Sound stream closed (the sound ended"
-    )
+    assert level == logging.INFO and line.startswith("Sound stream closed (the sound ended")
 
 
-@pytest.mark.parametrize(
-    "preroll_position", [0.0, None], ids=["read at preroll", "unread"]
-)
+@pytest.mark.parametrize("preroll_position", [0.0, None], ids=["read at preroll", "unread"])
 def test_a_sound_still_playing_past_its_bound_is_never_cut_off(
     glib_loop: Any,
     monkeypatch: pytest.MonkeyPatch,
@@ -2247,9 +2118,7 @@ def test_a_sound_still_playing_past_its_bound_is_never_cut_off(
     assert _until(lambda: playbin.states == [Gst.State.NULL])
     late = [r for r in caplog.records if "still playing" in r.getMessage()]
     assert [r.levelno for r in late] == [logging.INFO]
-    assert _closes(caplog) == [
-        (logging.INFO, "Sound stream closed (the sound ended): song.wav")
-    ]
+    assert _closes(caplog) == [(logging.INFO, "Sound stream closed (the sound ended): song.wav")]
 
 
 @pytest.mark.parametrize("how", ["stop_playing", "starting up"])
@@ -2276,9 +2145,7 @@ def test_a_sound_set_to_null_outside_the_wrap_is_closed_by_the_sweep(
     assert not [r for r in caplog.records if r.levelno >= logging.WARNING]
     if how == "stop_playing":
         assert ph.SOUNDS.state()[0] is False
-        assert _closes(caplog) == [
-            (logging.INFO, "Sound stream closed (closed outside): ring.wav")
-        ]
+        assert _closes(caplog) == [(logging.INFO, "Sound stream closed (closed outside): ring.wav")]
         assert playbin.states == [Gst.State.NULL]  # the SDK's, and no second one
     else:
         assert ph.SOUNDS.state()[0] is True and _closes(caplog) == []
@@ -2348,14 +2215,8 @@ def test_two_play_sound_callers_at_once_each_open_their_own_sound(
         first.join(2.0)
         second.join(2.0)
     a, b = audio.made
-    opened = [
-        r.getMessage()
-        for r in caplog.records
-        if "Sound stream opened" in r.getMessage()
-    ]
-    assert opened == [
-        f"Sound stream opened: {p}.wav (a second speaker stream)" for p in "ab"
-    ]
+    opened = [r.getMessage() for r in caplog.records if "Sound stream opened" in r.getMessage()]
+    assert opened == [f"Sound stream opened: {p}.wav (a second speaker stream)" for p in "ab"]
     replaced = "Sound stream closed (replaced by a newer sound): a.wav"
     assert _closes(caplog) == [(logging.INFO, replaced)]
     assert a.states == [Gst.State.NULL] and b.states == []
@@ -2376,20 +2237,14 @@ def test_a_preroll_racing_a_close_arms_nothing(
         playbin = audio.made[0]
         ((on_message, sound),) = audio.bus.watches
         ph.close_sound(playbin, ph.SoundEnd.STOPPED)
-        on_message(
-            audio.bus, Gst.Message.new_async_done(None, Gst.CLOCK_TIME_NONE), sound
-        )
+        on_message(audio.bus, Gst.Message.new_async_done(None, Gst.CLOCK_TIME_NONE), sound)
         assert _until(lambda: playbin.states != [])
         time.sleep(0.5)
     assert playbin.states == [Gst.State.NULL]
-    assert _closes(caplog) == [
-        (logging.INFO, "Sound stream closed (stopped): ring.wav")
-    ]
+    assert _closes(caplog) == [(logging.INFO, "Sound stream closed (stopped): ring.wav")]
 
 
-def test_a_stop_stops_only_an_open_sound(
-    glib_loop: Any, caplog: pytest.LogCaptureFixture
-) -> None:
+def test_a_stop_stops_only_an_open_sound(glib_loop: Any, caplog: pytest.LogCaptureFixture) -> None:
     """True only for an open sound; with none open it reports so, from SOUNDS, not _playbin."""
     Gst = _gst()
     audio = _SdkAudio()
@@ -2418,9 +2273,7 @@ def test_a_sound_before_the_wrap_that_cannot_be_tracked_says_so(
         raise RuntimeError("no record")
 
     monkeypatch.setattr(ph.SOUNDS, "opened", opened)
-    audio = SimpleNamespace(
-        _playbin=_SoundPlaybin("wake_up"), play_sound=lambda path: None
-    )
+    audio = SimpleNamespace(_playbin=_SoundPlaybin("wake_up"), play_sound=lambda path: None)
     with caplog.at_level(logging.INFO, logger=ph.logger.name):
         assert ph.install_sound_wrap(audio) is True
     warnings = [r.getMessage() for r in caplog.records if r.levelno >= logging.WARNING]
@@ -2476,9 +2329,7 @@ def test_a_sound_the_sweep_cannot_read_never_stops_the_sweep(
     audio.stop_playing()  # the SDK sets ring.wav to NULL outside the wrap
     with caplog.at_level(logging.INFO, logger=ph.logger.name):
         assert ph.SOUNDS.sweep() is True
-    assert _closes(caplog) == [
-        (logging.INFO, "Sound stream closed (closed outside): ring.wav")
-    ]
+    assert _closes(caplog) == [(logging.INFO, "Sound stream closed (closed outside): ring.wav")]
     failed = [r.getMessage() for r in caplog.records if r.levelno == logging.WARNING]
     assert failed == ["Sound sweep failed for broken.wav"]
     assert ph.SOUNDS.state()[0] is True  # broken.wav, still open for the next sweep
@@ -2495,9 +2346,7 @@ def test_a_sound_being_replaced_is_left_to_the_wrap(
     with caplog.at_level(logging.INFO, logger=ph.logger.name):
         audio.play_sound("song.wav")
         old = audio.made[0]
-        with (
-            ph.PLAY_SOUND_LOCK
-        ):  # a play_sound under way: the SDK has just set it to NULL
+        with ph.PLAY_SOUND_LOCK:  # a play_sound under way: the SDK has just set it to NULL
             old.set_state(Gst.State.NULL)
             assert ph.SOUNDS.sweep() is True
             assert ph.SOUNDS.state()[0] is True

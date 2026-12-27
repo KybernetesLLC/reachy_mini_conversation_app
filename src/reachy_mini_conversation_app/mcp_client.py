@@ -6,18 +6,19 @@ downloading third-party Python code.
 """
 
 from __future__ import annotations
-import re
-from typing import TYPE_CHECKING, Any, Mapping, Sequence, AsyncIterator
-from datetime import timedelta
-from contextlib import asynccontextmanager
-from dataclasses import field, dataclass
-from urllib.parse import urlparse
 
+import re
+from collections.abc import AsyncIterator, Mapping, Sequence
+from contextlib import asynccontextmanager
+from dataclasses import dataclass, field
+from datetime import timedelta
+from typing import TYPE_CHECKING, Any
+from urllib.parse import urlparse
 
 if TYPE_CHECKING:
     from mcp import ClientSession
-    from mcp.types import Tool as McpTool
     from mcp.types import CallToolResult as McpCallToolResult
+    from mcp.types import Tool as McpTool
 
 
 _NAME_SEGMENT_PATTERN = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*$")
@@ -66,7 +67,9 @@ def _normalize_name_segment(label: str, value: str) -> str:
 
     normalized = apply_name_normalization(raw)
     if not normalized:
-        raise ValueError(f"{label.capitalize()} '{value}' cannot be normalized into a valid tool identifier.")
+        raise ValueError(
+            f"{label.capitalize()} '{value}' cannot be normalized into a valid tool identifier."
+        )
     if normalized[0].isdigit():
         normalized = f"tool_{normalized}"
     return _require_name_segment(label, normalized)
@@ -82,7 +85,9 @@ def validate_http_mcp_url(url: str) -> str:
 
     host = (parsed.hostname or "").lower()
     if parsed.scheme == "http" and host not in _LOCAL_HTTP_HOSTS:
-        raise ValueError("Remote MCP servers must use HTTPS. Plain HTTP is only allowed for localhost.")
+        raise ValueError(
+            "Remote MCP servers must use HTTPS. Plain HTTP is only allowed for localhost."
+        )
     return url
 
 
@@ -103,7 +108,9 @@ def _dump_content_block(block: object) -> dict[str, Any]:
 
 def _join_text_content(content_blocks: list[dict[str, Any]]) -> str | None:
     text_parts = [
-        block["text"] for block in content_blocks if block.get("type") == "text" and isinstance(block.get("text"), str)
+        block["text"]
+        for block in content_blocks
+        if block.get("type") == "text" and isinstance(block.get("text"), str)
     ]
     if not text_parts:
         return None
@@ -130,7 +137,7 @@ def _exception_contains_timeout(exc: BaseException) -> bool:
     return any(_exception_contains_timeout(item) for item in nested)
 
 
-def _load_mcp_sdk() -> tuple[type["ClientSession"], Any]:
+def _load_mcp_sdk() -> tuple[type[ClientSession], Any]:
     try:
         from mcp import ClientSession
         from mcp.client.streamable_http import streamable_http_client
@@ -191,7 +198,7 @@ class RemoteToolSpec:
     parameters_schema: dict[str, Any]
 
     @classmethod
-    def from_mcp_tool(cls, server_alias: str, tool: "McpTool") -> "RemoteToolSpec":
+    def from_mcp_tool(cls, server_alias: str, tool: McpTool) -> RemoteToolSpec:
         """Build an app-facing spec from an MCP SDK tool descriptor."""
         description = (getattr(tool, "description", None) or "").strip()
         parameters_schema = getattr(tool, "inputSchema", None)
@@ -206,7 +213,8 @@ class RemoteToolSpec:
             server_alias=server_alias,
             remote_name=remote_name,
             namespaced_name=build_namespaced_tool_name(server_alias, remote_name),
-            description=description or f"Remote MCP tool '{remote_name}' from server '{server_alias}'.",
+            description=description
+            or f"Remote MCP tool '{remote_name}' from server '{server_alias}'.",
             parameters_schema=dict(parameters_schema),
         )
 
@@ -238,8 +246,8 @@ class RemoteToolCallResponse:
         *,
         server_alias: str,
         remote_tool_name: str,
-        result: "McpCallToolResult",
-    ) -> "RemoteToolCallResponse":
+        result: McpCallToolResult,
+    ) -> RemoteToolCallResponse:
         """Convert an MCP SDK tool result into the app's result envelope."""
         content_blocks = [_dump_content_block(block) for block in getattr(result, "content", [])]
         return cls(
@@ -271,7 +279,9 @@ class RemoteToolCallResponse:
 class RemoteMcpToolClient:
     """Minimal async client for allowlisted remote MCP tool servers."""
 
-    def __init__(self, server: RemoteMcpServerConfig, known_tools: Sequence[RemoteToolSpec] = ()) -> None:
+    def __init__(
+        self, server: RemoteMcpServerConfig, known_tools: Sequence[RemoteToolSpec] = ()
+    ) -> None:
         """Store one allowlisted server configuration and an in-memory tool cache."""
         self.server = server
         self._tool_index = _index_remote_tools(list(known_tools))
@@ -296,7 +306,9 @@ class RemoteMcpToolClient:
         """Discover tools and translate them into function-calling specs."""
         return [spec.to_function_spec() for spec in await self.list_tool_specs()]
 
-    async def call_tool(self, namespaced_tool_name: str, arguments: Mapping[str, Any] | None = None) -> dict[str, Any]:
+    async def call_tool(
+        self, namespaced_tool_name: str, arguments: Mapping[str, Any] | None = None
+    ) -> dict[str, Any]:
         """Invoke a remote MCP tool by its namespaced local ID."""
         spec = await self._resolve_tool_spec(namespaced_tool_name)
         timeout_exception = _httpx_timeout_exception_type()
@@ -337,10 +349,12 @@ class RemoteMcpToolClient:
         await self.list_tool_specs()
         spec = self._tool_index.get(namespaced_tool_name)
         if spec is None:
-            raise ValueError(f"Unknown remote MCP tool '{namespaced_tool_name}' for server '{self.server.alias}'.")
+            raise ValueError(
+                f"Unknown remote MCP tool '{namespaced_tool_name}' for server '{self.server.alias}'."
+            )
         return spec
 
-    async def _list_all_tools(self, session: "ClientSession") -> list["McpTool"]:
+    async def _list_all_tools(self, session: ClientSession) -> list[McpTool]:
         tools: list[McpTool] = []
         cursor: str | None = None
         while True:
@@ -351,21 +365,23 @@ class RemoteMcpToolClient:
                 return tools
 
     @asynccontextmanager
-    async def _session(self) -> AsyncIterator["ClientSession"]:
+    async def _session(self) -> AsyncIterator[ClientSession]:
         client_session_cls, streamable_http_client = _load_mcp_sdk()
         httpx = _load_httpx()
         client_timeout = max(self.server.request_timeout_s, self.server.tool_timeout_s)
 
-        async with httpx.AsyncClient(
-            headers=self.server.headers,
-            follow_redirects=False,
-            timeout=client_timeout,
-        ) as http_client:
-            async with streamable_http_client(self.server.url, http_client=http_client) as transport:
-                read_stream, write_stream, _ = transport
-                async with client_session_cls(read_stream, write_stream) as session:
-                    await session.initialize()
-                    yield session
+        async with (
+            httpx.AsyncClient(
+                headers=self.server.headers,
+                follow_redirects=False,
+                timeout=client_timeout,
+            ) as http_client,
+            streamable_http_client(self.server.url, http_client=http_client) as transport,
+        ):
+            read_stream, write_stream, _ = transport
+            async with client_session_cls(read_stream, write_stream) as session:
+                await session.initialize()
+                yield session
 
 
 def _index_remote_tools(specs: list[RemoteToolSpec]) -> dict[str, RemoteToolSpec]:
@@ -382,8 +398,11 @@ def _index_remote_tools(specs: list[RemoteToolSpec]) -> dict[str, RemoteToolSpec
 
     if collisions:
         details = "; ".join(
-            f"{tool_name}: {sorted(remote_names)}" for tool_name, remote_names in sorted(collisions.items())
+            f"{tool_name}: {sorted(remote_names)}"
+            for tool_name, remote_names in sorted(collisions.items())
         )
-        raise ValueError(f"Remote MCP tool names collide after local namespacing/normalization. Conflicts: {details}")
+        raise ValueError(
+            f"Remote MCP tool names collide after local namespacing/normalization. Conflicts: {details}"
+        )
 
     return index

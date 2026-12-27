@@ -7,14 +7,14 @@ in place.
 """
 
 from __future__ import annotations
-import time
+
 import logging
 import threading
-from typing import Protocol
+import time
 from collections.abc import Callable
+from typing import Protocol
 
 from reachy_mini.io.ws_client import WSClient
-
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +76,9 @@ class DaemonLink:
                 return
             if new is not None:
                 self._replace(old, new)
-                logger.info("daemon link: back on a new connection after %.0f s", time.monotonic() - lost_at)
+                logger.info(
+                    "daemon link: back on a new connection after %.0f s", time.monotonic() - lost_at
+                )
                 return
             self._stopped.wait(CHECK_SECONDS)
 

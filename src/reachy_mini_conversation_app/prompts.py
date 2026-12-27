@@ -1,22 +1,22 @@
 """Resolve active profile prompts and voice settings."""
 
-import os
 import json
 import logging
-from typing import Any
+import os
 from pathlib import Path
+from typing import Any
 
 from reachy_mini_conversation_app.config import config, get_default_voice
 from reachy_mini_conversation_app.profile_store import (
     DEFAULT_PROFILE_NAME,
     ProfileDefinition,
     ProfileFormatError,
-    read_profile,
     read_packaged_default_profile,
+    read_profile,
 )
 
-
 logger = logging.getLogger(__name__)
+
 
 def _active_profile() -> ProfileDefinition:
     return read_profile(config.REACHY_MINI_CUSTOM_PROFILE)
@@ -50,7 +50,9 @@ def _profile_instructions() -> str:
         instructions = ""
 
     if not instructions and selected_profile and selected_profile != DEFAULT_PROFILE_NAME:
-        logger.warning("Using bundled default instructions because profile %r is incomplete", selected_profile)
+        logger.warning(
+            "Using bundled default instructions because profile %r is incomplete", selected_profile
+        )
         try:
             instructions = read_packaged_default_profile().instructions.strip()
         except (FileNotFoundError, ProfileFormatError) as exc:

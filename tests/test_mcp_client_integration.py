@@ -1,26 +1,26 @@
 from __future__ import annotations
+
 import asyncio
-from contextlib import asynccontextmanager
 from collections.abc import AsyncIterator
+from contextlib import asynccontextmanager
 
 import pytest
-import uvicorn
 import pytest_asyncio
-from starlette.routing import Mount
-from starlette.responses import PlainTextResponse
+import uvicorn
 from starlette.applications import Starlette
-
+from starlette.responses import PlainTextResponse
+from starlette.routing import Mount
 
 pytest.importorskip("mcp.server.fastmcp")
 
 from mcp.server.fastmcp import FastMCP
 
 from reachy_mini_conversation_app.mcp_client import (
-    RemoteToolSpec,
-    McpTransportError,
     McpToolTimeoutError,
-    RemoteMcpToolClient,
+    McpTransportError,
     RemoteMcpServerConfig,
+    RemoteMcpToolClient,
+    RemoteToolSpec,
 )
 
 
@@ -31,7 +31,10 @@ class _BearerAuthMiddleware:
 
     async def __call__(self, scope: dict, receive: object, send: object) -> None:
         if scope["type"] == "http" and scope["path"].startswith("/mcp"):
-            headers = {key.decode("latin-1"): value.decode("latin-1") for key, value in scope.get("headers", [])}
+            headers = {
+                key.decode("latin-1"): value.decode("latin-1")
+                for key, value in scope.get("headers", [])
+            }
             if headers.get("authorization") != f"Bearer {self.token}":
                 response = PlainTextResponse("Unauthorized", status_code=401)
                 await response(scope, receive, send)

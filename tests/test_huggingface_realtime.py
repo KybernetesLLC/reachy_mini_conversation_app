@@ -1,30 +1,29 @@
-import json
-import time
-import base64
 import asyncio
-import logging
+import base64
 import contextlib
+import json
+import logging
+import time
+from collections.abc import Awaitable, Callable
 from types import SimpleNamespace
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
-from collections.abc import Callable, Awaitable
 
 import numpy as np
 import pytest
 from websockets.exceptions import ConnectionClosedError
 
-import reachy_mini_conversation_app.prompts as prompts_mod
 import reachy_mini_conversation_app.huggingface_realtime as hf_mod
+import reachy_mini_conversation_app.prompts as prompts_mod
 from reachy_mini_conversation_app import instructions_writer as iw
 from reachy_mini_conversation_app.config import config, get_default_voice
-from reachy_mini_conversation_app.streaming import AdditionalOutputs
-from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
+from reachy_mini_conversation_app.streaming import AdditionalOutputs
 from reachy_mini_conversation_app.tools.background_tool_manager import (
-    ToolState,
     ToolNotification,
+    ToolState,
 )
-
+from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 
 HF_DEFAULT_VOICE = get_default_voice()
 
@@ -98,9 +97,7 @@ def _make_fake_realtime_client(
                     item = next(self._events)
                 except StopIteration:
                     raise StopAsyncIteration
-                if callable(
-                    item
-                ):  # a probe or pause between events: run it, yield nothing
+                if callable(item):  # a probe or pause between events: run it, yield nothing
                     result = item()
                     if asyncio.iscoroutine(result):
                         await result
@@ -196,7 +193,8 @@ def declared_kinds(monkeypatch: pytest.MonkeyPatch) -> None:
         "express": "gesture",
     }
     registry = {
-        name: SimpleNamespace(kind=kind, needs_response=True, leak_safe=False) for name, kind in kinds.items()
+        name: SimpleNamespace(kind=kind, needs_response=True, leak_safe=False)
+        for name, kind in kinds.items()
     }
     monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: registry)
 
@@ -207,16 +205,10 @@ def _plain_handler() -> HuggingFaceRealtimeHandler:
     )
 
 
-def _session_handler(
-    monkeypatch: Any, events: tuple[Any, ...]
-) -> HuggingFaceRealtimeHandler:
+def _session_handler(monkeypatch: Any, events: tuple[Any, ...]) -> HuggingFaceRealtimeHandler:
     """Build a handler wired to a fake realtime client yielding `events`, ready to run a session."""
-    monkeypatch.setattr(
-        hf_mod, "get_profile_instructions", lambda: "test"
-    )
-    monkeypatch.setattr(
-        hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default
-    )
+    monkeypatch.setattr(hf_mod, "get_profile_instructions", lambda: "test")
+    monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default)
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
     handler = _plain_handler()
     handler.client = _make_fake_realtime_client(events=events)
@@ -255,12 +247,8 @@ def _report_payload(name: str) -> dict[str, Any]:
 @pytest.mark.asyncio
 async def test_parallel_tool_calls_trigger_single_response(monkeypatch: Any) -> None:
     """Parallel tool calls in one turn should yield one response, not one per completed tool."""
-    monkeypatch.setattr(
-        hf_mod, "get_profile_instructions", lambda: "test"
-    )
-    monkeypatch.setattr(
-        hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Aiden"
-    )
+    monkeypatch.setattr(hf_mod, "get_profile_instructions", lambda: "test")
+    monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "Aiden")
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
 
     handler = HuggingFaceRealtimeHandler(
@@ -326,9 +314,7 @@ async def test_a_result_whose_handling_raises_leaves_the_batch(monkeypatch: Any)
 
 def test_handler_ignores_unsupported_hf_profile_voice(monkeypatch: Any) -> None:
     """Unsupported profile voices should not be sent to the Hugging Face backend."""
-    monkeypatch.setattr(
-        hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "cedar"
-    )
+    monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "cedar")
 
     handler = HuggingFaceRealtimeHandler(
         ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
@@ -341,9 +327,7 @@ def test_handler_ignores_unsupported_hf_profile_voice(monkeypatch: Any) -> None:
 
 def test_handler_normalizes_hf_voice_case(monkeypatch: Any) -> None:
     """Lowercase Hugging Face speaker names should resolve to the curated UI value."""
-    monkeypatch.setattr(
-        hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "serena"
-    )
+    monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: "serena")
 
     handler = HuggingFaceRealtimeHandler(
         ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
@@ -357,16 +341,10 @@ async def test_run_realtime_session_uses_default_voice_for_lb_allocated_sessions
     monkeypatch: Any,
 ) -> None:
     """Use the backend default speaker when no profile voice is selected for the hf LB."""
-    monkeypatch.setattr(
-        hf_mod, "get_profile_instructions", lambda: "test"
-    )
-    monkeypatch.setattr(
-        hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default
-    )
+    monkeypatch.setattr(hf_mod, "get_profile_instructions", lambda: "test")
+    monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default)
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
-    monkeypatch.setattr(
-        config, "HF_REALTIME_SESSION_URL", "https://lb.example.test/session"
-    )
+    monkeypatch.setattr(config, "HF_REALTIME_SESSION_URL", "https://lb.example.test/session")
 
     captured_update: dict[str, Any] = {}
     handler = HuggingFaceRealtimeHandler(
@@ -403,12 +381,8 @@ async def test_run_realtime_session_passes_allocated_session_query(
     monkeypatch: Any,
 ) -> None:
     """Hugging Face sessions must forward the allocated session token to the websocket connect call."""
-    monkeypatch.setattr(
-        hf_mod, "get_profile_instructions", lambda: "test"
-    )
-    monkeypatch.setattr(
-        hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default
-    )
+    monkeypatch.setattr(hf_mod, "get_profile_instructions", lambda: "test")
+    monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default)
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
 
     captured_connect: dict[str, Any] = {}
@@ -427,12 +401,8 @@ async def test_run_realtime_session_passes_allocated_session_query(
 @pytest.mark.asyncio
 async def test_run_realtime_session_raises_the_receive_limit(monkeypatch: Any) -> None:
     """The server echoes image data URLs back; 1 MiB (the websockets default) closed with 1009."""
-    monkeypatch.setattr(
-        hf_mod, "get_profile_instructions", lambda: "test"
-    )
-    monkeypatch.setattr(
-        hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default
-    )
+    monkeypatch.setattr(hf_mod, "get_profile_instructions", lambda: "test")
+    monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default)
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
 
     captured_connect: dict[str, Any] = {}
@@ -462,16 +432,12 @@ async def test_build_realtime_client_local_uses_explicit_hf_token_only(
     client_kwargs: dict[str, Any] = {}
 
     def _no_allocator(*_args: Any, **_kwargs: Any) -> Any:
-        raise AssertionError(
-            "session allocator should not be called in direct websocket mode"
-        )
+        raise AssertionError("session allocator should not be called in direct websocket mode")
 
     monkeypatch.setattr(hf_mod, "AsyncOpenAI", _fake_openai_client(client_kwargs))
     monkeypatch.setattr(hf_mod.httpx, "AsyncClient", _no_allocator)
     monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "local")
-    monkeypatch.setattr(
-        config, "HF_REALTIME_SESSION_URL", "https://lb.example.test/session"
-    )
+    monkeypatch.setattr(config, "HF_REALTIME_SESSION_URL", "https://lb.example.test/session")
     monkeypatch.setattr(config, "HF_TOKEN", hf_token)
     monkeypatch.setattr(hf_mod, "get_token", lambda: "hf-cached")
     monkeypatch.setattr(
@@ -565,13 +531,9 @@ async def test_build_realtime_client_deployed_resolves_hf_token(
     posts: list[tuple[str, dict[str, str] | None, dict[str, str] | None]] = []
     connect_url = "wss://hf.example.test/v1/realtime?session_token=allocated"
     monkeypatch.setattr(hf_mod, "AsyncOpenAI", _fake_openai_client(client_kwargs))
-    monkeypatch.setattr(
-        hf_mod.httpx, "AsyncClient", _fake_allocator(connect_url, posts)
-    )
+    monkeypatch.setattr(hf_mod.httpx, "AsyncClient", _fake_allocator(connect_url, posts))
     monkeypatch.setattr(config, "HF_REALTIME_CONNECTION_MODE", "deployed")
-    monkeypatch.setattr(
-        config, "HF_REALTIME_SESSION_URL", "https://lb.example.test/session"
-    )
+    monkeypatch.setattr(config, "HF_REALTIME_SESSION_URL", "https://lb.example.test/session")
     # A stale local URL must be ignored in deployed mode.
     monkeypatch.setattr(config, "HF_REALTIME_WS_URL", "ws://127.0.0.1:8765/v1/realtime")
     monkeypatch.setattr(config, "HF_TOKEN", hf_token)
@@ -588,14 +550,10 @@ async def test_build_realtime_client_deployed_resolves_hf_token(
     client = await handler._build_realtime_client()
 
     assert client is not None
-    assert posts == [
-        ("https://lb.example.test/session", expected_header, expected_payload)
-    ]
+    assert posts == [("https://lb.example.test/session", expected_header, expected_payload)]
     reachy_mini.client.get_status.assert_called_once_with(wait=False)
     if status_error:
-        assert (
-            "Daemon status unavailable for realtime session allocation" in caplog.text
-        )
+        assert "Daemon status unavailable for realtime session allocation" in caplog.text
     assert client_kwargs["api_key"] == expected_api_key
     assert client_kwargs["base_url"] == "https://hf.example.test/v1"
     assert client_kwargs["websocket_base_url"] == "wss://hf.example.test/v1"
@@ -654,9 +612,7 @@ async def test_run_session_skips_empty_completed_transcript(monkeypatch: Any) ->
 
     await handler._run_realtime_session()
 
-    assert [
-        msg for msg in _messages(_drain(handler)) if msg.get("role") == "user"
-    ] == []
+    assert [msg for msg in _messages(_drain(handler)) if msg.get("role") == "user"] == []
     handler.deps.movement_manager.set_listening.assert_any_call(False)
 
 
@@ -666,23 +622,15 @@ async def test_a_failed_transcription_is_reported_as_activity(monkeypatch: Any) 
     transcription failed has no completion, so it is reported as its own activity."""
     handler = _session_handler(
         monkeypatch,
-        (
-            _FakeEvent(
-                "conversation.item.input_audio_transcription.failed", item_id="item_1"
-            ),
-        ),
+        (_FakeEvent("conversation.item.input_audio_transcription.failed", item_id="item_1"),),
     )
     seen: list[tuple[str, Any]] = []
-    handler.set_activity_observer(
-        lambda reason, item_id=None: seen.append((reason, item_id))
-    )
+    handler.set_activity_observer(lambda reason, item_id=None: seen.append((reason, item_id)))
 
     await handler._run_realtime_session()
 
     assert ("user_transcription_failed", "item_1") in seen
-    assert [
-        msg for msg in _messages(_drain(handler)) if msg.get("role") == "user"
-    ] == []
+    assert [msg for msg in _messages(_drain(handler)) if msg.get("role") == "user"] == []
 
 
 @pytest.mark.asyncio
@@ -704,13 +652,9 @@ async def test_a_user_turns_item_id_travels_with_its_speech_and_transcript(
     )
     seen: list[tuple[str, Any]] = []
     said: list[tuple[str, str, Any]] = []
-    handler.set_activity_observer(
-        lambda reason, item_id=None: seen.append((reason, item_id))
-    )
+    handler.set_activity_observer(lambda reason, item_id=None: seen.append((reason, item_id)))
     handler.set_transcript_observer(
-        lambda role, text, final, artifact=None, item_id=None: said.append(
-            (role, text, item_id)
-        )
+        lambda role, text, final, artifact=None, item_id=None: said.append((role, text, item_id))
     )
     sessions: list[str] = []
     handler.set_session_observer(sessions.append)
@@ -740,11 +684,7 @@ async def test_run_session_generic_error_is_surfaced(monkeypatch: Any) -> None:
     """A generic realtime error is forwarded to the UI as an assistant message."""
     handler = _session_handler(
         monkeypatch,
-        (
-            _FakeEvent(
-                "error", error=SimpleNamespace(message="bad", code="server_error")
-            ),
-        ),
+        (_FakeEvent("error", error=SimpleNamespace(message="bad", code="server_error")),),
     )
 
     await handler._run_realtime_session()
@@ -760,9 +700,7 @@ async def test_run_session_commit_empty_error_is_internal(monkeypatch: Any) -> N
         (
             _FakeEvent(
                 "error",
-                error=SimpleNamespace(
-                    message="empty", code="input_audio_buffer_commit_empty"
-                ),
+                error=SimpleNamespace(message="empty", code="input_audio_buffer_commit_empty"),
             ),
         ),
     )
@@ -783,9 +721,7 @@ async def test_run_session_active_response_error_flags_rejection(
         (
             _FakeEvent(
                 "error",
-                error=SimpleNamespace(
-                    message="x", code="conversation_already_has_active_response"
-                ),
+                error=SimpleNamespace(message="x", code="conversation_already_has_active_response"),
             ),
         ),
     )
@@ -816,9 +752,7 @@ async def test_run_session_dispatches_valid_tool_call(monkeypatch: Any) -> None:
     await handler._run_realtime_session()
 
     start_tool.assert_awaited_once()
-    assert any(
-        "Used tool dance" in msg["content"] for msg in _messages(_drain(handler))
-    )
+    assert any("Used tool dance" in msg["content"] for msg in _messages(_drain(handler)))
 
 
 @pytest.mark.asyncio
@@ -863,10 +797,7 @@ def test_sanitize_tool_result_keeps_the_pose_from_the_model() -> None:
 def test_sanitize_tool_result_passthrough_for_non_camera() -> None:
     """Non-camera results are returned unchanged."""
     result = {"status": "ok"}
-    assert (
-        HuggingFaceRealtimeHandler._sanitize_tool_result_for_model("dance", result)
-        == result
-    )
+    assert HuggingFaceRealtimeHandler._sanitize_tool_result_for_model("dance", result) == result
 
 
 class _FakeConnection:
@@ -1008,15 +939,14 @@ def test_a_result_with_ok_false_is_reported_refused_with_its_why() -> None:
             result=result,
         )
 
-    assert hf_mod._tool_report_status_and_reason(
-        done({"ok": False, "why": "no such timer"})
-    ) == (
+    assert hf_mod._tool_report_status_and_reason(done({"ok": False, "why": "no such timer"})) == (
         "refused",
         "no such timer",
     )
-    assert hf_mod._tool_report_status_and_reason(
-        done({"ok": False, "reason": "busy"})
-    ) == ("refused", "busy")
+    assert hf_mod._tool_report_status_and_reason(done({"ok": False, "reason": "busy"})) == (
+        "refused",
+        "busy",
+    )
     assert hf_mod._tool_report_status_and_reason(
         done({"ok": False, "why": "a", "reason": "b"})
     ) == ("refused", "a")
@@ -1355,9 +1285,7 @@ async def test_receive_ignores_empty_frame() -> None:
     """An empty audio frame is not forwarded to the realtime buffer."""
     handler = _plain_handler()
     append = AsyncMock()
-    handler.connection = SimpleNamespace(
-        input_audio_buffer=SimpleNamespace(append=append)
-    )
+    handler.connection = SimpleNamespace(input_audio_buffer=SimpleNamespace(append=append))
     await handler.receive((16000, np.array([], dtype=np.int16)))
     append.assert_not_awaited()
 
@@ -1367,9 +1295,7 @@ async def test_receive_downmixes_stereo_and_forwards() -> None:
     """A stereo frame is reduced to mono and appended to the realtime buffer."""
     handler = _plain_handler()
     append = AsyncMock()
-    handler.connection = SimpleNamespace(
-        input_audio_buffer=SimpleNamespace(append=append)
-    )
+    handler.connection = SimpleNamespace(input_audio_buffer=SimpleNamespace(append=append))
     stereo = np.array([[1, 10], [2, 20], [3, 30], [4, 40]], dtype=np.int16)
     await handler.receive((16000, stereo))
     append.assert_awaited_once()
@@ -1380,9 +1306,7 @@ async def test_run_session_speech_started_clears_queue_and_listens(
     monkeypatch: Any,
 ) -> None:
     """User speech start clears the playback queue and enters listening mode."""
-    handler = _session_handler(
-        monkeypatch, (_FakeEvent("input_audio_buffer.speech_started"),)
-    )
+    handler = _session_handler(monkeypatch, (_FakeEvent("input_audio_buffer.speech_started"),))
     clear_queue = MagicMock()
     handler._clear_queue = clear_queue
 
@@ -1415,12 +1339,8 @@ async def test_handler_reopens_a_session_after_shutdown(monkeypatch: Any) -> Non
     rebuilding the handler (a rebuild once meant a second greeting). Nothing
     upstream exercises shutdown() followed by start_up() on one instance. This pins it down.
     """
-    monkeypatch.setattr(
-        hf_mod, "get_profile_instructions", lambda: "test"
-    )
-    monkeypatch.setattr(
-        hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default
-    )
+    monkeypatch.setattr(hf_mod, "get_profile_instructions", lambda: "test")
+    monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default)
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
 
     handler = _plain_handler()
@@ -1504,12 +1424,8 @@ async def test_handler_reopens_a_session_after_closing_a_live_connection(
     that ends it, concurrently with _run_realtime_session() still awaiting the
     next event -- the situation Task 3's close verb actually faces.
     """
-    monkeypatch.setattr(
-        hf_mod, "get_profile_instructions", lambda: "test"
-    )
-    monkeypatch.setattr(
-        hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default
-    )
+    monkeypatch.setattr(hf_mod, "get_profile_instructions", lambda: "test")
+    monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default)
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
 
     handler = _plain_handler()
@@ -1644,10 +1560,7 @@ async def test_a_camera_picture_is_handed_over_and_asks_only_for_the_reply(
         )
     )
 
-    items = [
-        c.kwargs["item"]
-        for c in handler.connection.conversation.item.create.await_args_list
-    ]
+    items = [c.kwargs["item"] for c in handler.connection.conversation.item.create.await_args_list]
     assert items[-1]["content"] == [
         {"type": "input_image", "image_url": "data:image/jpeg;base64,abc"}
     ]
@@ -1700,9 +1613,7 @@ async def test_a_text_response_is_never_an_inner_note(monkeypatch: Any) -> None:
         monkeypatch,
         events=(
             _FakeEvent("response.created", response=tagged),
-            _FakeEvent(
-                "response.output_text.done", text="I saw a red mug on the table."
-            ),
+            _FakeEvent("response.output_text.done", text="I saw a red mug on the table."),
             _FakeEvent("response.done", response=tagged),
         ),
     )
@@ -1749,9 +1660,7 @@ def test_a_first_reply_before_the_glance_is_a_warning(caplog: Any) -> None:
         handler._first_reply_created()
         handler.open_glance_in()
     [warning] = [r for r in caplog.records if r.levelno == logging.WARNING]
-    assert warning.getMessage().startswith(
-        "First reply created 0.0 s before the glance"
-    )
+    assert warning.getMessage().startswith("First reply created 0.0 s before the glance")
     assert "Glance in" not in caplog.text
 
 
@@ -1785,9 +1694,7 @@ async def test_only_the_first_reply_to_a_person_is_judged_and_each_session_start
         real()
 
     monkeypatch.setattr(handler, "_first_reply_created", counted)
-    handler._open_glance_at = handler._first_reply_at = (
-        1.0  # left over from a session before
-    )
+    handler._open_glance_at = handler._first_reply_at = 1.0  # left over from a session before
     await handler._run_realtime_session()
     assert calls == [
         None
@@ -1818,9 +1725,7 @@ async def test_a_turn_left_open_by_the_session_before_does_not_make_a_reply_befo
 
 
 @pytest.mark.asyncio
-async def test_a_session_logs_what_it_sent_the_voice_service(
-    monkeypatch: Any, caplog: Any
-) -> None:
+async def test_a_session_logs_what_it_sent_the_voice_service(monkeypatch: Any, caplog: Any) -> None:
     """Images, their bytes and response.create calls per session (the brief's measure)."""
     sent: list[tuple[str, Any]] = []
     handler = _session_handler(monkeypatch, ())
@@ -1834,9 +1739,7 @@ async def test_a_session_logs_what_it_sent_the_voice_service(
     handler.client = _ordering_client((_traffic,), sent, handler)
     with caplog.at_level(logging.INFO):
         await handler._run_realtime_session()
-    assert (
-        "Session to the voice service: 1 images, 3 KB, 1 response.create" in caplog.text
-    )
+    assert "Session to the voice service: 1 images, 3 KB, 1 response.create" in caplog.text
 
 
 # --- the companion note (task 11, person recognition): who has joined, who left view --
@@ -2198,9 +2101,7 @@ def _done(tag: str | None = None) -> Any:
 
 
 @pytest.mark.asyncio
-async def test_a_spoken_promise_with_no_call_is_caught_once(
-    monkeypatch: Any, caplog: Any
-) -> None:
+async def test_a_spoken_promise_with_no_call_is_caught_once(monkeypatch: Any, caplog: Any) -> None:
     """09:50:26: 'Let me check.' and no call; then 'I'm looking it up' and no call again."""
     handler, create = _search_handler(monkeypatch)
     handler._response_started()
@@ -2275,7 +2176,9 @@ def _sender_handler(monkeypatch: Any) -> tuple[HuggingFaceRealtimeHandler, list[
 
 
 @pytest.mark.asyncio
-async def test_the_nudges_note_rides_in_the_tail_and_no_later_create_reads_it(monkeypatch: Any) -> None:
+async def test_the_nudges_note_rides_in_the_tail_and_no_later_create_reads_it(
+    monkeypatch: Any,
+) -> None:
     """The nudge's create carries no instructions; its note is in its tail, and the next reply's tail has none."""
     handler, sent = _sender_handler(monkeypatch)
     handler._start_user_turn()
@@ -2481,19 +2384,13 @@ async def test_a_search_call_gets_one_filler_never_over_speech(
     monkeypatch: Any,
 ) -> None:
     handler, create = _search_handler(monkeypatch)
-    await handler._tool_started(
-        "pollen_robotics_reachy_mini_search_tool__search_web", "c1"
-    )
+    await handler._tool_started("pollen_robotics_reachy_mini_search_tool__search_web", "c1")
     assert create.await_count == 1
     body = create.await_args.kwargs["response"]
-    assert (
-        body["metadata"] == {"companion": "filler"} and body["conversation"] == "none"
-    )
+    assert body["metadata"] == {"companion": "filler"} and body["conversation"] == "none"
     assert body["output_modalities"] == ["audio"]
     first = handler._last_filler
-    await handler._tool_started(
-        "pollen_robotics_reachy_mini_search_tool__search_web", "c2"
-    )
+    await handler._tool_started("pollen_robotics_reachy_mini_search_tool__search_web", "c2")
     assert create.await_count == 1  # once per turn
     handler._start_user_turn()
     handler._turn_first_audio_at = 1.0  # he already said something this turn
@@ -2502,9 +2399,7 @@ async def test_a_search_call_gets_one_filler_never_over_speech(
     handler._start_user_turn()
     handler._turn_first_audio_at = None  # the event loop resets it at each user turn
     await handler._tool_started("web_search", "c4")
-    assert (
-        create.await_count == 2 and handler._last_filler != first
-    )  # not the same twice
+    assert create.await_count == 2 and handler._last_filler != first  # not the same twice
 
 
 @pytest.mark.asyncio
@@ -2552,9 +2447,7 @@ def test_every_tool_result_logs_its_latency(caplog: Any) -> None:
     )
     with caplog.at_level(logging.INFO):
         handler._log_tool_latency(done)
-    line = [r.getMessage() for r in caplog.records if "tool latency" in r.getMessage()][
-        0
-    ]
+    line = [r.getMessage() for r in caplog.records if "tool latency" in r.getMessage()][0]
     assert line.startswith("tool latency: web_search 1250 ms") and "completed" in line
 
 
@@ -2588,9 +2481,7 @@ def _reply_events(transcript: str, *, audio_first: bool) -> tuple[Any, ...]:
         *body,
         _FakeEvent("response.output_audio.done"),
         _FakeEvent("response.output_audio_transcript.done", transcript=transcript),
-        _FakeEvent(
-            "response.done", response=SimpleNamespace(status="completed", output=[])
-        ),
+        _FakeEvent("response.done", response=SimpleNamespace(status="completed", output=[])),
     )
 
 
@@ -2679,8 +2570,11 @@ SPOKEN_ARTIFACT_CASES = [
 
 
 FINISHED_TAG_CALLS = {
-    "<call:stay_quiet/>", "<call:stay_quiet>", "<call:stay_quiet></call>",
-    "<call:stay_quiet>{}</call>", '<call:express {"mood": "happy"}/>',
+    "<call:stay_quiet/>",
+    "<call:stay_quiet>",
+    "<call:stay_quiet></call>",
+    "<call:stay_quiet>{}</call>",
+    '<call:express {"mood": "happy"}/>',
 }
 
 
@@ -2711,9 +2605,7 @@ async def test_a_spoken_artifact_never_reaches_the_player(
     monkeypatch: Any, caplog: Any, transcript: str, kind: str, audio_first: bool
 ) -> None:
     """None of an artifact's audio is queued, nothing is flushed, and the cut is logged."""
-    handler = _session_handler(
-        monkeypatch, _reply_events(transcript, audio_first=audio_first)
-    )
+    handler = _session_handler(monkeypatch, _reply_events(transcript, audio_first=audio_first))
     cleared: list[bool] = []
     handler._clear_queue = lambda: cleared.append(True)
 
@@ -2722,11 +2614,7 @@ async def test_a_spoken_artifact_never_reaches_the_player(
 
     assert _frames(handler) == []
     assert cleared == []  # nothing of it was released, so nothing else is flushed
-    cuts = [
-        r.getMessage()
-        for r in caplog.records
-        if "spoken artifact cut" in r.getMessage()
-    ]
+    cuts = [r.getMessage() for r in caplog.records if "spoken artifact cut" in r.getMessage()]
     assert cuts == [f"spoken artifact cut ({kind}): {transcript!r}"]
     assert all(
         r.levelno == logging.WARNING
@@ -2759,9 +2647,7 @@ async def test_a_tag_call_split_across_deltas_is_cut(monkeypatch: Any) -> None:
 @pytest.mark.asyncio
 async def test_a_leaked_tool_call_is_not_executed(monkeypatch: Any) -> None:
     """Spoken "call:stay_quiet{}" starts no tool."""
-    handler = _session_handler(
-        monkeypatch, _reply_events("call:stay_quiet{}", audio_first=False)
-    )
+    handler = _session_handler(monkeypatch, _reply_events("call:stay_quiet{}", audio_first=False))
     start_tool = AsyncMock()
     monkeypatch.setattr(type(handler.tool_manager), "start_tool", start_tool)
 
@@ -2794,8 +2680,7 @@ def _leak_session(
         "recall": _FakeTool(False),  # the companion's recall is not leak_safe
     }
     specs = [
-        {"type": "function", "name": name, "description": "", "parameters": {}}
-        for name in tools
+        {"type": "function", "name": name, "description": "", "parameters": {}} for name in tools
     ]
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: specs)
     monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: dict(tools))
@@ -2830,10 +2715,7 @@ async def test_a_bare_leak_safe_name_is_cut_run_reported_and_marked(
         await _run_with_leaks(handler)
 
     assert _frames(handler) == []
-    assert (
-        "leaked tool call: stay_quiet (underscore name) cut; executed=True"
-        in caplog.messages
-    )
+    assert "leaked tool call: stay_quiet (underscore name) cut; executed=True" in caplog.messages
     assert tools["stay_quiet"].runs == 1
     start_tool.assert_not_awaited()
     assert [(r["name"], r["status"], r["source"]) for r in reports] == [
@@ -2846,19 +2728,14 @@ async def test_a_bare_leak_safe_name_is_cut_run_reported_and_marked(
 async def test_a_leaked_tool_that_is_not_leak_safe_is_cut_and_never_run(
     monkeypatch: Any, caplog: Any
 ) -> None:
-    handler, tools = _leak_session(
-        monkeypatch, _reply_events("Web search.", audio_first=True)
-    )
+    handler, tools = _leak_session(monkeypatch, _reply_events("Web search.", audio_first=True))
     reports = _capture_tool_reports(handler)
 
     with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
         await _run_with_leaks(handler)
 
     assert _frames(handler) == []
-    assert (
-        "leaked tool call: web_search (spoken name) cut; executed=False"
-        in caplog.messages
-    )
+    assert "leaked tool call: web_search (spoken name) cut; executed=False" in caplog.messages
     assert tools["web_search"].runs == 0
     assert [(r["name"], r["status"], r["source"]) for r in reports] == [
         ("web_search", "cut", "leaked")
@@ -2880,9 +2757,7 @@ async def test_a_bare_one_word_call_streamed_in_pieces_is_never_heard(
         _said("{x:1}"),
         _FakeEvent("response.output_audio.done"),
         _FakeEvent("response.output_audio_transcript.done", transcript=said),
-        _FakeEvent(
-            "response.done", response=SimpleNamespace(status="completed", output=[])
-        ),
+        _FakeEvent("response.done", response=SimpleNamespace(status="completed", output=[])),
     )
     handler, tools = _leak_session(monkeypatch, events)
     reports = _capture_tool_reports(handler)
@@ -2890,9 +2765,7 @@ async def test_a_bare_one_word_call_streamed_in_pieces_is_never_heard(
     await _run_with_leaks(handler)
 
     assert _frames(handler) == []
-    assert [(r["name"], r["status"], r["source"]) for r in reports] == [
-        ("dance", "cut", "leaked")
-    ]
+    assert [(r["name"], r["status"], r["source"]) for r in reports] == [("dance", "cut", "leaked")]
 
 
 def test_a_call_heard_before_the_gate_could_judge_it_is_reported_as_played(
@@ -2918,9 +2791,7 @@ def test_a_call_heard_before_the_gate_could_judge_it_is_reported_as_played(
 async def test_a_single_plain_word_name_plays_whole_and_is_logged(
     monkeypatch: Any, caplog: Any
 ) -> None:
-    handler, tools = _leak_session(
-        monkeypatch, _reply_events("Dance!", audio_first=False)
-    )
+    handler, tools = _leak_session(monkeypatch, _reply_events("Dance!", audio_first=False))
     reports = _capture_tool_reports(handler)
     seen: list[tuple[Any, ...]] = []
     handler.set_transcript_observer(lambda *args: seen.append(args))
@@ -2952,12 +2823,8 @@ async def test_a_spoken_name_split_across_deltas_waits_for_the_whole_reply(
             _audio(1, 2),
             _said(" quiet."),
             _audio(3, 4),
-            _FakeEvent(
-                "response.output_audio_transcript.done", transcript="Stay quiet."
-            ),
-            _FakeEvent(
-                "response.done", response=SimpleNamespace(status="completed", output=[])
-            ),
+            _FakeEvent("response.output_audio_transcript.done", transcript="Stay quiet."),
+            _FakeEvent("response.done", response=SimpleNamespace(status="completed", output=[])),
         ),
     )
 
@@ -2978,9 +2845,7 @@ async def test_a_reply_with_no_transcript_done_is_logged_and_still_falls_back(
             _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
             _said("Hello there."),
             _audio(1, 2),
-            _FakeEvent(
-                "response.done", response=SimpleNamespace(status="completed", output=[])
-            ),
+            _FakeEvent("response.done", response=SimpleNamespace(status="completed", output=[])),
         ),
     )
 
@@ -2989,9 +2854,7 @@ async def test_a_reply_with_no_transcript_done_is_logged_and_still_falls_back(
 
     assert [list(array.reshape(-1)) for _rate, array in _frames(handler)] == [[1, 2]]
     fallbacks = [
-        m
-        for m in caplog.messages
-        if m.startswith("output gate: reply judged at response.done")
+        m for m in caplog.messages if m.startswith("output gate: reply judged at response.done")
     ]
     assert fallbacks == [
         "output gate: reply judged at response.done with no transcript.done (12 chars, audio=True, gate=pass)"
@@ -3002,9 +2865,7 @@ async def test_a_reply_with_no_transcript_done_is_logged_and_still_falls_back(
 async def test_a_reply_with_its_transcript_done_logs_no_fallback(
     monkeypatch: Any, caplog: Any
 ) -> None:
-    handler, _tools = _leak_session(
-        monkeypatch, _reply_events("Hello there.", audio_first=True)
-    )
+    handler, _tools = _leak_session(monkeypatch, _reply_events("Hello there.", audio_first=True))
 
     with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
         await _run_with_leaks(handler)
@@ -3022,12 +2883,8 @@ async def test_a_sentence_that_starts_like_a_name_plays_whole(monkeypatch: Any) 
             _audio(1, 2),
             _said(" warm tonight."),
             _audio(3, 4),
-            _FakeEvent(
-                "response.output_audio_transcript.done", transcript="Stay warm tonight."
-            ),
-            _FakeEvent(
-                "response.done", response=SimpleNamespace(status="completed", output=[])
-            ),
+            _FakeEvent("response.output_audio_transcript.done", transcript="Stay warm tonight."),
+            _FakeEvent("response.done", response=SimpleNamespace(status="completed", output=[])),
         ),
     )
 
@@ -3142,9 +2999,7 @@ async def test_the_done_transcript_decides_when_no_delta_came(monkeypatch: Any) 
             _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
             _audio(1, 2),
             _FakeEvent("response.output_audio.done"),
-            _FakeEvent(
-                "response.output_audio_transcript.done", transcript="(stays silent)"
-            ),
+            _FakeEvent("response.output_audio_transcript.done", transcript="(stays silent)"),
         ),
     )
 
@@ -3214,9 +3069,7 @@ async def test_a_cut_reply_is_never_counted_unheard(monkeypatch: Any) -> None:
 # --- function call outputs before response.create (2026-10-16) ---------------------
 
 
-def _ordering_client(
-    events: tuple[Any, ...], sent: list[tuple[str, Any]], handler: Any
-) -> Any:
+def _ordering_client(events: tuple[Any, ...], sent: list[tuple[str, Any]], handler: Any) -> Any:
     """Build a fake realtime client that records items and response.create calls in order."""
 
     async def _item_create(**kw: Any) -> None:
@@ -3229,7 +3082,9 @@ def _ordering_client(
     class _Conn:
         session = SimpleNamespace(update=AsyncMock())
         input_audio_buffer = SimpleNamespace(append=AsyncMock())
-        conversation = SimpleNamespace(item=SimpleNamespace(create=_item_create, delete=AsyncMock()))
+        conversation = SimpleNamespace(
+            item=SimpleNamespace(create=_item_create, delete=AsyncMock())
+        )
         response = SimpleNamespace(create=_response_create, cancel=AsyncMock())
 
         def __init__(self) -> None:
@@ -3312,11 +3167,7 @@ async def test_no_response_create_while_a_function_call_output_is_owed(
         await handler._run_realtime_session()
 
     kinds = [
-        (
-            "output"
-            if kind == "item" and payload.get("type") == "function_call_output"
-            else kind
-        )
+        ("output" if kind == "item" and payload.get("type") == "function_call_output" else kind)
         for kind, payload in sent
     ]
     assert "response.create" in kinds
@@ -3526,9 +3377,7 @@ async def test_a_dropped_tool_result_settles_its_owed_output(monkeypatch: Any) -
 async def test_owed_outputs_reset_on_reconnect(monkeypatch: Any) -> None:
     """A call owed by the last session holds nothing in the next one."""
     seen: list[set[str]] = []
-    handler = _session_handler(
-        monkeypatch, (lambda: seen.append(set(handler._owed_outputs)),)
-    )
+    handler = _session_handler(monkeypatch, (lambda: seen.append(set(handler._owed_outputs)),))
     handler._owe_output("stale")
 
     await handler._run_realtime_session()
@@ -3591,9 +3440,7 @@ def test_the_usage_line_reads_the_servers_counts() -> None:
 async def test_a_reply_logs_the_context_or_says_once_that_none_came(
     monkeypatch: Any, caplog: Any
 ) -> None:
-    handler = _session_handler(
-        monkeypatch, _reply_events("Hello there.", audio_first=False)
-    )
+    handler = _session_handler(monkeypatch, _reply_events("Hello there.", audio_first=False))
     handler._clear_queue = lambda: None
     with caplog.at_level(logging.INFO, logger=hf_mod.logger.name):
         await handler._run_realtime_session()
@@ -3607,9 +3454,7 @@ async def test_the_session_size_line_is_the_one_the_companions_senses_page_parse
     monkeypatch: Any, caplog: Any, companion_on: Any
 ) -> None:
     """The app logs 'Realtime session size: ...'; the companion's context_size regex reads it."""
-    handler = _session_handler(
-        monkeypatch, _reply_events("Hello there.", audio_first=False)
-    )
+    handler = _session_handler(monkeypatch, _reply_events("Hello there.", audio_first=False))
     handler._clear_queue = lambda: None
     with caplog.at_level(logging.INFO, logger=hf_mod.logger.name):
         await handler._run_realtime_session()
@@ -3622,7 +3467,10 @@ async def test_the_session_size_line_is_the_one_the_companions_senses_page_parse
     )
     parsed = context_size.session_size(line)
     assert parsed is not None and parsed["instructions"] > 0
-    assert f"~{(parsed['instructions'] + parsed['tool_chars']) // context_size.CHARS_PER_TOKEN} tokens" in line
+    assert (
+        f"~{(parsed['instructions'] + parsed['tool_chars']) // context_size.CHARS_PER_TOKEN} tokens"
+        in line
+    )
 
 
 @pytest.mark.asyncio
@@ -3637,9 +3485,7 @@ async def test_an_open_call_with_no_transcript_done_is_judged_whole_and_cut(
             _FakeEvent("response.created", response=SimpleNamespace(metadata=None)),
             _said(f"<call:idle_do_nothing{{reason:{q}ok{q}}}"),
             _audio(1, 2),
-            _FakeEvent(
-                "response.done", response=SimpleNamespace(metadata=None, usage=None)
-            ),
+            _FakeEvent("response.done", response=SimpleNamespace(metadata=None, usage=None)),
         ),
     )
     handler._clear_queue = lambda: None
@@ -3652,9 +3498,7 @@ async def test_a_played_reply_of_only_markup_reaches_the_supervisor_marked(
     monkeypatch: Any,
 ) -> None:
     """The review: cleaned to nothing, it vanished; now the supervisor logs it, never keeps it."""
-    handler = _session_handler(
-        monkeypatch, _reply_events("Hello there.", audio_first=False)
-    )
+    handler = _session_handler(monkeypatch, _reply_events("Hello there.", audio_first=False))
     handler._clear_queue = lambda: None
     monkeypatch.setattr(hf_mod, "without_calls", lambda text, tools=None: "")
     seen: list = []
@@ -3738,9 +3582,7 @@ async def test_a_reply_the_server_refused_for_an_owed_output_is_sent_once_it_is_
             ),
             _FakeEvent(
                 "error",
-                error=SimpleNamespace(
-                    message=_PENDING, type="response_failed", code=None
-                ),
+                error=SimpleNamespace(message=_PENDING, type="response_failed", code=None),
             ),
             _finish_tool,
         ),
@@ -3752,11 +3594,7 @@ async def test_a_reply_the_server_refused_for_an_owed_output_is_sent_once_it_is_
         await handler._run_realtime_session()
 
     kinds = [
-        (
-            "output"
-            if kind == "item" and payload.get("type") == "function_call_output"
-            else kind
-        )
+        ("output" if kind == "item" and payload.get("type") == "function_call_output" else kind)
         for kind, payload in sent
     ]
     assert kinds.count("response.create") == 1
@@ -3941,9 +3779,7 @@ def _response(
     response_id: str, spoken: str = "", calls: tuple[tuple[str, str], ...] = ()
 ) -> tuple[Any, ...]:
     """One response's events: created, `spoken` as transcript deltas, each (call_id, name), done."""
-    events: list[Any] = [
-        _FakeEvent("response.created", response=SimpleNamespace(id=response_id))
-    ]
+    events: list[Any] = [_FakeEvent("response.created", response=SimpleNamespace(id=response_id))]
     if spoken:
         events.append(
             _FakeEvent(
@@ -3993,9 +3829,7 @@ async def _run_with_tools(
 
         return _finish
 
-    handler.client = _ordering_client(
-        (_say, *events, *(_finisher(t) for t in done)), sent, handler
-    )
+    handler.client = _ordering_client((_say, *events, *(_finisher(t) for t in done)), sent, handler)
     await handler._run_realtime_session()
     return _kinds(sent)
 
@@ -4007,9 +3841,7 @@ async def test_express_in_a_response_that_already_spoke_gets_no_follow_up(
     monkeypatch: Any, caplog: pytest.LogCaptureFixture, say: str | None
 ) -> None:
     """A plain reply and the announcement path: speech plus express, then no second create."""
-    events = _response(
-        "r1", "Hello, you two! Good to see you both.", (("c1", "express"),)
-    )
+    events = _response("r1", "Hello, you two! Good to see you both.", (("c1", "express"),))
 
     with caplog.at_level(logging.INFO, logger=hf_mod.__name__):
         kinds = await _run_with_tools(
@@ -4017,10 +3849,7 @@ async def test_express_in_a_response_that_already_spoke_gets_no_follow_up(
         )
 
     assert kinds == (["line", "create", "output"] if say else ["output"])
-    assert (
-        "tool follow-up skipped: the response already spoke and only gestured"
-        in caplog.text
-    )
+    assert "tool follow-up skipped: the response already spoke and only gestured" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -4030,9 +3859,7 @@ async def test_express_in_a_silent_response_still_gets_its_follow_up(
     """A gesture with no speech is the normal case: its spoken answer comes in the follow-up."""
     events = _response("r1", "", (("c1", "express"),))
 
-    kinds = await _run_with_tools(
-        monkeypatch, events, (_done_tool("c1", "express", "r1"),)
-    )
+    kinds = await _run_with_tools(monkeypatch, events, (_done_tool("c1", "express", "r1"),))
 
     assert kinds == ["output", "create"]
 
@@ -4070,9 +3897,7 @@ async def test_a_gesture_with_a_lookup_in_one_batch_keeps_the_follow_up(
     monkeypatch: Any,
 ) -> None:
     """The lookup's answer still has to be spoken, so the batch keeps its one follow-up."""
-    events = _response(
-        "r1", "Good morning!", (("c1", "express"), ("c2", "test__get_weather"))
-    )
+    events = _response("r1", "Good morning!", (("c1", "express"), ("c2", "test__get_weather")))
     done = (
         _done_tool("c1", "express", "r1"),
         _done_tool("c2", "test__get_weather", "r1"),
@@ -4095,9 +3920,7 @@ async def test_a_newer_response_starting_does_not_change_the_calling_responses_f
     """The tool finishes after a second response: the follow-up depends on the response that called it."""
     events = _response("r1", first, (("c1", "express"),)) + _response("r2", second)
 
-    kinds = await _run_with_tools(
-        monkeypatch, events, (_done_tool("c1", "express", "r1"),)
-    )
+    kinds = await _run_with_tools(monkeypatch, events, (_done_tool("c1", "express", "r1"),))
 
     assert kinds == expected
 
@@ -4135,9 +3958,7 @@ async def test_express_finishing_before_response_done_is_still_skipped(
     async def _settle() -> None:
         await asyncio.sleep(0.05)
 
-    created, spoken, call, done = _response(
-        "r1", "Hello, you two!", (("c1", "express"),)
-    )
+    created, spoken, call, done = _response("r1", "Hello, you two!", (("c1", "express"),))
     handler.client = _ordering_client(
         (created, spoken, call, _finish_early, done, _settle), sent, handler
     )
@@ -4147,10 +3968,7 @@ async def test_express_finishing_before_response_done_is_still_skipped(
 
     assert order == ["tool resumed, r1 recorded"]
     assert _kinds(sent) == ["output"]
-    assert (
-        "tool follow-up skipped: the response already spoke and only gestured"
-        in caplog.text
-    )
+    assert "tool follow-up skipped: the response already spoke and only gestured" in caplog.text
 
 
 @pytest.mark.asyncio
@@ -4190,9 +4008,7 @@ async def test_a_closed_session_leaves_no_stale_batch_for_the_next(
     )
     with pytest.raises(ConnectionClosedError):
         await handler._run_realtime_session()
-    assert _kinds(sent) == [
-        "output"
-    ]  # express (c1) was still running: no follow-up yet
+    assert _kinds(sent) == ["output"]  # express (c1) was still running: no follow-up yet
 
     sent.clear()
     second = (
@@ -4235,9 +4051,7 @@ async def test_a_batch_spanning_a_user_turn_gets_one_follow_up(
 
     handler.client = _ordering_client(
         (
-            *_response(
-                "r1", "", (("c1", "test__get_weather"), ("c2", "test__get_weather"))
-            ),
+            *_response("r1", "", (("c1", "test__get_weather"), ("c2", "test__get_weather"))),
             _FakeEvent(
                 "conversation.item.input_audio_transcription.completed",
                 item_id="u1",
@@ -4280,9 +4094,7 @@ async def test_a_batch_spanning_a_user_turn_sends_one_create_past_the_hold(
 
     handler.client = _ordering_client(
         (
-            *_response(
-                "r1", "", (("c1", "test__get_weather"), ("c2", "test__get_weather"))
-            ),
+            *_response("r1", "", (("c1", "test__get_weather"), ("c2", "test__get_weather"))),
             _FakeEvent(
                 "conversation.item.input_audio_transcription.completed",
                 item_id="u1",
@@ -4317,16 +4129,10 @@ async def test_a_tool_cancelled_with_its_session_sends_nothing_into_the_next(
             await asyncio.sleep(60)
             return {"status": "done"}
 
-    monkeypatch.setattr(
-        hf_mod, "get_profile_instructions", lambda: "test"
-    )
-    monkeypatch.setattr(
-        hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default
-    )
+    monkeypatch.setattr(hf_mod, "get_profile_instructions", lambda: "test")
+    monkeypatch.setattr(hf_mod, "get_session_voice", lambda default=HF_DEFAULT_VOICE: default)
     monkeypatch.setattr(hf_mod, "get_tool_specs", lambda: [])
-    monkeypatch.setattr(
-        hf_mod.core_tools, "get_tools", lambda: {"express": _SlowExpress()}
-    )
+    monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"express": _SlowExpress()})
     handler = _plain_handler()
     reports = _capture_tool_reports(handler)
     sent: list[tuple[str, Any]] = []
@@ -4382,9 +4188,7 @@ def _streamed(*deltas: str, audio_between: bool = True) -> tuple[Any, ...]:
         *body,
         _FakeEvent("response.output_audio.done"),
         _FakeEvent("response.output_audio_transcript.done", transcript="".join(deltas)),
-        _FakeEvent(
-            "response.done", response=SimpleNamespace(status="completed", output=[])
-        ),
+        _FakeEvent("response.done", response=SimpleNamespace(status="completed", output=[])),
     )
 
 
@@ -4394,9 +4198,7 @@ def _streamed(*deltas: str, audio_between: bool = True) -> tuple[Any, ...]:
 async def test_a_json_tool_calls_leak_is_cut_from_speech(
     monkeypatch: Any, caplog: Any, text: str, audio_first: bool
 ) -> None:
-    handler, tools = _leak_session(
-        monkeypatch, _reply_events(text, audio_first=audio_first)
-    )
+    handler, tools = _leak_session(monkeypatch, _reply_events(text, audio_first=audio_first))
     reports = _capture_tool_reports(handler)
 
     with caplog.at_level(logging.WARNING, logger=hf_mod.logger.name):
@@ -4405,9 +4207,7 @@ async def test_a_json_tool_calls_leak_is_cut_from_speech(
     assert _frames(handler) == []
     assert "leaked tool call: recall (json) cut; executed=False" in caplog.messages
     assert tools["recall"].runs == 0  # recall is not leak_safe: cut, never run
-    assert [(r["name"], r["status"], r["source"]) for r in reports] == [
-        ("recall", "cut", "leaked")
-    ]
+    assert [(r["name"], r["status"], r["source"]) for r in reports] == [("recall", "cut", "leaked")]
 
 
 @pytest.mark.asyncio
@@ -4444,15 +4244,11 @@ async def test_a_json_tool_call_split_across_deltas_is_cut(
 
     assert _frames(handler) == []
     assert tools["recall"].runs == 0
-    assert [(r["name"], r["status"], r["source"]) for r in reports] == [
-        ("recall", "cut", "leaked")
-    ]
+    assert [(r["name"], r["status"], r["source"]) for r in reports] == [("recall", "cut", "leaked")]
 
 
 @pytest.mark.asyncio
-async def test_a_bare_json_function_object_is_cut(
-    monkeypatch: Any, caplog: Any
-) -> None:
+async def test_a_bare_json_function_object_is_cut(monkeypatch: Any, caplog: Any) -> None:
     text = '{"name": "dance", "arguments": {"move": "wiggle"}}'  # listed with the markup shapes before 10-23
     handler, tools = _leak_session(monkeypatch, _reply_events(text, audio_first=True))
     reports = _capture_tool_reports(handler)
@@ -4463,9 +4259,7 @@ async def test_a_bare_json_function_object_is_cut(
     assert _frames(handler) == []
     assert "leaked tool call: dance (json) cut; executed=False" in caplog.messages
     assert tools["dance"].runs == 0
-    assert [(r["name"], r["status"], r["source"]) for r in reports] == [
-        ("dance", "cut", "leaked")
-    ]
+    assert [(r["name"], r["status"], r["source"]) for r in reports] == [("dance", "cut", "leaked")]
 
 
 @pytest.mark.asyncio
@@ -4513,9 +4307,7 @@ async def test_each_json_call_in_a_list_goes_through_the_leaked_call_path(
 
 
 @pytest.mark.asyncio
-async def test_an_unknown_json_tool_is_cut_but_not_run(
-    monkeypatch: Any, caplog: Any
-) -> None:
+async def test_an_unknown_json_tool_is_cut_but_not_run(monkeypatch: Any, caplog: Any) -> None:
     text = '{"tool_calls": [{"function": "teleport", "parameters": {"to": "Paris"}}]}'
     handler, tools = _leak_session(monkeypatch, _reply_events(text, audio_first=True))
     reports = _capture_tool_reports(handler)
@@ -4525,12 +4317,8 @@ async def test_an_unknown_json_tool_is_cut_but_not_run(
 
     assert _frames(handler) == []
     assert all(tool.runs == 0 for tool in tools.values())
-    assert (
-        reports == []
-    )  # as with markup: an unregistered name is cut, with no tool to report
-    assert any(
-        m.startswith("spoken artifact cut (leaked tool call)") for m in caplog.messages
-    )
+    assert reports == []  # as with markup: an unregistered name is cut, with no tool to report
+    assert any(m.startswith("spoken artifact cut (leaked tool call)") for m in caplog.messages)
 
 
 @pytest.mark.asyncio
@@ -4559,9 +4347,7 @@ async def test_speech_with_braces_that_is_not_a_tool_call_is_spoken(
 
 
 @pytest.mark.asyncio
-async def test_markup_leaks_still_behave_as_before(
-    monkeypatch: Any, caplog: Any
-) -> None:
+async def test_markup_leaks_still_behave_as_before(monkeypatch: Any, caplog: Any) -> None:
     """Markup with braces in it stays markup: the JSON rule does not take it."""
     text = '<call:recall{query:<|"|>Tony<|"|>}/>'
     handler, tools = _leak_session(monkeypatch, _reply_events(text, audio_first=True))
@@ -4592,9 +4378,7 @@ async def test_a_json_call_that_closes_after_the_timer_released_its_audio_flushe
             _said('all", "parameters": {"query": "Tony"}}]\n}'),
             _audio(3, 4),
             _FakeEvent("response.output_audio.done"),
-            _FakeEvent(
-                "response.done", response=SimpleNamespace(status="completed", output=[])
-            ),
+            _FakeEvent("response.done", response=SimpleNamespace(status="completed", output=[])),
         ),
     )
     reports = _capture_tool_reports(handler)
@@ -4610,9 +4394,7 @@ async def test_a_json_call_that_closes_after_the_timer_released_its_audio_flushe
     ]  # the fake flush drained nothing
     assert "leaked tool call: recall (json) cut; executed=False" in caplog.messages
     assert tools["recall"].runs == 0
-    assert [(r["name"], r["status"], r["source"]) for r in reports] == [
-        ("recall", "cut", "leaked")
-    ]
+    assert [(r["name"], r["status"], r["source"]) for r in reports] == [("recall", "cut", "leaked")]
 
 
 def test_a_dropped_conversation_is_told_from_this_mornings_numbers() -> None:
@@ -4707,10 +4489,19 @@ async def test_a_trims_deletes_never_show_as_a_drop() -> None:
     handler._maybe_trim()
     point = handler._writer._drop
     handler._response_done_event.clear()  # this turn's reply is in flight
-    block = {"text": "## Your memory\nthrough the point", "top": 4, "through": point, "s": None,
-             "catch_up": None}  # fmt: skip
+    block = {
+        "text": "## Your memory\nthrough the point",
+        "top": 4,
+        "through": point,
+        "s": None,
+        "catch_up": None,
+    }
     handler._writer.parts_changed(
-        {"block": SimpleNamespace(name="block", version=2, value=block, session=5.0, expires_at=None)}
+        {
+            "block": SimpleNamespace(
+                name="block", version=2, value=block, session=5.0, expires_at=None
+            )
+        }
     )
     for _ in range(5):
         await asyncio.sleep(0)
@@ -4749,7 +4540,9 @@ async def test_his_reply_and_tool_call_reach_the_ledger(monkeypatch: Any) -> Non
 
 
 @pytest.mark.asyncio
-async def test_the_tail_never_reaches_the_ledger_and_its_answers_reach_the_writer(monkeypatch: Any) -> None:
+async def test_the_tail_never_reaches_the_ledger_and_its_answers_reach_the_writer(
+    monkeypatch: Any,
+) -> None:
     """The ledger skips the tail, so a trim never deletes it and it is not counted toward TRIM_AT.
 
     Its echo, its "deleted" answer and a "not found" answer to the writer's own delete go to the
@@ -4765,17 +4558,30 @@ async def test_the_tail_never_reaches_the_ledger_and_its_answers_reach_the_write
             _FakeEvent(
                 "error",
                 error=SimpleNamespace(
-                    message="not found", code=None, type="conversation_item_not_found", event_id="tail_delete_1"
+                    message="not found",
+                    code=None,
+                    type="conversation_item_not_found",
+                    event_id="tail_delete_1",
                 ),
             ),
         ),
     )
-    monkeypatch.setattr(handler._writer, "tail_created", lambda item_id: seen.append(("created", item_id)))
-    monkeypatch.setattr(handler._writer, "tail_deleted", lambda item_id: seen.append(("deleted", item_id)))
-    monkeypatch.setattr(handler._writer, "tail_not_found", lambda event_id: seen.append(("not found", event_id)))
+    monkeypatch.setattr(
+        handler._writer, "tail_created", lambda item_id: seen.append(("created", item_id))
+    )
+    monkeypatch.setattr(
+        handler._writer, "tail_deleted", lambda item_id: seen.append(("deleted", item_id))
+    )
+    monkeypatch.setattr(
+        handler._writer, "tail_not_found", lambda event_id: seen.append(("not found", event_id))
+    )
     await handler._run_realtime_session()
     assert "tail_abc" not in handler._prune.items and not handler._prune.users
-    assert seen == [("created", "tail_abc"), ("deleted", "tail_abc"), ("not found", "tail_delete_1")]
+    assert seen == [
+        ("created", "tail_abc"),
+        ("deleted", "tail_abc"),
+        ("not found", "tail_delete_1"),
+    ]
 
 
 def _handler():
@@ -4804,11 +4610,7 @@ def test_a_tagged_reply_is_counted_and_the_model_told_once_a_session() -> None:
     """11-03 19:31: four "<speak>" replies in a row, each copying the last."""
     from reachy_mini_conversation_app import huggingface_realtime as hr
 
-    cls = next(
-        c
-        for c in vars(hr).values()
-        if isinstance(c, type) and hasattr(c, "_ssml_spoken")
-    )
+    cls = next(c for c in vars(hr).values() if isinstance(c, type) and hasattr(c, "_ssml_spoken"))
     h = cls.__new__(cls)
     notes: list[str] = []
     h.add_note = lambda text, now=False: notes.append(text)
@@ -4865,9 +4667,7 @@ async def test_a_refusal_after_the_owed_output_landed_still_gets_one_reply_and_n
             _finish_tool,
             _FakeEvent(
                 "error",
-                error=SimpleNamespace(
-                    message=_PENDING, type="response_failed", code=None
-                ),
+                error=SimpleNamespace(message=_PENDING, type="response_failed", code=None),
             ),
             _settle,
         ),
@@ -4913,8 +4713,11 @@ async def test_an_empty_turn_that_cut_his_reply_mid_way_gets_the_reply_again(
             (
                 _FakeEvent("input_audio_buffer.speech_started", item_id="u1"),
                 *between,
-                _FakeEvent("conversation.item.input_audio_transcription.completed", item_id="u1",
-                           transcript=transcript),  # fmt: skip
+                _FakeEvent(
+                    "conversation.item.input_audio_transcription.completed",
+                    item_id="u1",
+                    transcript=transcript,
+                ),
                 _settle,
             ),
             sent,
@@ -5213,7 +5016,11 @@ async def _cut_then_empty_turn(
     await end(handler, conns[0], first)
 
     second = await _session(handler)
-    conns[1].push(_FakeEvent("conversation.item.input_audio_transcription.completed", item_id="u2", transcript=""))
+    conns[1].push(
+        _FakeEvent(
+            "conversation.item.input_audio_transcription.completed", item_id="u2", transcript=""
+        )
+    )
     await conns[1].processed()
     await conns[1].close()
     await asyncio.wait_for(second, timeout=1.0)
@@ -5275,9 +5082,7 @@ async def test_a_bare_tag_split_across_deltas_is_held_then_cut(
             _audio(1, 2),
             _said("y_quiet/>"),
             _audio(3, 4),
-            _FakeEvent(
-                "response.output_audio_transcript.done", transcript="<stay_quiet/>"
-            ),
+            _FakeEvent("response.output_audio_transcript.done", transcript="<stay_quiet/>"),
         ),
     )
     cleared: list[bool] = []
@@ -5330,9 +5135,7 @@ async def test_a_lone_bare_tag_whose_verdict_comes_after_the_short_hold_is_never
             _said("<stay_quiet/>"),
             _audio(1, 2),
             lambda: asyncio.sleep(0.15),
-            _FakeEvent(
-                "response.output_audio_transcript.done", transcript="<stay_quiet/>"
-            ),
+            _FakeEvent("response.output_audio_transcript.done", transcript="<stay_quiet/>"),
         ),
     )
     cleared: list[bool] = []
@@ -5360,9 +5163,7 @@ async def test_a_spoken_name_is_never_voiced_when_its_verdict_comes_after_the_sh
             lambda: asyncio.sleep(0.15),
             _audio(3, 4),
             _FakeEvent("response.output_audio.done"),
-            _FakeEvent(
-                "response.output_audio_transcript.done", transcript="Stay quiet."
-            ),
+            _FakeEvent("response.output_audio_transcript.done", transcript="Stay quiet."),
         ),
     )
     cleared: list[bool] = []
@@ -5401,9 +5202,7 @@ async def test_the_spoken_name_hold_is_bounded(monkeypatch: Any) -> None:
 @pytest.mark.parametrize(
     "text", ["Sure.", "Stay calm, it's fine", "I'll stay quiet while you two talk."]
 )
-async def test_ordinary_replies_are_released_at_once(
-    monkeypatch: Any, text: str
-) -> None:
+async def test_ordinary_replies_are_released_at_once(monkeypatch: Any, text: str) -> None:
     sizes: list[int] = []
     handler: HuggingFaceRealtimeHandler
     events = (
@@ -5421,15 +5220,11 @@ async def test_ordinary_replies_are_released_at_once(
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "transcript", ["<stay quiet/>", "<speak><stay_quiet/></speak>"]
-)
+@pytest.mark.parametrize("transcript", ["<stay quiet/>", "<speak><stay_quiet/></speak>"])
 async def test_a_spaced_or_ssml_wrapped_tool_tag_is_cut_with_no_audio(
     monkeypatch: Any, transcript: str
 ) -> None:
-    handler, tools = _leak_session(
-        monkeypatch, _reply_events(transcript, audio_first=False)
-    )
+    handler, tools = _leak_session(monkeypatch, _reply_events(transcript, audio_first=False))
     cleared: list[bool] = []
     handler._clear_queue = lambda: cleared.append(True)
 
@@ -5552,9 +5347,7 @@ def _cancel_case_delta(response_id: str, *samples: int) -> _FakeEvent:
 def _cancel_case_event(event_type: str, response_id: str) -> _FakeEvent:
     return _FakeEvent(
         event_type,
-        response=SimpleNamespace(
-            id=response_id, metadata=None, status="completed", output=[]
-        ),
+        response=SimpleNamespace(id=response_id, metadata=None, status="completed", output=[]),
     )
 
 
@@ -5676,9 +5469,7 @@ async def test_an_interrupt_drops_deltas_that_carry_no_response_id(
     played = _cancel_case_samples(handler)
     assert [3, 4] not in played and [7, 8] not in played
     assert [5, 6] in played
-    counts = [
-        r.getMessage() for r in caplog.records if "audio deltas" in r.getMessage()
-    ]
+    counts = [r.getMessage() for r in caplog.records if "audio deltas" in r.getMessage()]
     assert counts == ["interrupt: dropped 2 audio deltas of the cancelled response"]
 
 
@@ -5734,9 +5525,7 @@ async def test_a_tool_of_the_interrupted_reply_gets_no_follow_up(
     reasons: list[str] = []
     events = _response("r1", spoken, (("c1", tool),))
 
-    kinds = await _run_interrupted(
-        monkeypatch, events, (_done_tool("c1", tool, "r1"),), reasons
-    )
+    kinds = await _run_interrupted(monkeypatch, events, (_done_tool("c1", tool, "r1"),), reasons)
 
     from reachy_mini_conversation_app.console import LocalStream
 
@@ -5802,9 +5591,7 @@ async def test_a_cancelled_reply_that_promised_a_lookup_gets_no_nudge(
             transcript="Let me check.",
             response_id="r1",
         ),
-        _FakeEvent(
-            "response.done", response=SimpleNamespace(id="r1", status="cancelled")
-        ),
+        _FakeEvent("response.done", response=SimpleNamespace(id="r1", status="cancelled")),
         lambda: asyncio.sleep(0.05),
     )
     handler = _session_handler(monkeypatch, ())
@@ -5823,7 +5610,7 @@ async def test_a_cancelled_reply_that_promised_a_lookup_gets_no_nudge(
         ("Thin", "king", " Process", ":", "\n1. Current state: asked about soup."),
         ("**Th", "ought Pro", "cess**", "\nThey asked about soup."),
     ],
-)  # fmt: skip
+)
 async def test_plain_reasoning_split_across_deltas_is_cut_and_marked(
     monkeypatch: Any, deltas: tuple[str, ...]
 ) -> None:
@@ -5851,7 +5638,7 @@ async def test_a_reply_that_starts_like_a_header_plays_whole(monkeypatch: Any) -
 async def test_reasoning_found_after_the_hold_released_its_audio_flushes_the_player(
     monkeypatch: Any,
 ) -> None:
-    """"<" holds, the timeout releases its audio, then the thought marker cuts and flushes.
+    """ "<" holds, the timeout releases its audio, then the thought marker cuts and flushes.
 
     "<" could start "<call:", so it waits the spoken-name hold too."""
     monkeypatch.setattr(hf_mod, "SPOKEN_ARTIFACT_HOLD_S", 0.05)
@@ -6029,7 +5816,7 @@ async def test_the_2113_interact_reply_runs_express_and_is_deleted(
         return {"ok": True}
 
     monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"express": express})
-    said = "<p> <interact> <call name=\"express\" args=\"{feeling: 'curiosity', intensity: 0.4}\"/>"
+    said = '<p> <interact> <call name="express" args="{feeling: \'curiosity\', intensity: 0.4}"/>'
     verdict = hf_mod.judge(said, hf_mod.ToolNames([("express", False)]), final=True)
     assert verdict.tool == "express"
     handler._gate_cut_kind, handler._gate_text = verdict.kind, said
@@ -6061,7 +5848,7 @@ async def test_the_2113_shape_streamed_is_cut_before_any_audio_and_runs_express_
 
     monkeypatch.setattr(hf_mod.core_tools, "get_tools", lambda: {"express": express})
     said = (
-        "<p> <interact> <call name=\"express\" args=\"{feeling: 'curiosity', intensity: 0.4}\"/>"
+        '<p> <interact> <call name="express" args="{feeling: \'curiosity\', intensity: 0.4}"/>'
         + tail
     )
     handler._gate_start()
@@ -6093,7 +5880,6 @@ async def test_a_reply_with_markup_the_gate_passed_raises_the_alarm(caplog: Any)
     clean_reports = _capture_tool_reports(clean)
     clean._scrub_leak("it8", "Hello there.", "Hello there.")
     assert clean_reports == []
-
 
 
 @pytest.mark.asyncio
@@ -6253,7 +6039,10 @@ async def test_a_thoughts_reply_is_asked_out_of_band_in_writing_with_the_room_in
     body = sent[0][1]["response"]
     assert body["conversation"] == "none"
     profile = prompts_mod._profile_instructions()
-    assert body["instructions"] == f"## Your memory\n[10:01] (someone else talked with you here)\n\n{profile}"
+    assert (
+        body["instructions"]
+        == f"## Your memory\n[10:01] (someone else talked with you here)\n\n{profile}"
+    )
     assert "guest's words" not in body["instructions"]
     assert body["output_modalities"] == ["text"] and body["tool_choice"] == "none"
     assert body["tools"] == []  # 11-13: a call it made was dropped and left no text
@@ -6282,7 +6071,13 @@ async def test_a_thoughts_reply_is_reported_noted_and_never_spoken(monkeypatch: 
     assert handler._writer.view.messages == ()  # the app builds no record of its own
     assert not hasattr(handler._writer, "add_thought")
     assert lines == [
-        ("user", "(a thought from Hadley) did you see the boat?", True, None, {"thought": "discord:1"}),
+        (
+            "user",
+            "(a thought from Hadley) did you see the boat?",
+            True,
+            None,
+            {"thought": "discord:1"},
+        ),
         ("assistant", "Yes, a big one!", True, None, {"thought": "discord:1"}),
     ]
     assert "thought_done" in reasons and "response_done_silent" not in reasons
@@ -6292,7 +6087,9 @@ async def test_a_thoughts_reply_is_reported_noted_and_never_spoken(monkeypatch: 
 @pytest.mark.asyncio
 async def test_a_thoughts_leaked_call_is_cut_by_the_gate(monkeypatch: Any) -> None:
     """A reply that is a leaked tool call is no reply: null, with the gate's why."""
-    handler, _sent, replies = _thought_session(monkeypatch, "<call:stay_quiet/>", _thought_response())
+    handler, _sent, replies = _thought_session(
+        monkeypatch, "<call:stay_quiet/>", _thought_response()
+    )
 
     await handler._run_realtime_session()
 
@@ -6396,7 +6193,9 @@ def _kind_tool(kind: str | None) -> Any:
 def test_tool_kind_reads_what_the_tool_declares() -> None:
     registry = {"lookup_thing": _kind_tool("lookup"), "web_search": _kind_tool("plain")}
     assert hf_mod.tool_kind("lookup_thing", registry) == "lookup"
-    assert hf_mod.tool_kind("web_search", registry) == "plain"  # a declaration, not the name, decides
+    assert (
+        hf_mod.tool_kind("web_search", registry) == "plain"
+    )  # a declaration, not the name, decides
     assert hf_mod.tool_kind("flights", {"flights": _kind_tool(None)}) == "plain"
 
 
@@ -6404,8 +6203,16 @@ def test_with_the_companion_every_tool_declares_its_kind(companion_on: Any) -> N
     """The join: the companion's app tools declare the kind he treats them by."""
     import ast
 
-    old_names = {"boats": "lookup", "flights": "lookup", "transit": "lookup", "events": "lookup",
-                 "why_lit": "lookup", "weather": "lookup", "web_search": "search", "express": "gesture"}
+    old_names = {
+        "boats": "lookup",
+        "flights": "lookup",
+        "transit": "lookup",
+        "events": "lookup",
+        "why_lit": "lookup",
+        "weather": "lookup",
+        "web_search": "search",
+        "express": "gesture",
+    }
     declared: dict[str, Any] = {}
     for path in sorted((companion_on / "app_tools").glob("companion_*.py")):
         for node in ast.walk(ast.parse(path.read_text())):
@@ -6421,11 +6228,15 @@ def test_with_the_companion_every_tool_declares_its_kind(companion_on: Any) -> N
                     declared[attrs["name"]] = attrs.get("kind")
     for name, kind in old_names.items():
         assert declared.get(name) == kind, name
-    assert all(hf_mod.tool_kind(n, {n: _kind_tool(k)}) == (k or "plain") for n, k in declared.items())
+    assert all(
+        hf_mod.tool_kind(n, {n: _kind_tool(k)}) == (k or "plain") for n, k in declared.items()
+    )
 
 
 @pytest.mark.asyncio
-async def test_a_thoughts_done_reaches_his_instructions_by_the_companions_part(monkeypatch: Any) -> None:
+async def test_a_thoughts_done_reaches_his_instructions_by_the_companions_part(
+    monkeypatch: Any,
+) -> None:
     """Unit 6: a thought's reply, published back by a fake companion as the part, is composed."""
     from reachy_mini_conversation_app import parts as parts_mod
 
@@ -6436,8 +6247,16 @@ async def test_a_thoughts_done_reaches_his_instructions_by_the_companions_part(m
         nonlocal record
         replies.append((thought_id, text, why))
         line = f"(a thought from Hadley, answered) did you see the boat? / (your reply) {text or '(none)'}"
-        wire = {"name": "messages", "version": 1, "value": [line], "session": None, "expires_at": None}
-        record, _, _ = parts_mod.apply(record, {"epoch": "e1", "snapshot": True, "version": 1, "parts": [wire]})
+        wire = {
+            "name": "messages",
+            "version": 1,
+            "value": [line],
+            "session": None,
+            "expires_at": None,
+        }
+        record, _, _ = parts_mod.apply(
+            record, {"epoch": "e1", "snapshot": True, "version": 1, "parts": [wire]}
+        )
         handler.parts_changed(record)
 
     handler.on_thought_reply = companion
@@ -6452,6 +6271,8 @@ async def test_a_thoughts_done_reaches_his_instructions_by_the_companions_part(m
         "### Thoughts you answered in this conversation\n"
         "(a thought from Hadley, answered) did you see the boat? / (your reply) Yes, a big one!"
     ) in iw.compose_tail(handler._writer.view)
+
+
 # --- each response by its id (route all, Unit 7: ConvoAll rule 6) ---------------------------
 
 
@@ -6761,9 +6582,12 @@ def _heard_was(handler: Any, item: str) -> Callable[[], None]:
 
 def _line_record(item: str, version: int = 1) -> Any:
     part = SimpleNamespace(
-        name="line", version=version, value={"item": item, "call": 1, "text": _ACT},
-        session=None, expires_at=None,
-    )  # fmt: skip
+        name="line",
+        version=version,
+        value={"item": item, "call": 1, "text": _ACT},
+        session=None,
+        expires_at=None,
+    )
     return SimpleNamespace(held={"line": part})
 
 
@@ -6800,7 +6624,9 @@ async def test_an_empty_transcript_withdraws_the_line_before_the_recreate(monkey
             _FakeEvent("input_audio_buffer.speech_started", item_id="i1"),
             _line_comes,
             _FakeEvent(
-                "conversation.item.input_audio_transcription.completed", item_id="i1", transcript=" "
+                "conversation.item.input_audio_transcription.completed",
+                item_id="i1",
+                transcript=" ",
             ),
         )
     )
@@ -6837,7 +6663,9 @@ async def test_a_failed_transcription_withdraws_the_open_items_line(monkeypatch:
 
 
 @pytest.mark.asyncio
-async def test_an_unfinished_transcript_sends_its_activity_report_and_no_text(monkeypatch: Any) -> None:
+async def test_an_unfinished_transcript_sends_its_activity_report_and_no_text(
+    monkeypatch: Any,
+) -> None:
     """A user_transcription_delta event reports activity and sends no text to the transcript observer."""
     handler = _session_handler(
         monkeypatch,
@@ -6939,7 +6767,10 @@ def _follow_up_session(
         await asyncio.sleep(0.05)
         record.append("check")
 
-    events: list[Any] = [_FakeEvent("input_audio_buffer.speech_started", item_id="i2"), _queue_follow_up]
+    events: list[Any] = [
+        _FakeEvent("input_audio_buffer.speech_started", item_id="i2"),
+        _queue_follow_up,
+    ]
     for event in newer_turn:
         events += [event, _check]
     handler.client = _make_fake_realtime_client(events=tuple(events))
@@ -6947,7 +6778,9 @@ def _follow_up_session(
 
 
 @pytest.mark.asyncio
-async def test_a_stale_follow_up_waits_for_the_newer_turns_end(monkeypatch: Any, caplog: Any) -> None:
+async def test_a_stale_follow_up_waits_for_the_newer_turns_end(
+    monkeypatch: Any, caplog: Any
+) -> None:
     """Fu8leannofu (NoFuNewer): a stale follow-up waits for the newer turn's end.
 
     The follow-up for turn 1 is not created while turn 2 is open, nor at its transcript's end.
@@ -6959,7 +6792,9 @@ async def test_a_stale_follow_up_waits_for_the_newer_turns_end(monkeypatch: Any,
         monkeypatch,
         (
             _FakeEvent(
-                "conversation.item.input_audio_transcription.completed", item_id="i2", transcript="Hello"
+                "conversation.item.input_audio_transcription.completed",
+                item_id="i2",
+                transcript="Hello",
             ),
             _FakeEvent("response.created", response=SimpleNamespace(id="r2")),
             _FakeEvent("response.done", response=SimpleNamespace(id="r2", usage=None)),
@@ -6979,7 +6814,9 @@ async def test_a_stale_follow_up_goes_after_an_empty_newer_turn(monkeypatch: Any
         monkeypatch,
         (
             _FakeEvent(
-                "conversation.item.input_audio_transcription.completed", item_id="i2", transcript=" "
+                "conversation.item.input_audio_transcription.completed",
+                item_id="i2",
+                transcript=" ",
             ),
         ),
     )
@@ -6999,7 +6836,9 @@ def _line_session(
     the tail is recorded as (moment, whether it holds the line, whether it holds the nudge's note).
     """
     handler = _session_handler(monkeypatch, ())
-    line = SimpleNamespace(name="line", version=1, value={"item": "i1", "call": 1, "text": "ACT"}, session=None)
+    line = SimpleNamespace(
+        name="line", version=1, value={"item": "i1", "call": 1, "text": "ACT"}, session=None
+    )
     handler.parts_source = lambda: SimpleNamespace(held={"line": line})
     record: list[str] = []
     tails: list[tuple[str, bool, bool]] = []
@@ -7031,7 +6870,11 @@ def _line_session(
             _heard,
             _FakeEvent("input_audio_buffer.speech_started", item_id="i2"),
             _queue,
-            _FakeEvent("conversation.item.input_audio_transcription.completed", item_id="i2", transcript="Hello"),
+            _FakeEvent(
+                "conversation.item.input_audio_transcription.completed",
+                item_id="i2",
+                transcript="Hello",
+            ),
             _tail("transcript"),
             _FakeEvent("response.created", response=SimpleNamespace(id="r2")),
             _tail("created"),
@@ -7043,7 +6886,9 @@ def _line_session(
 
 
 @pytest.mark.asyncio
-async def test_a_person_speaking_while_a_tool_runs_keeps_the_line_in_their_replys_tail(monkeypatch: Any) -> None:
+async def test_a_person_speaking_while_a_tool_runs_keeps_the_line_in_their_replys_tail(
+    monkeypatch: Any,
+) -> None:
     """A tool's follow-up held for a newer turn writes no tail until it goes (LineReaches).
 
     The person's reply reads the line; that reply carries the tool's answer, so the follow-up
@@ -7133,7 +6978,9 @@ async def test_a_transcript_with_text_sends_no_write(monkeypatch: Any) -> None:
             _FakeEvent("input_audio_buffer.speech_started", item_id="i1"),
             _line_comes,
             _FakeEvent(
-                "conversation.item.input_audio_transcription.completed", item_id="i1", transcript="Hello"
+                "conversation.item.input_audio_transcription.completed",
+                item_id="i1",
+                transcript="Hello",
             ),
             _after,
         )
@@ -7145,7 +6992,9 @@ async def test_a_transcript_with_text_sends_no_write(monkeypatch: Any) -> None:
 
 
 @pytest.mark.asyncio
-async def test_a_microphone_stopped_mid_turn_withdraws_the_line_and_ends_the_turn(monkeypatch: Any) -> None:
+async def test_a_microphone_stopped_mid_turn_withdraws_the_line_and_ends_the_turn(
+    monkeypatch: Any,
+) -> None:
     """end_user_turn withdraws the open item's line and ends the turn: no transcript will come."""
     handler, _ = _sender_handler(monkeypatch)
     _line_shown(handler)
@@ -7160,7 +7009,9 @@ async def test_a_microphone_stopped_mid_turn_withdraws_the_line_and_ends_the_tur
 
 
 @pytest.mark.asyncio
-async def test_a_stale_follow_up_at_its_deadline_withdraws_the_line_then_goes(monkeypatch: Any) -> None:
+async def test_a_stale_follow_up_at_its_deadline_withdraws_the_line_then_goes(
+    monkeypatch: Any,
+) -> None:
     """At _OWED_OUTPUT_TIMEOUT the newer turn ends as by the forced path; the follow-up goes.
 
     The follow-up never reads the line, and nothing starts the drop detector's measure again.
@@ -7170,7 +7021,9 @@ async def test_a_stale_follow_up_at_its_deadline_withdraws_the_line_then_goes(mo
     order: list[str] = []
 
     async def _tail(**kwargs: Any) -> None:
-        order.append("shown" if iw.LINE_HEADING in kwargs["item"]["content"][0]["text"] else "withdrawn")
+        order.append(
+            "shown" if iw.LINE_HEADING in kwargs["item"]["content"][0]["text"] else "withdrawn"
+        )
 
     async def _create(**kwargs: Any) -> None:
         order.append("create")
@@ -7236,7 +7089,9 @@ async def test_the_reply_done_and_the_forced_path_end_the_newer_turn(monkeypatch
             _FakeEvent("response.done", response=SimpleNamespace(id="r1", usage=None)),
             lambda: seen.append(handler._open_turn),
             _FakeEvent(
-                "conversation.item.input_audio_transcription.completed", item_id="i2", transcript="Hello"
+                "conversation.item.input_audio_transcription.completed",
+                item_id="i2",
+                transcript="Hello",
             ),
             lambda: seen.append(handler._open_turn),  # its transcript does not end it (fCommit)
             _FakeEvent("response.created", response=SimpleNamespace(id="r2")),
@@ -7255,7 +7110,9 @@ async def test_the_reply_done_and_the_forced_path_end_the_newer_turn(monkeypatch
     assert handler._open_turn is None
 
 
-def _answers_session(monkeypatch: Any, steps: tuple[Any, ...]) -> tuple[Any, list[tuple[str, str | None]]]:
+def _answers_session(
+    monkeypatch: Any, steps: tuple[Any, ...]
+) -> tuple[Any, list[tuple[str, str | None]]]:
     """Build a session whose assistant finals are recorded as (text, answers)."""
     handler = _session_handler(monkeypatch, ())
     got: list[tuple[str, str | None]] = []
@@ -7272,7 +7129,9 @@ def _answers_session(monkeypatch: Any, steps: tuple[Any, ...]) -> tuple[Any, lis
 def _turn_and_reply(item: str, rid: str, said: str) -> tuple[Any, ...]:
     return (
         _FakeEvent("input_audio_buffer.speech_started", item_id=item),
-        _FakeEvent("conversation.item.input_audio_transcription.completed", item_id=item, transcript="Hi"),
+        _FakeEvent(
+            "conversation.item.input_audio_transcription.completed", item_id=item, transcript="Hi"
+        ),
         _FakeEvent("response.created", response=SimpleNamespace(id=rid)),
         _FakeEvent("response.output_audio_transcript.done", transcript=said, response_id=rid),
         _FakeEvent("response.done", response=SimpleNamespace(id=rid, usage=None)),
@@ -7292,10 +7151,18 @@ async def test_his_transcript_carries_the_item_it_answered(monkeypatch: Any) -> 
         _turn_and_reply("i1", "r1", "Hello.")
         + (
             _FakeEvent("input_audio_buffer.speech_started", item_id="i2"),
-            _FakeEvent("conversation.item.input_audio_transcription.completed", item_id="i2", transcript="So"),
+            _FakeEvent(
+                "conversation.item.input_audio_transcription.completed",
+                item_id="i2",
+                transcript="So",
+            ),
             _FakeEvent("response.created", response=SimpleNamespace(id="r2")),
-            _FakeEvent("response.output_audio_transcript.done", transcript="Well, I", response_id="r2"),
-            _FakeEvent("response.done", response=SimpleNamespace(id="r2", status="cancelled", usage=None)),
+            _FakeEvent(
+                "response.output_audio_transcript.done", transcript="Well, I", response_id="r2"
+            ),
+            _FakeEvent(
+                "response.done", response=SimpleNamespace(id="r2", status="cancelled", usage=None)
+            ),
         ),
     )
     await handler._run_realtime_session()
@@ -7314,11 +7181,15 @@ async def test_a_say_or_request_reply_after_the_reply_carries_no_item(monkeypatc
         _turn_and_reply("i1", "r1", "Hello.")
         + (
             _FakeEvent("response.created", response=SimpleNamespace(id="r2")),
-            _FakeEvent("response.output_audio_transcript.done", transcript="A reminder.", response_id="r2"),
+            _FakeEvent(
+                "response.output_audio_transcript.done", transcript="A reminder.", response_id="r2"
+            ),
             _FakeEvent("response.done", response=SimpleNamespace(id="r2", usage=None)),
             _FakeEvent("input_audio_buffer.speech_started", item_id="i2"),
             _FakeEvent("response.created", response=SimpleNamespace(id="r3")),
-            _FakeEvent("response.output_audio_transcript.done", transcript="Another.", response_id="r3"),
+            _FakeEvent(
+                "response.output_audio_transcript.done", transcript="Another.", response_id="r3"
+            ),
             _FakeEvent("response.done", response=SimpleNamespace(id="r3", usage=None)),
         ),
     )
@@ -7343,10 +7214,17 @@ async def test_a_follow_up_and_the_nudge_carry_the_same_item(monkeypatch: Any) -
         + (
             _follow_up_owed,
             _FakeEvent("response.created", response=SimpleNamespace(id="r2")),
-            _FakeEvent("response.output_audio_transcript.done", transcript="It is sunny.", response_id="r2"),
+            _FakeEvent(
+                "response.output_audio_transcript.done", transcript="It is sunny.", response_id="r2"
+            ),
             _FakeEvent("response.done", response=SimpleNamespace(id="r2", usage=None)),
-            _FakeEvent("response.created", response=SimpleNamespace(id="r3", metadata=dict(hf_mod.NUDGE_TAG))),
-            _FakeEvent("response.output_audio_transcript.done", transcript="Here it is.", response_id="r3"),
+            _FakeEvent(
+                "response.created",
+                response=SimpleNamespace(id="r3", metadata=dict(hf_mod.NUDGE_TAG)),
+            ),
+            _FakeEvent(
+                "response.output_audio_transcript.done", transcript="Here it is.", response_id="r3"
+            ),
             _FakeEvent("response.done", response=SimpleNamespace(id="r3", usage=None)),
         )
     )
@@ -7405,7 +7283,6 @@ async def test_an_out_of_band_create_writes_no_tail(monkeypatch: Any) -> None:
 
     assert sent == [own]
     handler.connection.conversation.item.create.assert_not_awaited()
-
 
 
 def test_a_heard_reply_is_marked_with_its_response_and_the_time_from_its_first_audio() -> None:

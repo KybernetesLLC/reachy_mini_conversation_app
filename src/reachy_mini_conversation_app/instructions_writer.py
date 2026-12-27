@@ -18,14 +18,14 @@ See: docs/formal/conversation-d (the companion's repo), ConvoAll, "Ticket 333".
 """
 
 from __future__ import annotations
-import time
-import uuid
+
 import asyncio
 import logging
-from typing import Any, Callable
-from dataclasses import field, replace, dataclass
-from collections.abc import Mapping, Coroutine
-
+import time
+import uuid
+from collections.abc import Callable, Coroutine, Mapping
+from dataclasses import dataclass, field, replace
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
@@ -605,7 +605,9 @@ class InstructionsWriter:
         until the next trim or S.
         """
         if self._drop is not None and self.clock() - self._drop_at > DROP_WAIT_SECONDS:
-            logger.info("Talk prune: no block for the reported item in %.0f s; let go", DROP_WAIT_SECONDS)
+            logger.info(
+                "Talk prune: no block for the reported item in %.0f s; let go", DROP_WAIT_SECONDS
+            )
             self._drop = None
         return self._drop is not None
 
@@ -632,7 +634,11 @@ class InstructionsWriter:
         if self.view is None:
             return
         line = part_line(self._held.get(LINE_PART), self.clock())
-        if line is not None and self.view.line is not None and line.version == self.view.line.version:
+        if (
+            line is not None
+            and self.view.line is not None
+            and line.version == self.view.line.version
+        ):
             line = self.view.line  # the same version keeps its arrival time
         self.view = replace(self.view, open_item=item or None, heard=heard or None, line=line)
         self._note = None
@@ -716,7 +722,9 @@ class InstructionsWriter:
         if item_id is None or self.tail.held.pop(item_id, False) is False:
             return
         self.tail.strays.discard(item_id)
-        self.tail.deletes = {event: held for event, held in self.tail.deletes.items() if held != item_id}
+        self.tail.deletes = {
+            event: held for event, held in self.tail.deletes.items() if held != item_id
+        }
 
     def tail_not_found(self, event_id: str | None) -> None:
         """Note a tail delete answered "not found"; the id's deadline starts at the first."""
@@ -793,7 +801,9 @@ class InstructionsWriter:
             deleted += await self.prune.delete_before(conn, item, through=True)
         return deleted
 
-    async def replace_tail(self, why: str, *, always: bool = False, own_create: bool = False) -> None:
+    async def replace_tail(
+        self, why: str, *, always: bool = False, own_create: bool = False
+    ) -> None:
         """Replace the tail when its text changed: delete every held id, then create it anew.
 
         An unchanged tail is replaced too while a stray is in the chat, so a tail whose create
@@ -975,6 +985,10 @@ def _now_summary(view: View, now: float) -> str:
     if part is None:
         return "no just now"
     at = part.value.get("at_mono")
-    age = f", {now - at:.1f} s old" if isinstance(at, (int, float)) and not isinstance(at, bool) else ""
+    age = (
+        f", {now - at:.1f} s old"
+        if isinstance(at, (int, float)) and not isinstance(at, bool)
+        else ""
+    )
     speaker = ", its speaker shown" if now_speaker(view) else ""
     return f"just now v{part.version}{age}{speaker}"

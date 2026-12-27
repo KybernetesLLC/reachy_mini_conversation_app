@@ -12,27 +12,28 @@ the function, ``function`` returns None and the caller keeps its own read; that 
 """
 
 from __future__ import annotations
+
+import importlib
+import logging
 import os
 import sys
-import logging
-import importlib
-from typing import Any, Callable, Optional
+from collections.abc import Callable
 from pathlib import Path
-
+from typing import Any
 
 logger = logging.getLogger(__name__)
 
 TOOLS_ENV = "REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY"
-_found: dict[tuple[str, str], Optional[Callable[..., Any]]] = {}
+_found: dict[tuple[str, str], Callable[..., Any] | None] = {}
 
 
-def src_dir() -> Optional[Path]:
+def src_dir() -> Path | None:
     """Return the companion's ``src``, beside its app tools folder, or None when no folder is named."""
     tools = os.environ.get(TOOLS_ENV, "").strip()
     return Path(tools).expanduser().resolve().parent / "src" if tools else None
 
 
-def function(module: str, name: str) -> Optional[Callable[..., Any]]:
+def function(module: str, name: str) -> Callable[..., Any] | None:
     """Return ``reachy_companion.<module>.<name>``, or None when it cannot be imported (logged once)."""
     key = (module, name)
     if key not in _found:
@@ -43,7 +44,9 @@ def function(module: str, name: str) -> Optional[Callable[..., Any]]:
             _found[key] = getattr(importlib.import_module(f"reachy_companion.{module}"), name)
         except Exception as exc:  # not there, an older companion, or one that fails to import
             _found[key] = None
-            logger.warning("companion: no %s.%s (%s); the app's own read is used", module, name, exc)
+            logger.warning(
+                "companion: no %s.%s (%s); the app's own read is used", module, name, exc
+            )
     return _found[key]
 
 

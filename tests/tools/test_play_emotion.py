@@ -8,10 +8,9 @@ from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from reachy_mini_conversation_app.tools.play_emotion import (
     EMOTION_INTENTS,
     PlayEmotion,
-    resolve_emotion_name,
     random_curated_emotion,
+    resolve_emotion_name,
 )
-
 
 AVAILABLE_EMOTIONS = [
     "cheerful1",
@@ -51,7 +50,9 @@ def test_play_emotion_schema_uses_compact_intents() -> None:
         ("yes_understanding", "understanding2"),
     ],
 )
-def test_resolve_emotion_name_accepts_ids_intents_and_yes_no_phrases(requested: str, expected: str) -> None:
+def test_resolve_emotion_name_accepts_ids_intents_and_yes_no_phrases(
+    requested: str, expected: str
+) -> None:
     """Resolve exact IDs, compact intents, and exposed yes/no phrase variants."""
     assert resolve_emotion_name(requested, AVAILABLE_EMOTIONS) == expected
 
@@ -80,7 +81,9 @@ def test_resolve_emotion_name_returns_none_for_random_or_unknown() -> None:
         "yes_sad",
     ],
 )
-def test_resolve_emotion_name_does_not_accept_removed_substitute_intents(removed_intent: str) -> None:
+def test_resolve_emotion_name_does_not_accept_removed_substitute_intents(
+    removed_intent: str,
+) -> None:
     """Removed intents should not resolve through unrelated substitute moves."""
     assert resolve_emotion_name(removed_intent, AVAILABLE_EMOTIONS) is None
 
@@ -99,12 +102,16 @@ def test_resolve_emotion_name_does_not_accept_removed_substitute_intents(removed
         ("yes_understanding", ["yes1"]),
     ],
 )
-def test_resolve_emotion_name_does_not_use_weak_fallbacks(intent: str, poor_options: list[str]) -> None:
+def test_resolve_emotion_name_does_not_use_weak_fallbacks(
+    intent: str, poor_options: list[str]
+) -> None:
     """Do not use loosely related moves when a precise move is unavailable."""
     assert resolve_emotion_name(intent, poor_options) is None
 
 
-@pytest.mark.parametrize("bad_move", ["cheerful1", "oops1", "oops2", "reprimand3", "understanding1", "yes_sad1"])
+@pytest.mark.parametrize(
+    "bad_move", ["cheerful1", "oops1", "oops2", "reprimand3", "understanding1", "yes_sad1"]
+)
 def test_resolve_emotion_name_does_not_accept_bad_exact_moves(bad_move: str) -> None:
     """Bad-quality recorded move IDs should not bypass the curated resolver."""
     assert resolve_emotion_name(bad_move, [*AVAILABLE_EMOTIONS, bad_move]) is None
@@ -129,7 +136,9 @@ def test_resolve_emotion_name_does_not_accept_bad_exact_moves(bad_move: str) -> 
         "welcoming1",
     ],
 )
-def test_resolve_emotion_name_does_not_accept_redundant_ambiguous_exact_moves(ambiguous_move: str) -> None:
+def test_resolve_emotion_name_does_not_accept_redundant_ambiguous_exact_moves(
+    ambiguous_move: str,
+) -> None:
     """OK ambiguous moves should be skipped when clear or excellent alternatives exist."""
     assert resolve_emotion_name(ambiguous_move, [*AVAILABLE_EMOTIONS, ambiguous_move]) is None
 
@@ -148,7 +157,9 @@ def test_random_curated_emotion_uses_curated_pool(monkeypatch: pytest.MonkeyPatc
     assert choices_seen == ["confused1"]
 
 
-def test_random_curated_emotion_falls_back_when_no_curated_moves(monkeypatch: pytest.MonkeyPatch) -> None:
+def test_random_curated_emotion_falls_back_when_no_curated_moves(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Fallback should still return an available move if the curated pool is unavailable."""
     choices_seen: list[str] = []
 
@@ -268,7 +279,9 @@ async def test_a_sound_hook_hears_the_emotion_after_its_motion_is_queued(
 
 
 @pytest.mark.asyncio
-async def test_a_failing_sound_hook_never_fails_the_emotion(monkeypatch: pytest.MonkeyPatch) -> None:
+async def test_a_failing_sound_hook_never_fails_the_emotion(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
     """Keep the motion even when the sound hook raises."""
 
     class FakeRecordedMoves:

@@ -8,7 +8,6 @@ from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME
 from reachy_mini_conversation_app.tools.core_tools import initialize_tools
 
 
-
 def initialize_tools_with_default_fallback(
     instance_path: str | Path | None,
     logger: logging.Logger,

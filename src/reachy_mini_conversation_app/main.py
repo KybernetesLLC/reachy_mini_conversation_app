@@ -1,25 +1,25 @@
 """Entrypoint for the Reachy Mini conversation app."""
 
 from __future__ import annotations
-import sys
-import time
+
+import argparse
 import asyncio
 import logging
-import argparse
+import sys
 import threading
-from typing import Any, Optional
+import time
 from pathlib import Path
+from typing import Any
 
 from fastapi import FastAPI
-
 from reachy_mini import ReachyMini, ReachyMiniApp
-from reachy_mini_conversation_app import startup, app_lifecycle
+
+from reachy_mini_conversation_app import app_lifecycle, startup
 from reachy_mini_conversation_app.utils import (
+    log_connection_troubleshooting,
     parse_args,
     setup_logger,
-    log_connection_troubleshooting,
 )
-
 
 _import_warmup_thread: threading.Thread | None = None
 
@@ -63,20 +63,20 @@ def main() -> None:
 def run(
     args: argparse.Namespace,
     robot: ReachyMini = None,
-    app_stop_event: Optional[threading.Event] = None,
-    settings_app: Optional[FastAPI] = None,
-    instance_path: Optional[str] = None,
+    app_stop_event: threading.Event | None = None,
+    settings_app: FastAPI | None = None,
+    instance_path: str | None = None,
 ) -> None:
     """Run the Reachy Mini conversation app."""
     start_import_warmup()
     # Putting these dependencies here makes the dashboard faster to load when the conversation app is installed
-    from reachy_mini_conversation_app.moves import MovementManager
     from reachy_mini_conversation_app.config import (
         HF_LOCAL_CONNECTION_MODE,
         get_hf_connection_selection,
         refresh_runtime_config_from_env,
     )
     from reachy_mini_conversation_app.daemon_link import DaemonLink
+    from reachy_mini_conversation_app.moves import MovementManager
 
     logger = setup_logger(args.debug)
     logger.info("Starting Reachy Mini Conversation App")
@@ -111,12 +111,16 @@ def run(
             robot = ReachyMini(**robot_kwargs)
 
         except TimeoutError as e:
-            logger.error(f"Connection timeout: Failed to connect to Reachy Mini daemon. Details: {e}")
+            logger.error(
+                f"Connection timeout: Failed to connect to Reachy Mini daemon. Details: {e}"
+            )
             log_connection_troubleshooting(logger, args.robot_name)
             sys.exit(1)
 
         except ConnectionError as e:
-            logger.error(f"Connection failed: Unable to establish connection to Reachy Mini. Details: {e}")
+            logger.error(
+                f"Connection failed: Unable to establish connection to Reachy Mini. Details: {e}"
+            )
             log_connection_troubleshooting(logger, args.robot_name)
             sys.exit(1)
 
@@ -149,7 +153,8 @@ def run(
     hf_connection_selection = get_hf_connection_selection()
     transport_label = (
         "Hugging Face direct websocket"
-        if hf_connection_selection.mode == HF_LOCAL_CONNECTION_MODE and hf_connection_selection.has_target
+        if hf_connection_selection.mode == HF_LOCAL_CONNECTION_MODE
+        and hf_connection_selection.has_target
         else "Hugging Face session proxy"
     )
     logger.info("Using Hugging Face realtime handler (%s)", transport_label)

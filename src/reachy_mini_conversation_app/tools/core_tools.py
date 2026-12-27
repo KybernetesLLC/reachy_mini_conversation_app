@@ -1,22 +1,23 @@
 import abc
-import sys
-import json
 import asyncio
-import inspect
-import logging
 import importlib
-import threading
 import importlib.util
-from types import ModuleType
-from typing import TYPE_CHECKING, Any, Dict, List, Literal, Callable, ClassVar, TypedDict
-from pathlib import Path
+import inspect
+import json
+import logging
+import sys
+import threading
+from collections.abc import Callable
 from dataclasses import dataclass
+from pathlib import Path
+from types import ModuleType
+from typing import TYPE_CHECKING, Any, ClassVar, Literal, TypedDict
 
 from reachy_mini import ReachyMini
+
 from reachy_mini_conversation_app.config import config, list_tool_module_names
 from reachy_mini_conversation_app.profile_store import DEFAULT_PROFILE_NAME
 from reachy_mini_conversation_app.profile_toolsets import read_profile_tool_names
-
 
 if TYPE_CHECKING:
     from reachy_mini_conversation_app.tools.background_tool_manager import BackgroundToolManager
@@ -77,7 +78,7 @@ class Tool(abc.ABC):
 
     name: str
     description: str
-    parameters_schema: Dict[str, Any]
+    parameters_schema: dict[str, Any]
 
     def spec(self) -> ToolSpec:
         """Return the function spec for LLM consumption."""
@@ -89,15 +90,15 @@ class Tool(abc.ABC):
         }
 
     @abc.abstractmethod
-    async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> Dict[str, Any]:
+    async def __call__(self, deps: ToolDependencies, **kwargs: Any) -> dict[str, Any]:
         """Async tool execution entrypoint."""
         raise NotImplementedError
 
 
-ALL_TOOLS: Dict[str, Tool] = {}
+ALL_TOOLS: dict[str, Tool] = {}
 _TOOLS_SIGNATURE: tuple[str, str, str | None, bool, str | None] | None = None
 _TOOLS_INSTANCE_PATH: str | Path | None = None
-_LOADED_TOOL_CLASS_CACHE: Dict[tuple[str, str], List[type[Tool]]] = {}
+_LOADED_TOOL_CLASS_CACHE: dict[tuple[str, str], list[type[Tool]]] = {}
 _TOOLS_LOCK = threading.RLock()
 _EXTERNAL_TOOL_MODULE_NAMESPACE = "reachy_mini_conversation_app._external_tools"
 # The model is told this tool after every other one, wherever the profile lists it:
@@ -146,9 +147,9 @@ def _normalize_signature_path(value: str | Path | None) -> str | None:
         return str(value)
 
 
-def _tool_classes_from_module(module: ModuleType) -> List[type[Tool]]:
+def _tool_classes_from_module(module: ModuleType) -> list[type[Tool]]:
     """Return auto-registerable Tool classes defined directly in module."""
-    tool_classes: List[type[Tool]] = []
+    tool_classes: list[type[Tool]] = []
     seen_class_ids: set[int] = set()
     for value in vars(module).values():
         if not inspect.isclass(value) or value.__module__ != module.__name__:
@@ -157,7 +158,12 @@ def _tool_classes_from_module(module: ModuleType) -> List[type[Tool]]:
             is_tool_class = issubclass(value, Tool)
         except TypeError:
             continue
-        if value is Tool or not is_tool_class or inspect.isabstract(value) or not value._auto_register:
+        if (
+            value is Tool
+            or not is_tool_class
+            or inspect.isabstract(value)
+            or not value._auto_register
+        ):
             continue
         cls_id = id(value)
         if cls_id in seen_class_ids:
@@ -170,7 +176,7 @@ def _tool_classes_from_module(module: ModuleType) -> List[type[Tool]]:
 def _load_cached_tool_classes(
     cache_key: tuple[str, str],
     load_module: Callable[[], ModuleType],
-) -> tuple[List[type[Tool]], bool]:
+) -> tuple[list[type[Tool]], bool]:
     """Load tool classes once per source and return whether the cache was reused."""
     cached_classes = _LOADED_TOOL_CLASS_CACHE.get(cache_key)
     if cached_classes is not None:
@@ -187,7 +193,7 @@ def _try_load_tool_classes(
     module_path: str,
     fallback_directory: Path | None,
     file_subpath: str,
-) -> tuple[str, List[type[Tool]], bool]:
+) -> tuple[str, list[type[Tool]], bool]:
     """Try to load tool classes: first via importlib, then from a configured external file."""
     try:
         return (
@@ -205,14 +211,16 @@ def _try_load_tool_classes(
             "file",
             *_load_cached_tool_classes(
                 ("file", _normalize_signature_path(tool_file) or str(tool_file)),
-                lambda: _load_module_from_file(f"{_EXTERNAL_TOOL_MODULE_NAMESPACE}.{tool_name}", tool_file),
+                lambda: _load_module_from_file(
+                    f"{_EXTERNAL_TOOL_MODULE_NAMESPACE}.{tool_name}", tool_file
+                ),
             ),
         )
 
 
-def _build_tool_registry(tool_classes: List[type[Tool]]) -> Dict[str, Tool]:
+def _build_tool_registry(tool_classes: list[type[Tool]]) -> dict[str, Tool]:
     """Instantiate tools and fail if duplicate Tool.name values are detected."""
-    unique_classes: List[type[Tool]] = []
+    unique_classes: list[type[Tool]] = []
     seen_class_ids: set[int] = set()
     for cls in tool_classes:
         cls_id = id(cls)
@@ -223,14 +231,18 @@ def _build_tool_registry(tool_classes: List[type[Tool]]) -> Dict[str, Tool]:
 
     tool_instances = [cls() for cls in unique_classes]
 
-    name_to_sources: Dict[str, List[str]] = {}
+    name_to_sources: dict[str, list[str]] = {}
     for tool in tool_instances:
         source = f"{tool.__class__.__module__}.{tool.__class__.__name__}"
         name_to_sources.setdefault(tool.name, []).append(source)
 
-    collisions = {tool_name: sources for tool_name, sources in name_to_sources.items() if len(sources) > 1}
+    collisions = {
+        tool_name: sources for tool_name, sources in name_to_sources.items() if len(sources) > 1
+    }
     if collisions:
-        details = "; ".join(f"{tool_name}: {sources}" for tool_name, sources in sorted(collisions.items()))
+        details = "; ".join(
+            f"{tool_name}: {sources}" for tool_name, sources in sorted(collisions.items())
+        )
         raise RuntimeError(
             f"Duplicate Tool.name values detected while loading tools. Tool.name must be unique. Conflicts: {details}"
         )
@@ -238,7 +250,9 @@ def _build_tool_registry(tool_classes: List[type[Tool]]) -> Dict[str, Tool]:
     return {tool.name: tool for tool in tool_instances}
 
 
-def _tool_registry_signature(instance_path: str | Path | None) -> tuple[str, str, str | None, bool, str | None]:
+def _tool_registry_signature(
+    instance_path: str | Path | None,
+) -> tuple[str, str, str | None, bool, str | None]:
     """Return the runtime inputs that determine the active tool registry."""
     return (
         config.REACHY_MINI_CUSTOM_PROFILE or "default",
@@ -276,9 +290,9 @@ def _read_profile_tool_names(instance_path: str | Path | None) -> list[str]:
     return tool_names
 
 
-def _load_enabled_tools(tool_names: list[str]) -> List[type[Tool]]:
+def _load_enabled_tools(tool_names: list[str]) -> list[type[Tool]]:
     """Load shared and external tools."""
-    loaded_tool_classes: List[type[Tool]] = []
+    loaded_tool_classes: list[type[Tool]] = []
 
     for tool_name in tool_names:
         shared_module_path = f"reachy_mini_conversation_app.tools.{tool_name}"
@@ -332,7 +346,9 @@ def initialize_tools(instance_path: str | Path | None = None, *, force: bool = F
         excluded = sorted(set(tools) & config.EXCLUDED_TOOLS)
         if excluded:
             logger.info("REACHY_MINI_EXCLUDED_TOOLS: not registering %s", excluded)
-            tools = {name: tool for name, tool in tools.items() if name not in config.EXCLUDED_TOOLS}
+            tools = {
+                name: tool for name, tool in tools.items() if name not in config.EXCLUDED_TOOLS
+            }
         ALL_TOOLS = tools
         _TOOLS_SIGNATURE = signature
 
@@ -356,7 +372,7 @@ def get_tools() -> dict[str, Tool]:
 
 
 # Dispatcher
-def _safe_load_obj(args_json: str) -> Dict[str, Any]:
+def _safe_load_obj(args_json: str) -> dict[str, Any]:
     try:
         parsed_args = json.loads(args_json or "{}")
         return parsed_args if isinstance(parsed_args, dict) else {}
@@ -365,7 +381,9 @@ def _safe_load_obj(args_json: str) -> Dict[str, Any]:
         return {}
 
 
-async def _dispatch_tool_call(tool_name: str, args: Dict[str, Any], deps: ToolDependencies) -> Dict[str, Any]:
+async def _dispatch_tool_call(
+    tool_name: str, args: dict[str, Any], deps: ToolDependencies
+) -> dict[str, Any]:
     tool = get_tools().get(tool_name)
     if not tool:
         return {"error": f"unknown tool: {tool_name}"}
@@ -380,14 +398,16 @@ async def _dispatch_tool_call(tool_name: str, args: Dict[str, Any], deps: ToolDe
         return {"error": msg}
 
 
-async def dispatch_tool_call(tool_name: str, args_json: str, deps: ToolDependencies) -> Dict[str, Any]:
+async def dispatch_tool_call(
+    tool_name: str, args_json: str, deps: ToolDependencies
+) -> dict[str, Any]:
     """Dispatch a tool call by name with JSON args and dependencies."""
     return await _dispatch_tool_call(tool_name, _safe_load_obj(args_json), deps)
 
 
 async def dispatch_tool_call_with_manager(
     tool_name: str, args_json: str, deps: ToolDependencies, tool_manager: "BackgroundToolManager"
-) -> Dict[str, Any]:
+) -> dict[str, Any]:
     """Dispatch a tool call, injecting a BackgroundToolManager into the args."""
     args = _safe_load_obj(args_json)
     args["tool_manager"] = tool_manager

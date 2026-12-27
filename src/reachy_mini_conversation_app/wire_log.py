@@ -22,29 +22,32 @@ keeps the log off. Without the companion, the app's own reads below are used.
 """
 
 from __future__ import annotations
-import os
-import re
+
+import contextlib
+import hashlib
 import json
+import logging
+import os
+import queue
+import re
+import sqlite3
+import subprocess
+import threading
 import time
 import zlib
-import queue
-import hashlib
-import logging
-import sqlite3
-import threading
-import contextlib
-import subprocess
-from typing import Any, AsyncIterator
+from collections.abc import AsyncIterator
 from pathlib import Path
+from typing import Any
 
 from reachy_mini_conversation_app import companion
 from reachy_mini_conversation_app.utils import b64_size
 
-
 logger = logging.getLogger(__name__)
 
 ENV = "REACHY_COMPANION_WIRE_LOG"
-RETENTION_ENV = "REACHY_COMPANION_TURN_RETENTION_DAYS"  # one setting for kept talk (90, owner 11-08)
+RETENTION_ENV = (
+    "REACHY_COMPANION_TURN_RETENTION_DAYS"  # one setting for kept talk (90, owner 11-08)
+)
 SCHEMA_VERSION = 1
 QUEUE_MAX = 5000
 BATCH_S = 1.0  # the writer commits about this often
@@ -92,6 +95,7 @@ def media_stub(value: str) -> dict[str, Any]:
 
 def _stub_inline(text: str) -> str:
     """Replace data URLs inside a longer string (JSON text, a tool output) with a short tag. Pure."""
+
     def tag(m: re.Match[str]) -> str:
         s = media_stub(m.group(0))
         return f"[media {s['media']} {s['sha256']} {s['bytes']} bytes]"
@@ -186,7 +190,9 @@ def _app_commit() -> str | None:
     try:
         out = subprocess.run(
             ["git", "-C", str(Path(__file__).parent), "rev-parse", "--short=8", "HEAD"],
-            capture_output=True, text=True, timeout=5,
+            capture_output=True,
+            text=True,
+            timeout=5,
         )
         return out.stdout.strip() or None
     except Exception:
@@ -208,8 +214,15 @@ def _companion_commit() -> str | None:
 class WireLog:
     """The recorder: ``tap()`` a connection at its open; the session ends with it."""
 
-    def __init__(self, path: str | os.PathLike[str], *, retention: int | None = None,
-                 queue_max: int = QUEUE_MAX, batch_s: float = BATCH_S, open_retry_s: float = OPEN_RETRY_S) -> None:
+    def __init__(
+        self,
+        path: str | os.PathLike[str],
+        *,
+        retention: int | None = None,
+        queue_max: int = QUEUE_MAX,
+        batch_s: float = BATCH_S,
+        open_retry_s: float = OPEN_RETRY_S,
+    ) -> None:
         """Start the writer, which opens (or creates) the database on its own thread."""
         self.path = Path(path)
         self.retention_days = retention or retention_days()
@@ -233,8 +246,9 @@ class WireLog:
         except queue.Full:
             self.dropped += 1
 
-    def open_session(self, *, backend_host: str | None = None, profile: str | None = None,
-                     source: str = SOURCE) -> int:
+    def open_session(
+        self, *, backend_host: str | None = None, profile: str | None = None, source: str = SOURCE
+    ) -> int:
         """Start a session row and return its local number."""
         with self._lock:
             self._next_session += 1
@@ -298,7 +312,9 @@ class WireLog:
             db.execute(f"PRAGMA user_version={SCHEMA_VERSION}")
             return db
         except Exception as exc:
-            self._warn("open", f"cannot open {self.path}: {exc}; retrying every {self.open_retry_s:.0f} s")
+            self._warn(
+                "open", f"cannot open {self.path}: {exc}; retrying every {self.open_retry_s:.0f} s"
+            )
             return None
 
     def _take(self) -> list[tuple[Any, ...]]:
@@ -413,10 +429,16 @@ class WireLog:
             self._row(db, row, t, "out", name, data)
             return True
         _, sid, t, event = entry
-        etype = getattr(event, "type", None) or (event.get("type") if isinstance(event, dict) else None) or "?"
+        etype = (
+            getattr(event, "type", None)
+            or (event.get("type") if isinstance(event, dict) else None)
+            or "?"
+        )
         if etype.endswith("audio.delta"):
             key = (sid, getattr(event, "response_id", None))
-            self._audio_out[key] = self._audio_out.get(key, 0) + b64_bytes(getattr(event, "delta", None))
+            self._audio_out[key] = self._audio_out.get(key, 0) + b64_bytes(
+                getattr(event, "delta", None)
+            )
             return False
         if etype.endswith(".delta"):
             return False
@@ -427,7 +449,9 @@ class WireLog:
             rid = resp.get("id")
             n = self._audio_out.pop((sid, rid), 0)
             if n:
-                self._row(db, row, t, "meta", "audio.out", {"pcm_bytes": n}, size=n, ids=(None, rid, None))
+                self._row(
+                    db, row, t, "meta", "audio.out", {"pcm_bytes": n}, size=n, ids=(None, rid, None)
+                )
             u = resp.get("usage") or {}
             if u:
                 cached = (u.get("input_token_details") or {}).get("cached_tokens")
@@ -441,15 +465,27 @@ class WireLog:
     def _blob(db: sqlite3.Connection, raw: bytes) -> str:
         h = hashlib.sha256(raw).hexdigest()
         if db.execute("SELECT 1 FROM blobs WHERE hash=?", (h,)).fetchone() is None:
-            db.execute("INSERT INTO blobs (hash, size, z) VALUES (?,?,?)", (h, len(raw), zlib.compress(raw, ZLEVEL)))
+            db.execute(
+                "INSERT INTO blobs (hash, size, z) VALUES (?,?,?)",
+                (h, len(raw), zlib.compress(raw, ZLEVEL)),
+            )
         return h
 
     @staticmethod
     def _dumps(data: Any) -> bytes:
         return json.dumps(data, separators=(",", ":"), ensure_ascii=True).encode()
 
-    def _row(self, db: sqlite3.Connection, row: int, t: float, direction: str, kind: str, data: Any,
-             size: int | None = None, ids: tuple[str | None, str | None, str | None] | None = None) -> None:
+    def _row(
+        self,
+        db: sqlite3.Connection,
+        row: int,
+        t: float,
+        direction: str,
+        kind: str,
+        data: Any,
+        size: int | None = None,
+        ids: tuple[str | None, str | None, str | None] | None = None,
+    ) -> None:
         data = strip_media(data)
         item_id, response_id, call_id = ids or _ids(data)
         instr = tools = None
@@ -469,8 +505,20 @@ class WireLog:
         db.execute(
             "INSERT INTO events (session_id, t, dir, type, item_id, response_id, call_id, size, z, blob,"
             " instr_blob, tools_blob) VALUES (?,?,?,?,?,?,?,?,?,?,?,?)",
-            (row, t, direction, kind, item_id, response_id, call_id, len(raw) if size is None else size,
-             z, blob, instr, tools),
+            (
+                row,
+                t,
+                direction,
+                kind,
+                item_id,
+                response_id,
+                call_id,
+                len(raw) if size is None else size,
+                z,
+                blob,
+                instr,
+                tools,
+            ),
         )
 
 

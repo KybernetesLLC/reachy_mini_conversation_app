@@ -2,12 +2,11 @@
 
 import logging
 import tomllib
-from pathlib import Path
-from dataclasses import dataclass
 from collections.abc import Iterable
+from dataclasses import dataclass
+from pathlib import Path
 
 from reachy_mini_conversation_app.config import DEFAULT_PROFILES_DIRECTORY, config
-
 
 logger = logging.getLogger(__name__)
 
@@ -72,10 +71,14 @@ def _parse_profile_document(source_path: Path) -> ProfileDefinition:
 
     lines = content.splitlines()
     if not lines or lines[0].strip() != _FRONT_MATTER_DELIMITER:
-        raise ProfileFormatError(f"Invalid profile {source_path}: expected TOML front matter starting with '+++'.")
+        raise ProfileFormatError(
+            f"Invalid profile {source_path}: expected TOML front matter starting with '+++'."
+        )
     try:
         closing_index = next(
-            index for index, line in enumerate(lines[1:], start=1) if line.strip() == _FRONT_MATTER_DELIMITER
+            index
+            for index, line in enumerate(lines[1:], start=1)
+            if line.strip() == _FRONT_MATTER_DELIMITER
         )
     except StopIteration as exc:
         raise ProfileFormatError(
@@ -87,11 +90,15 @@ def _parse_profile_document(source_path: Path) -> ProfileDefinition:
     except tomllib.TOMLDecodeError as exc:
         raise ProfileFormatError(f"Invalid TOML front matter in {source_path}: {exc}") from exc
     if not isinstance(raw_metadata, dict):
-        raise ProfileFormatError(f"Invalid profile metadata in {source_path}: expected a TOML table.")
+        raise ProfileFormatError(
+            f"Invalid profile metadata in {source_path}: expected a TOML table."
+        )
     metadata: dict[str, object] = raw_metadata
     unknown_fields = sorted(set(metadata) - _PROFILE_METADATA_FIELDS)
     if unknown_fields:
-        raise ProfileFormatError(f"Unknown profile metadata in {source_path}: {', '.join(unknown_fields)}.")
+        raise ProfileFormatError(
+            f"Unknown profile metadata in {source_path}: {', '.join(unknown_fields)}."
+        )
 
     schema_version = metadata.get("schema_version")
     if not isinstance(schema_version, int) or isinstance(schema_version, bool):
@@ -102,8 +109,12 @@ def _parse_profile_document(source_path: Path) -> ProfileDefinition:
         )
 
     raw_tools = metadata.get("default_tools")
-    if not isinstance(raw_tools, list) or not all(isinstance(tool_name, str) for tool_name in raw_tools):
-        raise ProfileFormatError(f"Invalid default_tools in {source_path}: expected a list of strings.")
+    if not isinstance(raw_tools, list) or not all(
+        isinstance(tool_name, str) for tool_name in raw_tools
+    ):
+        raise ProfileFormatError(
+            f"Invalid default_tools in {source_path}: expected a list of strings."
+        )
     hidden = metadata.get("hidden", False)
     if not isinstance(hidden, bool):
         raise ProfileFormatError(f"Invalid hidden flag in {source_path}: expected a boolean.")
@@ -124,7 +135,9 @@ def read_profile_from_directory(profile_name: str, profile_directory: Path) -> P
     """Read a profile document from its directory."""
     profile_path = profile_directory / PROFILE_FILENAME
     if not profile_path.is_file():
-        raise FileNotFoundError(f"Profile {profile_name!r} has no {PROFILE_FILENAME} at {profile_directory}")
+        raise FileNotFoundError(
+            f"Profile {profile_name!r} has no {PROFILE_FILENAME} at {profile_directory}"
+        )
     return _parse_profile_document(profile_path)
 
 

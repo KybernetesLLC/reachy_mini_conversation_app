@@ -1,11 +1,10 @@
-import math
 import asyncio
-from typing import TypeVar, TypeAlias
-from collections.abc import Mapping, Callable
+import math
+from collections.abc import Callable, Mapping
+from typing import TypeAlias, TypeVar
 
 import numpy as np
 from numpy.typing import NDArray
-
 
 StreamMessage: TypeAlias = Mapping[str, object]
 AudioArray: TypeAlias = NDArray[np.int16] | NDArray[np.float32]
@@ -33,7 +32,7 @@ async def wait_for_item(queue: asyncio.Queue[QueueItem], timeout: float = 0.1) -
     """Return the next queue item, or None when no item arrives before timeout."""
     try:
         return await asyncio.wait_for(queue.get(), timeout=timeout)
-    except asyncio.TimeoutError:
+    except TimeoutError:
         return None
 
 

@@ -1,12 +1,11 @@
+import logging
 import os
 import re
-import logging
-from pathlib import Path
 from dataclasses import dataclass
-from urllib.parse import urlsplit, parse_qsl, urlunsplit
+from pathlib import Path
+from urllib.parse import parse_qsl, urlsplit, urlunsplit
 
 from dotenv import find_dotenv, load_dotenv
-
 
 PROJECT_ROOT = Path(__file__).parents[2].resolve()
 DEFAULT_PROFILES_DIRECTORY = PROJECT_ROOT / "profiles"
@@ -141,7 +140,11 @@ def parse_hf_realtime_url(realtime_url: str) -> HFRealtimeURLParts:
     else:
         base_path = path
 
-    connect_query = {key: value for key, value in parse_qsl(parsed.query, keep_blank_values=True) if key != "model"}
+    connect_query = {
+        key: value
+        for key, value in parse_qsl(parsed.query, keep_blank_values=True)
+        if key != "model"
+    }
     http_scheme = "https" if scheme in {"wss", "https"} else "http"
     websocket_scheme = "wss" if scheme in {"wss", "https"} else "ws"
     base_url = urlunsplit((http_scheme, parsed.netloc, base_path, "", ""))
@@ -160,7 +163,11 @@ def _collect_profile_names(profiles_root: Path) -> set[str]:
     """Return declarative profile names from a profiles root directory."""
     if not profiles_root.exists() or not profiles_root.is_dir():
         return set()
-    return {path.name for path in profiles_root.iterdir() if path.is_dir() and (path / "profile.md").is_file()}
+    return {
+        path.name
+        for path in profiles_root.iterdir()
+        if path.is_dir() and (path / "profile.md").is_file()
+    }
 
 
 def list_tool_module_names(tools_root: Path | None) -> list[str]:
@@ -172,7 +179,11 @@ def list_tool_module_names(tools_root: Path | None) -> list[str]:
     tool_names: list[str] = []
     try:
         for tool_file in tools_root.glob("*.py"):
-            if not tool_file.is_file() or tool_file.stem in ignored or tool_file.name.startswith("_"):
+            if (
+                not tool_file.is_file()
+                or tool_file.stem in ignored
+                or tool_file.name.startswith("_")
+            ):
                 continue
             if re.fullmatch(r"[A-Za-z_][A-Za-z0-9_]*", tool_file.stem) is None:
                 logger.warning("Skipping tool module with invalid name: %s", tool_file)
@@ -223,12 +234,15 @@ class Config:
     """Configuration class for the conversation app."""
 
     HF_REALTIME_CONNECTION_MODE = (
-        _normalize_hf_connection_mode(os.getenv(HF_REALTIME_CONNECTION_MODE_ENV)) or HF_DEFAULTS.connection_mode
+        _normalize_hf_connection_mode(os.getenv(HF_REALTIME_CONNECTION_MODE_ENV))
+        or HF_DEFAULTS.connection_mode
     )
     # Deliberately ignore HF_REALTIME_SESSION_URL from the environment; the app-managed proxy is HF_DEFAULTS.session_url.
     HF_REALTIME_SESSION_URL = HF_DEFAULTS.session_url
     HF_REALTIME_WS_URL = os.getenv(HF_REALTIME_WS_URL_ENV)
-    REALTIME_TRANSCRIPTION_LANGUAGE = _normalize_transcription_language(os.getenv(REALTIME_TRANSCRIPTION_LANGUAGE_ENV))
+    REALTIME_TRANSCRIPTION_LANGUAGE = _normalize_transcription_language(
+        os.getenv(REALTIME_TRANSCRIPTION_LANGUAGE_ENV)
+    )
     HF_TOKEN = os.getenv("HF_TOKEN")  # Optional, falls back to hf auth login if not set
 
     logger.debug(
@@ -240,7 +254,9 @@ class Config:
 
     # Filesystem root containing profile directories, not a Python import path.
     _profiles_directory_env = os.getenv("REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY")
-    PROFILES_DIRECTORY = Path(_profiles_directory_env) if _profiles_directory_env else DEFAULT_PROFILES_DIRECTORY
+    PROFILES_DIRECTORY = (
+        Path(_profiles_directory_env) if _profiles_directory_env else DEFAULT_PROFILES_DIRECTORY
+    )
     _tools_directory_env = os.getenv("REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY")
     TOOLS_DIRECTORY = Path(_tools_directory_env) if _tools_directory_env else None
     AUTOLOAD_EXTERNAL_TOOLS = _env_flag("AUTOLOAD_EXTERNAL_TOOLS", default=False)
@@ -310,7 +326,9 @@ class Config:
                 self.TOOLS_DIRECTORY,
             )
         else:
-            logger.info("'REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY' is not set. Using built-in shared tools only.")
+            logger.info(
+                "'REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY' is not set. Using built-in shared tools only."
+            )
 
     def resolve_profile_dir(self, profile: str) -> Path:
         """On-disk directory for a profile selection."""
@@ -323,7 +341,8 @@ config = Config()
 def refresh_runtime_config_from_env() -> None:
     """Refresh mutable runtime config fields from the current environment."""
     config.HF_REALTIME_CONNECTION_MODE = (
-        _normalize_hf_connection_mode(os.getenv(HF_REALTIME_CONNECTION_MODE_ENV)) or HF_DEFAULTS.connection_mode
+        _normalize_hf_connection_mode(os.getenv(HF_REALTIME_CONNECTION_MODE_ENV))
+        or HF_DEFAULTS.connection_mode
     )
     # Deliberately ignore HF_REALTIME_SESSION_URL from the environment; the app-managed proxy is HF_DEFAULTS.session_url.
     config.HF_REALTIME_SESSION_URL = HF_DEFAULTS.session_url

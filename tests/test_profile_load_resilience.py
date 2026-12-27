@@ -6,16 +6,16 @@ layer, which migrates legacy profiles and degrades to the packaged default
 instead of exiting.
 """
 
-import sys
-import logging
 import importlib
+import logging
+import sys
 from pathlib import Path
 
 import pytest
 
 import reachy_mini_conversation_app.config as config_mod
-from reachy_mini_conversation_app import app_lifecycle
 from profile_files import write_profile
+from reachy_mini_conversation_app import app_lifecycle
 
 
 def _reset_core_tools() -> None:
@@ -55,7 +55,9 @@ def test_malformed_profile_document_falls_back_to_default(
 
     _use_profile(monkeypatch, profiles_root, "broken_profile")
 
-    abandoned = app_lifecycle.initialize_tools_with_default_fallback(None, logging.getLogger(__name__))
+    abandoned = app_lifecycle.initialize_tools_with_default_fallback(
+        None, logging.getLogger(__name__)
+    )
 
     assert abandoned == "broken_profile"
     from reachy_mini_conversation_app.tools import core_tools
@@ -74,7 +76,9 @@ def test_readable_profile_is_left_alone(
 
     _use_profile(monkeypatch, profiles_root, "good_profile")
 
-    abandoned = app_lifecycle.initialize_tools_with_default_fallback(None, logging.getLogger(__name__))
+    abandoned = app_lifecycle.initialize_tools_with_default_fallback(
+        None, logging.getLogger(__name__)
+    )
 
     assert abandoned is None
     assert config_mod.config.REACHY_MINI_CUSTOM_PROFILE == "good_profile"

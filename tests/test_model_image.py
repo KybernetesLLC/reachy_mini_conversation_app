@@ -11,7 +11,6 @@ import logging
 import numpy as np
 import pytest
 
-
 gi = pytest.importorskip("gi")
 gi.require_version("Gst", "1.0")
 
@@ -36,7 +35,9 @@ def _jpeg_size(data: bytes) -> tuple[int, int]:
 
 def _gradient(width: int, height: int) -> np.ndarray:
     y, x = np.mgrid[0:height, 0:width]
-    return np.stack([x * 255 // width, y * 255 // height, (x + y) * 255 // (width + height)], -1).astype(np.uint8)
+    return np.stack(
+        [x * 255 // width, y * 255 // height, (x + y) * 255 // (width + height)], -1
+    ).astype(np.uint8)
 
 
 def _textured(width: int, height: int, amplitude: int) -> np.ndarray:
@@ -48,7 +49,10 @@ def _textured(width: int, height: int, amplitude: int) -> np.ndarray:
 
 def test_the_numbers_live_in_one_spec() -> None:
     """Size, quality and cap are one spec, retuned in one place."""
-    assert MODEL_IMAGE == ModelImageSpec(long_side=1056, quality=80, max_bytes=400_000, step_down_long_side=960)
+    assert (
+        ModelImageSpec(long_side=1056, quality=80, max_bytes=400_000, step_down_long_side=960)
+        == MODEL_IMAGE
+    )
 
 
 def test_a_step_down_at_or_above_the_long_side_is_refused() -> None:
@@ -101,7 +105,9 @@ def test_pure_noise_steps_down_once_and_is_still_sent(caplog: pytest.LogCaptureF
     assert jpeg is not None
     assert _jpeg_size(jpeg) == (960, 540)
     assert "stepped down from 1056x594" in caplog.text
-    assert any(r.levelno == logging.WARNING and "over the cap" in r.getMessage() for r in caplog.records)
+    assert any(
+        r.levelno == logging.WARNING and "over the cap" in r.getMessage() for r in caplog.records
+    )
 
 
 def test_jpeg_bytes_are_resized_too() -> None:

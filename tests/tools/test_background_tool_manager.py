@@ -1,21 +1,21 @@
 """Tests for BackgroundToolManager."""
 
 from __future__ import annotations
+
 import asyncio
 from typing import Any
 from unittest.mock import AsyncMock, MagicMock
 
 import pytest
 
-from reachy_mini_conversation_app.tools.tool_constants import ToolState
 from reachy_mini_conversation_app.tools.background_tool_manager import (
-    ToolProgress,
     BackgroundTool,
+    BackgroundToolManager,
     ToolCallRoutine,
     ToolNotification,
-    BackgroundToolManager,
+    ToolProgress,
 )
-
+from reachy_mini_conversation_app.tools.tool_constants import ToolState
 
 # ---------------------------------------------------------------------------
 # Helpers
@@ -152,7 +152,9 @@ class TestBackgroundTool:
 
     def test_notification_defaults_args_source_turn_id(self) -> None:
         """Omitted, the new fields default to an empty dict, 'turn', and no turn id."""
-        n = ToolNotification(id="1", tool_name="t", is_idle_tool_call=False, status=ToolState.COMPLETED)
+        n = ToolNotification(
+            id="1", tool_name="t", is_idle_tool_call=False, status=ToolState.COMPLETED
+        )
         assert n.args == {}
         assert n.source == "turn"
         assert n.turn_id is None
@@ -232,16 +234,22 @@ class TestStartTool:
         """start_tool parses the routine's raw JSON args onto the BackgroundTool, for the report."""
         routine = _make_routine("greet")
         routine.args_json_str = '{"question": "how are you", "n": 2}'
-        bg = await manager.start_tool(call_id="c1", tool_call_routine=routine, is_idle_tool_call=False)
+        bg = await manager.start_tool(
+            call_id="c1", tool_call_routine=routine, is_idle_tool_call=False
+        )
         assert bg.args == {"question": "how are you", "n": 2}
         await asyncio.sleep(0.05)
 
     @pytest.mark.asyncio
-    async def test_start_tool_bad_args_json_logs_as_empty(self, manager: BackgroundToolManager) -> None:
+    async def test_start_tool_bad_args_json_logs_as_empty(
+        self, manager: BackgroundToolManager
+    ) -> None:
         """Unparseable args never raise; they just log as an empty dict."""
         routine = _make_routine("greet")
         routine.args_json_str = "not json"
-        bg = await manager.start_tool(call_id="c1", tool_call_routine=routine, is_idle_tool_call=False)
+        bg = await manager.start_tool(
+            call_id="c1", tool_call_routine=routine, is_idle_tool_call=False
+        )
         assert bg.args == {}
         await asyncio.sleep(0.05)
 
@@ -249,7 +257,9 @@ class TestStartTool:
     async def test_start_tool_default_source_is_turn(self, manager: BackgroundToolManager) -> None:
         """Omitted, source defaults to 'turn' and turn_id to None."""
         routine = _make_routine("greet")
-        bg = await manager.start_tool(call_id="c1", tool_call_routine=routine, is_idle_tool_call=False)
+        bg = await manager.start_tool(
+            call_id="c1", tool_call_routine=routine, is_idle_tool_call=False
+        )
         assert bg.source == "turn"
         assert bg.turn_id is None
         await asyncio.sleep(0.05)
@@ -353,7 +363,9 @@ class TestCancelTool:
         assert result is True
 
     @pytest.mark.asyncio
-    async def test_cancel_before_first_step_is_cancelled_and_notified(self, manager: BackgroundToolManager) -> None:
+    async def test_cancel_before_first_step_is_cancelled_and_notified(
+        self, manager: BackgroundToolManager
+    ) -> None:
         """L14: a tool cancelled before its task first runs is not left RUNNING.
 
         Its routine never starts, so its own "Tool cancelled" result never comes; the call
@@ -370,7 +382,9 @@ class TestCancelTool:
         assert (note.id, note.status, note.error) == ("c1", ToolState.CANCELLED, "Tool cancelled")
 
     @pytest.mark.asyncio
-    async def test_a_run_that_raises_is_failed_and_notified(self, manager: BackgroundToolManager) -> None:
+    async def test_a_run_that_raises_is_failed_and_notified(
+        self, manager: BackgroundToolManager
+    ) -> None:
         """L14 (review): a run that raises is failed and notified.
 
         An exception in _run_tool itself (a tool returning no dict) left the call RUNNING with
@@ -545,7 +559,9 @@ class TestStartUp:
         assert cb2.call_count == 1
 
     @pytest.mark.asyncio
-    async def test_a_callback_that_raises_does_not_end_the_listener(self, manager: BackgroundToolManager) -> None:
+    async def test_a_callback_that_raises_does_not_end_the_listener(
+        self, manager: BackgroundToolManager
+    ) -> None:
         """A callback that raises does not end the listener (review, 11-07).
 
         An exception in one result's handling ended the listener, so no later tool result in
@@ -618,7 +634,12 @@ class TestOrderedTools:
         turn = await manager.start_tool("t", self._timed("turn_body", log, 0.05), False)
         cam = await manager.start_tool("c", self._timed("camera", log, 0.0), False)
         await asyncio.gather(turn._task, cam._task)
-        assert log == [("start", "turn_body"), ("end", "turn_body"), ("start", "camera"), ("end", "camera")]
+        assert log == [
+            ("start", "turn_body"),
+            ("end", "turn_body"),
+            ("start", "camera"),
+            ("end", "camera"),
+        ]
 
     @pytest.mark.asyncio
     async def test_other_tools_do_not_wait(self, manager) -> None:
@@ -641,7 +662,9 @@ class TestOrderedTools:
         assert ("end", "camera") in log
 
     @pytest.mark.asyncio
-    async def test_the_wait_behind_a_call_that_never_returns_is_bounded(self, manager, monkeypatch) -> None:
+    async def test_the_wait_behind_a_call_that_never_returns_is_bounded(
+        self, manager, monkeypatch
+    ) -> None:
         """ORDER_WAIT_S ends the wait behind a call that never returns."""
         from reachy_mini_conversation_app.tools import background_tool_manager as btm
 

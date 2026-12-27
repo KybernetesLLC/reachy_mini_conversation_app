@@ -5,21 +5,20 @@ and executed sequentially by the MovementManager.
 """
 
 from __future__ import annotations
+
 import bisect
 import logging
 import math
 import time
-from typing import Tuple
 from collections.abc import Callable
 
 import numpy as np
 from numpy.typing import NDArray
-
 from reachy_mini.motion.move import Move
 from reachy_mini.motion.recorded_move import RecordedMoves
 from reachy_mini_dances_library.dance_move import DanceMove
-from reachy_mini_conversation_app.utils import clamp
 
+from reachy_mini_conversation_app.utils import clamp
 
 logger = logging.getLogger(__name__)
 
@@ -76,7 +75,9 @@ class DanceQueueMove(Move):  # type: ignore
             return float(self.beats) * 60.0 / float(self.dance_move.default_bpm)
         return float(self.dance_move.duration)
 
-    def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
+    def evaluate(
+        self, t: float
+    ) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
         """Evaluate dance move at time t."""
         try:
             # Get the pose from the dance move
@@ -147,7 +148,9 @@ class GridDanceMove(Move):  # type: ignore
             self._starts.append(start)
             start += step.duration
 
-    def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
+    def evaluate(
+        self, t: float
+    ) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
         """The step playing at `t`, on its own beat; the first step's opening pose before it."""
         if self.wait_s is None:
             self._place(t)
@@ -175,7 +178,9 @@ class EmotionQueueMove(Move):  # type: ignore
         """Duration property required by official Move interface."""
         return float(self.emotion_move.duration)
 
-    def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
+    def evaluate(
+        self, t: float
+    ) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
         """Evaluate emotion move at time t."""
         try:
             # Get the pose from the emotion move
@@ -203,8 +208,8 @@ class GotoQueueMove(Move):  # type: ignore
         self,
         target_head_pose: NDArray[np.float32],
         start_head_pose: NDArray[np.float32] | None = None,
-        target_antennas: Tuple[float, float] = (0, 0),
-        start_antennas: Tuple[float, float] | None = None,
+        target_antennas: tuple[float, float] = (0, 0),
+        start_antennas: tuple[float, float] | None = None,
         target_body_yaw: float = 0,
         start_body_yaw: float | None = None,
         duration: float = 1.0,
@@ -223,7 +228,9 @@ class GotoQueueMove(Move):  # type: ignore
         """Duration property required by official Move interface."""
         return self._duration
 
-    def evaluate(self, t: float) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
+    def evaluate(
+        self, t: float
+    ) -> tuple[NDArray[np.float64] | None, NDArray[np.float64] | None, float | None]:
         """Evaluate goto move at time t using linear interpolation."""
         try:
             from reachy_mini.utils import create_head_pose
@@ -244,14 +251,18 @@ class GotoQueueMove(Move):  # type: ignore
             # Interpolate antennas - return as numpy array
             antennas = np.array(
                 [
-                    self.start_antennas[0] + (self.target_antennas[0] - self.start_antennas[0]) * t_clamped,
-                    self.start_antennas[1] + (self.target_antennas[1] - self.start_antennas[1]) * t_clamped,
+                    self.start_antennas[0]
+                    + (self.target_antennas[0] - self.start_antennas[0]) * t_clamped,
+                    self.start_antennas[1]
+                    + (self.target_antennas[1] - self.start_antennas[1]) * t_clamped,
                 ],
                 dtype=np.float64,
             )
 
             # Interpolate body yaw
-            body_yaw = self.start_body_yaw + (self.target_body_yaw - self.start_body_yaw) * t_clamped
+            body_yaw = (
+                self.start_body_yaw + (self.target_body_yaw - self.start_body_yaw) * t_clamped
+            )
 
             return (head_pose, antennas, body_yaw)
 
@@ -259,5 +270,7 @@ class GotoQueueMove(Move):  # type: ignore
             logger.error(f"Error evaluating goto move at t={t}: {e}")
             # Return target pose on error - convert to float64
             target_head_pose_f64 = self.target_head_pose.astype(np.float64)
-            target_antennas_array = np.array([self.target_antennas[0], self.target_antennas[1]], dtype=np.float64)
+            target_antennas_array = np.array(
+                [self.target_antennas[0], self.target_antennas[1]], dtype=np.float64
+            )
             return (target_head_pose_f64, target_antennas_array, self.target_body_yaw)
