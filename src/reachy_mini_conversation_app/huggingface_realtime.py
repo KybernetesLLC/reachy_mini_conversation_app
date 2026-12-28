@@ -2,9 +2,7 @@ import asyncio
 import base64
 import json
 import logging
-import random
 import time
-import uuid
 from collections import deque
 from collections.abc import Callable
 from typing import TYPE_CHECKING, Any, Final, Literal
@@ -25,29 +23,16 @@ from openai.types.realtime import (
 )
 from openai.types.realtime.realtime_audio_input_turn_detection_param import ServerVad
 from reachy_companion.base.told_part import CHARS_PER_TOKEN
-from reachy_companion.speech.context_use import ContextUse
-from reachy_companion.speech.leaked_markup import LeakedMarkup, leakable_names
-from reachy_companion.speech.missed_call import MissedCallGuard
-from reachy_companion.speech.notes import Notes, Thought
-from reachy_companion.speech.reply_gate import ReplyGate
-from reachy_companion.speech.reply_queue import ReplyQueue
-from reachy_companion.speech.response_requests import (
-    FILLER_TAG,
-    NUDGE_TAG,
-    THOUGHT_TAG,
-    is_in_band,
-    response_id,
-    response_tag,
-)
-from reachy_companion.speech.response_tracker import ResponseTracker
+from reachy_companion.speech.leaked_markup import leakable_names
+from reachy_companion.speech.notes import Thought
+from reachy_companion.speech.service_events import ServiceEvents
 from reachy_companion.speech.speech_ports import SpeechPorts
-from reachy_companion.speech.tool_results import ToolResults, tool_report
-from reachy_companion.speech.turn_marks import TurnMarks
-from reachy_companion.speech.wire_log import mark
+from reachy_companion.speech.talk_parts import make_talk_parts
+from reachy_companion.speech.tool_results import tool_report
 from typing_extensions import TypedDict
 from websockets.exceptions import ConnectionClosedError
 
-from reachy_mini_conversation_app import instructions_writer, talk_prune, wire_log
+from reachy_mini_conversation_app import wire_log
 from reachy_mini_conversation_app.config import (
     HF_LOCAL_CONNECTION_MODE,
     config,
@@ -61,9 +46,6 @@ from reachy_mini_conversation_app.conversation_handler import (
     ConversationHandler,
     HandlerOutput,
 )
-from reachy_mini_conversation_app.output_gate import (
-    without_calls,
-)
 from reachy_mini_conversation_app.prompts import (
     get_profile_instructions,
     get_session_voice,
@@ -73,7 +55,6 @@ from reachy_mini_conversation_app.prompts import (
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16, wait_for_item
 from reachy_mini_conversation_app.tools.background_tool_manager import (
     BackgroundToolManager,
-    ToolCallRoutine,
     ToolNotification,
 )
 from reachy_mini_conversation_app.tools.core_tools import (
@@ -87,8 +68,6 @@ if TYPE_CHECKING:
 
 
 logger = logging.getLogger(__name__)
-
-MID_REPLY_LEFT_S = 0.5  # a barge-in this far from his reply's end cut it mid-way
 
 
 def to_realtime_tools_config(tool_specs: list[ToolSpec]) -> RealtimeToolsConfigParam:
@@ -164,7 +143,6 @@ TOOL_REPORT_QUEUE_MAX: Final[int] = 100
 class HuggingFaceRealtimeHandler(ConversationHandler):
     """Realtime stream handler for the Hugging Face OpenAI-compatible endpoint."""
 
-    SAMPLE_RATE = 16000
     # When (time.monotonic, the host's) the instructions were last read for a new session: the
     # companion keeps any silent note that session's starting block already held (11-07).
     memory_read_at: float | None = None
@@ -186,90 +164,42 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         )
 
         self._realtime_connect_query: dict[str, str] = {}
-        self._prune = talk_prune.TalkPrune()
-        # The only sender of his instructions. The parts it composes are the console's record
-        # (parts.py), read through `parts_source`.
-        self._writer = instructions_writer.InstructionsWriter(
-            self._prune, connection=lambda: self.connection, on_sent=lambda: self._context.instructions_landed()
-        )
+        # The companion's parts as the console holds them (parts.py), for the writer.
         self.parts_source: Callable[[], Any] | None = None
-
-        # Background tool manager
         self.tool_manager = BackgroundToolManager(ports.tools)
-
-        # The two know each other: the queue waits for the tracker's responses, and the tracker
-        # tells the queue of a turn that ended with its reply.
-        self._tracker = ResponseTracker(
-            self._writer, end_turn=lambda item: self._reply_queue.end_turn(item)
-        )
-        self._reply_queue = ReplyQueue(
-            self._tracker,
-            self._writer,
-            connection=lambda: self.connection,
-            give_up_thought=lambda thought_id: self._notes.give_up_thought(thought_id),
-        )
-        self._turn_marks = TurnMarks()
-        self._context = ContextUse(
-            self._writer,
-            self._prune,
-            tracker=self._tracker,
-            marks=self._turn_marks,
-            observers=self.observers,
-            connection=lambda: self.connection,
-        )
         # Set by shutdown(), cleared when start_up begins: a close during the client's build
         # opens no session.
         self._closing_on_request = False
-        self._missed_calls = MissedCallGuard(
-            self._turn_marks,
-            ask=self._reply_queue.ask,
-            is_connected=self.is_connected,
-            is_call_running=lambda call_id: self._results.is_running(call_id),
-            tools=ports.tools,
-            choose_line=random.choice,
-        )
-        self._results = ToolResults(
-            ports.tools,
-            queue=self._reply_queue,
-            tracker=self._tracker,
-            marks=self._turn_marks,
-            missed_calls=self._missed_calls,
-            context=self._context,
-            observers=self.observers,
+        self._talk = make_talk_parts(
+            deps,
+            ports,
+            self.observers,
             connection=lambda: self.connection,
             connection_lost=self._connection_lost,
-            show=lambda line: self.output_queue.put_nowait(line),
-            report=self._report_tool_call,
+            emit=lambda item: self.output_queue.put_nowait(item),
+            flush_player=self._flush_player,
+            report_tool_call=self._report_tool_call,
+            thought_instructions=lambda: get_thought_instructions(),
         )
+        self._events = ServiceEvents(
+            self._talk,
+            self.tool_manager,
+            deps,
+            camera=ports.camera,
+            observers=self.observers,
+            connection=lambda: self.connection,
+            emit=lambda item: self.output_queue.put_nowait(item),
+            flush_player=self._flush_player,
+        )
+        # What the console calls that is a part's own method.
+        self.type_text = self._talk.notes.type_text
+        self.add_glance = self._talk.notes.add_glance
+        self.end_user_turn = self._events.end_user_turn
+        self.mark_reply_heard = self._events.mark_reply_heard
         # The tool-call-log brief: a capped, in-memory backlog of conversation.tool
         # reports, drained through console.py's /rpc dispatch (see set_tool_call_observer).
         self._tool_report_queue: deque[dict[str, Any]] = deque(maxlen=TOOL_REPORT_QUEUE_MAX)
         self._tool_reports_dropped = 0
-        self._leaks = LeakedMarkup(
-            deps,
-            self._prune,
-            tools=ports.tools,
-            connection=lambda: self.connection,
-            report=self._report_tool_call,
-            add_note=lambda text: self._notes.add(text),
-        )
-        self._gate = ReplyGate(
-            self._leaks,
-            play=lambda frame: self.output_queue.put_nowait(frame),
-            flush=self._flush_player,
-        )
-        self._notes = Notes(
-            self._reply_queue,
-            self._tracker,
-            gate=self._gate,
-            context=self._context,
-            observers=self.observers,
-            thought_instructions=lambda: get_thought_instructions(),
-            connection=lambda: self.connection,
-        )
-        # What the console calls that is a part's own method.
-        self.type_text = self._notes.type_text
-        self.add_glance = self._notes.add_glance
 
     def _resolve_backend_voice(
         self,
@@ -302,7 +232,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """Return the Hugging Face OpenAI-compatible session config."""
         self.memory_read_at = time.monotonic()  # taken before the read: never after it
         text, header = read_session_block()  # the whole block, naming the S it is cut at
-        instructions = self._writer.connect(
+        instructions = self._talk.writer.connect(
             self.memory_read_at, get_profile_instructions(), text, header, self._held_parts()
         )
         return RealtimeSessionCreateRequestParam(
@@ -374,16 +304,18 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         while no response is active or queued and nobody has started speaking; otherwise the
         moment has passed and nothing is asked. True when it was asked.
         """
-        return self._reply_queue.ask_unless_busy(is_user_speaking=self._notes.is_person_speaking)
+        return self._talk.queue.ask_unless_busy(
+            is_user_speaking=self._talk.notes.is_person_speaking
+        )
 
     def drop_waiting_replies(self) -> int:
         """Drop the replies asked for and not yet sent; return how many there were."""
-        return self._reply_queue.drop_waiting()
+        return self._talk.queue.drop_waiting()
 
     def _connection_lost(self) -> None:
         """Forget the connection a send found closed, and the replies being made on it."""
         self.connection = None
-        self._tracker.clear()
+        self._talk.tracker.clear()
 
     def _flush_player(self) -> object:
         """Empty the sound waiting to play, and return what the app says of it (`clear_queue`)."""
@@ -432,47 +364,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     async def say(self, text: str) -> None:
         """Have him say this in his own words (`Notes.say`)."""
-        await self._notes.say(text)
-
-    async def end_user_turn(self) -> None:
-        """End a half-heard user turn: the microphone was muted or stopped mid-utterance.
-
-        No speech_stopped or transcript will come for the open item, so the turn ends here as
-        at an empty end, and the listening pose is released.
-        """
-        self._notes.speech_lost()
-        item = self._reply_queue.open_turn
-        if await self._writer.at_empty_end(item, "the microphone stopped"):
-            self._reply_queue.end_turn(item)
-        try:
-            self.deps.movement_manager.set_listening(False)
-        except Exception:
-            logger.debug("end_user_turn: could not release the listening pose", exc_info=True)
-        # No input_audio_buffer.clear: the hosted backend answers it "Unknown or invalid
-        # event" (2026-10-09, 11:22), and the muted microphone sends nothing more anyway.
+        await self._talk.notes.say(text)
 
     async def cancel_response(self) -> None:
-        """Stop the reply still being generated: the companion interrupted it.
-
-        conversation.interrupt (a reminder's stop) flushes the player; without this the
-        rest of a reply still generating would stream in after the flush and play. Drops
-        the audio the output gate holds, cancels the live response on the server, and
-        drops every audio delta until the next response is created. The latest response's
-        tools get no follow-up reply, done or not. With no response live there is nothing
-        to cancel: a cancel then could only land on the next reply.
-        """
-        self._gate.drop_held()
-        self._tracker.interrupt()
-        # The turn is over: a camera picture still being taken for it is canceled and never sent
-        # (the companion's unit 62b, Requests.tla NoSendAfterCancel). The tool answers no picture.
-        self.ports.camera.cancel_grabs("the companion interrupted the reply")
-        if self._tracker.is_idle or not self.connection:
-            return
-        self._tracker.drop_rest()
-        try:
-            await self.connection.response.cancel()
-        except Exception as e:
-            logger.debug("interrupt: could not cancel the live response (%s)", e)
+        """Stop the reply being made (`ServiceEvents.interrupt`)."""
+        await self._events.interrupt()
 
     def _held_parts(self) -> dict[str, Any]:
         """Return the companion's parts as the console holds them (parts.py), or none."""
@@ -482,42 +378,22 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     def parts_changed(self, record: Any) -> None:
         """Pass the console's parts record to the writer; called on the handler's loop."""
-        self._writer.parts_changed(dict(getattr(record, "held", None) or {}))
+        self._talk.writer.parts_changed(dict(getattr(record, "held", None) or {}))
 
     def want_instructions(self, why: str) -> None:
         """Ask the writer to send his instructions again; `why` is for the log."""
-        self._writer.want(why)
-
-    def mark_reply_heard(self, first_push_at: float, heard_at: float) -> None:
-        """Note in the wire log which response was first heard, and how long that took.
-
-        Args:
-            first_push_at: When the reply's audio was first pushed to the speaker, monotonic.
-            heard_at: When the speaker's monitor first heard it, monotonic.
-
-        """
-        heard = self._turn_marks.take_heard(first_push_at, heard_at)
-        if heard is None:
-            return
-        response_id, seconds = heard
-        mark(
-            self.connection,
-            "reply.heard",
-            response_id=response_id,
-            after_first_audio_seconds=round(seconds, 3),
-            push_to_sound_seconds=round(heard_at - first_push_at, 3),
-        )
+        self._talk.writer.want(why)
 
     def add_note(
         self, text: str, now: bool = False, item_id: str | None = None
     ) -> "asyncio.Task[bool]":
         """Start to add a companion note (`Notes.add`)."""
-        return self._notes.add(text, item_id, now=now)
+        return self._talk.notes.add(text, item_id, now=now)
 
     @property
     def note_drop_reason(self) -> str | None:
         """Why the last note was dropped, for the RPC's answer to a note that goes at once."""
-        return self._notes.drop_reason
+        return self._talk.notes.drop_reason
 
     async def answer_thought(
         self,
@@ -528,77 +404,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         turns: list[tuple[str, str]],
     ) -> None:
         """Ask for a written reply to a thought (`Notes.think`)."""
-        self._notes.think(Thought(thought_id, sender, text, images, turns))
-
-    def _on_item_created(self, event: Any) -> None:
-        """Record a conversation item the backend created: a tail to the writer, any other in the ledger.
-
-        His replies and tool calls come only as response.output_item.added; the person's items
-        and the fork's own come as conversation.item.created. The talk prune never holds a tail,
-        so a trim never deletes one and the tail does not count toward TRIM_AT.
-        """
-        item = getattr(event, "item", None)
-        item_id = getattr(item, "id", None)
-        if instructions_writer.is_tail_item(item_id):
-            self._writer.tail_created(item_id)
-            return
-        self._prune.seen(item)
-        self._context.trim_if_full()
-
-    async def _on_speech_started(self, event: Any) -> None:
-        """Open the person's turn: stop his reply's playback, listen, and tell the writer."""
-        self._notes.speech_started()
-        self.observers.mark_activity("user_speech_started", getattr(event, "item_id", None))
-        self._turn_marks.speech_started()
-        self._gate.drop_held()
-        cut = self._flush_player()
-        if isinstance(cut, tuple) and cut[1] > 0.0:
-            logger.info("barge-in: %.1f s of a %.1f s reply unplayed", cut[1], cut[0])
-        left = cut[1] if isinstance(cut, tuple) else 0.0
-        self.deps.movement_manager.set_listening(True)
-        started = getattr(event, "item_id", None)
-        # a reply cut mid-way goes on if the turn proves empty
-        self._reply_queue.speech_started(started, is_reply_cut=left > MID_REPLY_LEFT_S)
-        await self._writer.turn_started(started, self._turn_marks.heard_item)
-        logger.debug("User speech started")
-
-    async def _on_error(self, event: Any) -> None:
-        """Handle the backend's error event: a rejected create, a refusal, or another error.
-
-        A delete answered not found goes to the writer, which matches its own by the event id;
-        it never answers a response.create, so it wakes no waiting sender.
-        """
-        err = getattr(event, "error", None)
-        msg = getattr(err, "message", str(err) if err else "unknown error")
-        code = getattr(err, "code", "") or getattr(err, "type", "")
-        if code == "conversation_item_not_found":
-            logger.info("Realtime: %s", msg)
-            self._writer.tail_not_found(getattr(err, "event_id", None))
-            return
-        if code == "conversation_already_has_active_response":
-            self._tracker.create_refused()
-            logger.info(
-                "response.create rejected; worker will retry after active response finishes"
-            )
-        else:
-            self._tracker.error_came()
-            if (
-                "function call outputs are pending" in str(msg)
-                and self._reply_queue.ask_after_refusal()
-            ):
-                logger.info("Realtime refusal [%s], reply in hand: %s", code, msg)
-                return
-            logger.error("Realtime error [%s]: %s (raw=%s)", code, msg, err)
-        if code == "input_audio_buffer_commit_empty":
-            self.deps.movement_manager.set_listening(False)
-        # Only errors a person can act on are shown; a say's cancel that came late is not one.
-        if code not in (
-            "input_audio_buffer_commit_empty",
-            "conversation_already_has_active_response",
-        ) and "cancel" not in str(code):
-            await self.output_queue.put(
-                AdditionalOutputs({"role": "assistant", "content": f"[error] {msg}"})
-            )
+        self._talk.notes.think(Thought(thought_id, sender, text, images, turns))
 
     async def _run_realtime_session(self) -> None:
         """Establish and manage a single realtime session."""
@@ -607,7 +413,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             "Tools to be used in conversation: %s",
             [tool["name"] for tool in tool_specs],
         )
-        self._gate.session_opened(
+        self._talk.gate.session_opened(
             leakable_names([spec["name"] for spec in tool_specs], self.ports.tools())
         )
         connect_kwargs: dict[str, Any] = {}
@@ -634,7 +440,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         ):
             try:
                 session_config = self._get_session_config(tool_specs)
-                await self._writer.open(conn, session_config)  # its first write
+                await self._talk.writer.open(conn, session_config)  # its first write
                 logger.info(
                     "Realtime session initialized with profile=%r voice=%r",
                     getattr(config, "REACHY_MINI_CUSTOM_PROFILE", None),
@@ -649,290 +455,28 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
             # Manage events received from the realtime server.
             self.connection = conn
-            self._prune.reset()  # the companion's context budget: this session's items
-            # A drop mid-response never brought its response.done, and what was queued or cut
-            # belongs to the session that ended. The companion's speaker says an announcement
-            # again when it sees the gap, so a kept one would be voiced twice.
-            self._tracker.clear()
-            dropped = self._reply_queue.session_opened()
-            if dropped:
-                logger.info("Dropped %d queued response(s) from the last session.", dropped)
-            self._notes.session_opened()
-            # Session-state hygiene: the last session's batch is over. Its cancelled tools'
-            # results are dropped by the tool manager, never handled here.
-            self._results.session_opened()
-            self._context.session_opened()
-            self._turn_marks.session_opened()
+            self._talk.session_opened()
             self.observers.notify_session("started")  # the companion's turn pairing starts again
 
             response_sender_task: asyncio.Task[None] | None = None
             try:
                 # Start the background tool manager
                 self.tool_manager.start_up(
-                    tool_callbacks=[self._results.give],
+                    tool_callbacks=[self._talk.results.give],
                     dropped_callbacks=[self._report_dropped_tool],
                 )
 
                 # Start the response sender worker
                 response_sender_task = asyncio.create_task(
-                    self._reply_queue.send_waiting(), name="response-sender"
+                    self._talk.queue.send_waiting(), name="response-sender"
                 )
 
                 async for event in self.connection:
-                    logger.debug("Realtime event: %s", event.type)
-                    if event.type in (
-                        "conversation.item.created",
-                        "conversation.item.added",
-                        "response.output_item.added",
-                    ):
-                        self._on_item_created(event)
-                    if event.type == "conversation.item.deleted":
-                        self._writer.tail_deleted(getattr(event, "item_id", None))
-                    if event.type == "input_audio_buffer.speech_started":
-                        await self._on_speech_started(event)
-
-                    if event.type == "input_audio_buffer.speech_stopped":
-                        self._notes.speech_stopped()
-                        self.observers.mark_activity("user_speech_stopped", getattr(event, "item_id", None))
-                        self.deps.movement_manager.set_listening(False)
-                        logger.debug("User speech stopped - server will auto-commit with VAD")
-
-                    if event.type == "response.output_audio.done":
-                        logger.debug("response completed")
-
-                    if event.type == "response.output_text.delta":
-                        self._missed_calls.spoke()
-                        self._notes.add_written(getattr(event, "delta", "") or "")
-                        logger.debug("response text delta")
-
-                    if event.type == "response.output_text.done":
-                        self._notes.take_written(getattr(event, "text", None) or "")
-
-                    if event.type == "response.created":
-                        self._tracker.created(
-                            response_id(event),
-                            heard_item=self._turn_marks.heard_item,
-                            in_band=is_in_band(event),
-                        )
-                        self._reply_queue.response_created(in_band=is_in_band(event))
-                        self._tracker.mark_answer(  # before the created time below is marked
-                            response_id(event),
-                            is_follow_up=self._reply_queue.is_follow_up_live,
-                            is_nudge=response_tag(event) == NUDGE_TAG,
-                            is_first_since_transcript=self._turn_marks.awaits_response,
-                        )
-                        self._missed_calls.response_created()
-                        self._gate.response_created()
-                        self._notes.response_created()
-                        thought = response_tag(event) == THOUGHT_TAG
-                        self.observers.mark_activity("response_created")
-                        if not thought and self._turn_marks.response_created():
-                            self._notes.person_answered()
-                        logger.info("Response created (active)")
-
-                    if event.type == "response.done":
-                        self._tracker.log_dropped_sound()
-                        if is_in_band(event) and self._gate.is_marked:
-                            await self._leaks.scrub(event)  # before a sender can wake
-                        thought = response_tag(event) == THOUGHT_TAG
-                        if thought:  # its note, too, goes before a sender can wake
-                            self._notes.thought_done(getattr(event, "response", None))
-                        # Doesn't mean the audio is done playing
-                        await self._tracker.done(response_id(event), in_band=is_in_band(event))
-                        if is_in_band(event):
-                            self._reply_queue.in_band_done()
-                        # Checked against the function call's response_id on the robot (2026-10-23).
-                        logger.debug(
-                            "Response done: id=%s",
-                            response_id(event),
-                        )
-                        usage = getattr(getattr(event, "response", None), "usage", None)
-                        self._context.log_usage(usage)
-                        if not self._gate.has_sound and not thought:
-                            # A reply with no audio (tool-only): the companion's say waits on
-                            # a transcript, so it learns at once that none is coming.
-                            self.observers.mark_activity("response_done_silent")
-                        if is_in_band(event):
-                            self._context.reply_ended(usage)
-                        self._gate.response_done()
-                        # Before the first await: a finished tool waits on this response's done.
-                        self._missed_calls.response_done(
-                            response_id(event), was_cut=self._gate.is_cut
-                        )
-                        self._missed_calls.nudge_if_missed(
-                            is_filler=response_tag(event) == FILLER_TAG,
-                            was_interrupted=self._tracker.was_interrupted(response_id(event)),
-                        )
-
-                    if event.type == "conversation.item.input_audio_transcription.delta":
-                        self.observers.mark_activity("user_transcription_delta")
-
-                    # A failed transcription has no completion. The companion pairs each user
-                    # speech window with its item's completion, so it hears of this one too.
-                    if event.type == "conversation.item.input_audio_transcription.failed":
-                        self.observers.mark_activity(
-                            "user_transcription_failed", getattr(event, "item_id", None)
-                        )
-                        # rule 9: the failed end withdraws the open item's line; rule 14: it ends
-                        failed = getattr(event, "item_id", None)
-                        await self._writer.at_empty_end(failed, "a failed end")
-                        self._reply_queue.end_turn(failed)
-                        logger.warning(
-                            "User transcription failed for item %s",
-                            getattr(event, "item_id", None),
-                        )
-
-                    # Handle completed transcription (user finished speaking)
-                    if event.type == "conversation.item.input_audio_transcription.completed":
-                        self.observers.mark_activity(
-                            "user_transcription_completed",
-                            getattr(event, "item_id", None),
-                        )
-                        raw_transcript = event.transcript or ""
-                        transcript = raw_transcript.strip()
-                        logger.debug("User transcript: %s", raw_transcript)
-                        self.deps.movement_manager.set_listening(False)
-
-                        ended = getattr(event, "item_id", None)
-                        if not transcript:
-                            logger.debug("Ignoring empty user transcript")
-                            # Rule 9: the empty end withdraws the open item's line before the
-                            # re-create below, which would read it; rule 14: the turn ends.
-                            await self._writer.at_empty_end(ended, "an empty end")
-                            self._reply_queue.end_turn(ended)
-                            self._reply_queue.ask_for_cut_reply()
-                            continue
-                        # Rule 6: the item ends; no write, so his reply still reads its line
-                        # and the reply's done withdraws it (rule 9). The turn stays open for
-                        # rule 14 until that done.
-                        self._writer.turn_ended(ended, text=True)
-                        self._reply_queue.transcript_came()
-                        self._prune.mark_heard(getattr(event, "item_id", None))
-
-                        self._turn_marks.transcript_came(getattr(event, "item_id", None))
-                        # L13: tools still running stay in flight, so their batch gets one
-                        # follow-up; every call brings a result (cancelled ones too), and a
-                        # new session clears the set.
-                        self._results.turn_heard()
-                        self._missed_calls.turn_heard()
-
-                        await self.output_queue.put(
-                            AdditionalOutputs({"role": "user", "content": transcript})
-                        )
-                        self.observers.emit_transcript(
-                            "user",
-                            transcript,
-                            item_id=getattr(event, "item_id", None),
-                        )
-                        # after the transcript: the companion holds the turn before the report
-                        self._context.trim_if_full()
-
-                    # Handle assistant transcription
-                    if event.type == "response.output_audio_transcript.delta":
-                        if getattr(event, "delta", ""):
-                            self._missed_calls.spoke()
-                        self._gate.add_words(getattr(event, "delta", "") or "")
-
-                    if event.type == "response.output_audio_transcript.done":
-                        self.observers.mark_activity("assistant_transcript_done")
-                        self._gate.take_transcript(event.transcript or "")
-                        logger.debug(f"Assistant transcript: {event.transcript}")
-                        await self.output_queue.put(
-                            AdditionalOutputs({"role": "assistant", "content": event.transcript})
-                        )
-                        said = self._leaks.without_tags(event.transcript or "")
-                        was_cut = self._gate.cut_kind is not None
-                        kept = said if was_cut else without_calls(said, self._gate.names)
-                        if kept or not said:
-                            # rule 5: the item it answered, by this response's own id; after a
-                            # barge-in the text is what was generated, not all of it played
-                            self.observers.emit_transcript(
-                                "assistant",
-                                kept,
-                                artifact=self._gate.cut_kind,
-                                answers=self._tracker.answered_item(
-                                    getattr(event, "response_id", None)
-                                ),
-                            )
-                        else:  # played, but only markup: logged by the supervisor, never kept (the review)
-                            self.observers.emit_transcript(
-                                "assistant", said, artifact="leaked tool call"
-                            )
-                        self._leaks.act_on(said, is_marked=was_cut or kept != said)
-                        self._missed_calls.said(event.transcript or "")
-
-                    # Handle audio delta
-                    if event.type == "response.output_audio.delta" and self._tracker.drops_sound():
-                        continue  # the interrupted reply's rest: never played
-                    if event.type == "response.output_audio.delta":
-                        decoded_pcm_bytes = base64.b64decode(event.delta)
-                        decoded_pcm = np.frombuffer(decoded_pcm_bytes, dtype=np.int16).reshape(
-                            1, -1
-                        )
-                        self.observers.mark_activity("assistant_audio_delta")
-                        self._missed_calls.spoke()
-                        self._turn_marks.sound_came(getattr(event, "response_id", None))
-                        self._gate.take_sound((self.SAMPLE_RATE, decoded_pcm))
-                    # ---- tool-calling plumbing ----
-                    if event.type == "response.function_call_arguments.done":
-                        self.observers.mark_activity("tool_call_received")
-                        tool_name = getattr(event, "name", None)
-                        args_json_str = getattr(event, "arguments", None)
-                        call_id: str = str(getattr(event, "call_id", uuid.uuid4()))
-
-                        logger.info(
-                            "Tool call received — tool_name=%r, call_id=%s, args=%s",
-                            tool_name,
-                            call_id,
-                            args_json_str,
-                        )
-
-                        if not isinstance(tool_name, str) or not isinstance(args_json_str, str):
-                            logger.error(
-                                "Invalid tool call: tool_name=%s (type=%s), args=%s (type=%s), call_id=%s",
-                                tool_name,
-                                type(tool_name).__name__,
-                                args_json_str,
-                                type(args_json_str).__name__,
-                                call_id,
-                            )
-                            continue
-
-                        self._results.call_started(call_id)
-                        self._missed_calls.called_tool()
-                        background_tool = await self.tool_manager.start_tool(
-                            call_id=call_id,
-                            tool_call_routine=ToolCallRoutine(
-                                tool_name=tool_name,
-                                args_json_str=args_json_str,
-                                deps=self.deps,
-                            ),
-                            source=self._missed_calls.call_source,
-                            turn_id=getattr(event, "response_id", None),
-                        )
-
-                        await self.output_queue.put(
-                            AdditionalOutputs(
-                                {
-                                    "role": "assistant",
-                                    "content": f"🛠️ Used tool {tool_name} with args {args_json_str}. The tool is now running. Tool ID: {background_tool.tool_id}",
-                                },
-                            ),
-                        )
-                        logger.info(
-                            "Started background tool: %s (id=%s, call_id=%s)",
-                            tool_name,
-                            background_tool.tool_id,
-                            call_id,
-                        )
-                        self._missed_calls.tool_started(tool_name, call_id)
-
-                    if event.type == "error":
-                        await self._on_error(event)
+                    await self._events.handle(event)
             finally:
-                self._context.log_session(creates_sent=self._reply_queue.creates_sent)
+                self._talk.context.log_session(creates_sent=self._talk.queue.creates_sent)
                 # Audio still held belongs to a response this session will not finish.
-                self._gate.session_closed()
+                self._talk.gate.session_closed()
 
                 # Stop the response sender worker.
                 if response_sender_task is not None:
@@ -993,7 +537,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # which waits for it) stays off with no session open (the companion, 2026-10-19).
         await self.end_user_turn()
         # Unblock the response sender worker so it can exit
-        self._tracker.clear()
+        self._talk.tracker.clear()
 
         # Stop background tool manager tasks (listener + cleanup)
         await self.tool_manager.shutdown()

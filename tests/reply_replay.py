@@ -544,6 +544,7 @@ def _fixed_world(loop: TalkLoop, recording: Recording, seed: int) -> Iterator[No
             patch.object(time, "monotonic", loop.time),
             patch.object(time, "perf_counter", loop.time),
             patch.object(uuid, "uuid4", lambda: next(ids)),
+            patch.object(random.SystemRandom, "choice", lambda _, lines: random.choice(lines)),
         ):
             yield
     finally:
@@ -613,7 +614,7 @@ async def send_glance(handler: Any, session: object, *, at_open: bool) -> bool:
 def _join(talk: Talk, build_client: Callable[..., Awaitable[Fields]]) -> None:
     """Give the handler the talk's clock and its service."""
     # Its default was bound before the clock was fixed.
-    talk.handler._writer.clock = time.monotonic
+    talk.handler._talk.writer.clock = time.monotonic
     talk.handler._build_realtime_client = build_client
 
 
