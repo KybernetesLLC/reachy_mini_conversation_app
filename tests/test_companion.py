@@ -166,13 +166,6 @@ def test_the_fallback_literals_equal_the_companions_constants(companion_on) -> N
     )
 
 
-def test_the_chars_per_token_is_the_companions() -> None:
-    from reachy_mini_conversation_app import huggingface_realtime as hf
-
-    cfg = {"instructions": "x" * 100, "tools": []}
-    assert hf.session_size(cfg).endswith("~25 tokens")  # (100 + len("[]")) // 4
-
-
 def test_every_name_the_app_reads_from_the_companion_resolves(companion_on) -> None:
     """The names come from the source, so a module moved in the companion fails here, not as a quiet default."""
     import re

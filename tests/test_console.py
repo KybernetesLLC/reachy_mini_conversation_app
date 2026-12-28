@@ -875,13 +875,14 @@ class _GlanceHandler(_FakeSessionHandler):
         self.events.append("audio")
         await super().receive(frame)
 
-    async def add_image(self, b64: str) -> None:
-        self.events.append(f"image:{b64}")
-
     glances_in = 0
 
-    def open_glance_in(self) -> None:
-        self.glances_in += 1
+    async def add_glance(self, b64: str, *, asked_on: Any, luma: float, is_at_open: bool) -> bool:
+        if self.connection is not asked_on:
+            return False
+        self.events.append(f"image:{b64}")
+        self.glances_in += is_at_open
+        return True
 
 
 def _fake_frames(monkeypatch: pytest.MonkeyPatch, result: tuple) -> None:
@@ -973,34 +974,17 @@ def test_the_cue_loads_the_library_off_the_apps_loop(monkeypatch: pytest.MonkeyP
 
 
 @pytest.mark.asyncio
-async def test_a_glance_also_hands_its_frame_over_for_a_sight_note(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The inner monologue (2026-10-07): the same frame, a note to itself.
-
-    Written by the companion since 2026-10-17. Only the glance at open is judged
-    against the first reply.
-    """
-    events: list[str] = []
-    handler = _GlanceHandler(events)
+async def test_only_the_glance_at_open_says_that_it_is(monkeypatch: pytest.MonkeyPatch) -> None:
+    handler = _GlanceHandler([])
     handler.deps = SimpleNamespace(camera_enabled=True)
-
-    def note_image(b64: str, source: str) -> None:
-        events.append(f"note:{source}:{b64}")
-
-    handler.note_image = note_image
     handler.connection = object()
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(handler, robot)
+    stream = LocalStream(handler, SimpleNamespace(media=SimpleNamespace(audio=None, backend=None)))
     _fake_frames(monkeypatch, (b"jpg", 91.0, None))
 
     assert (await stream.glance())["glanced"] is True
     assert handler.glances_in == 0
     assert (await stream.glance(at_open=True))["glanced"] is True
     assert handler.glances_in == 1
-
-    b64 = base64.b64encode(b"jpg").decode()
-    assert events == [f"image:{b64}", f"note:glance:{b64}"] * 2
 
 
 @pytest.mark.asyncio
@@ -1091,16 +1075,12 @@ async def test_a_glance_sends_on_the_handlers_loop_from_another_loop(
     seen: list[asyncio.AbstractEventLoop] = []
     handler = _GlanceHandler(events)
 
-    async def add_image(b64: str) -> None:
+    async def add_glance(b64: str, **_about: Any) -> bool:
         seen.append(asyncio.get_running_loop())
         events.append(f"image:{b64}")
+        return True
 
-    def note_image(b64: str, source: str) -> None:
-        seen.append(asyncio.get_running_loop())
-        events.append(f"note:{b64}")
-
-    handler.add_image = add_image
-    handler.note_image = note_image
+    handler.add_glance = add_glance
     handler.deps = SimpleNamespace(camera_enabled=True)
     handler.connection = object()
     stream = LocalStream(handler, SimpleNamespace(media=SimpleNamespace(audio=None, backend=None)))
@@ -1112,8 +1092,8 @@ async def test_a_glance_sends_on_the_handlers_loop_from_another_loop(
     finally:
         _stop_loop(loop, thread)
     b64 = base64.b64encode(b"jpg").decode()
-    assert events == [f"image:{b64}", f"note:{b64}"]
-    assert seen == [loop, loop] and loop is not asyncio.get_running_loop()
+    assert events == [f"image:{b64}"]
+    assert seen == [loop] and loop is not asyncio.get_running_loop()
 
 
 @pytest.mark.asyncio

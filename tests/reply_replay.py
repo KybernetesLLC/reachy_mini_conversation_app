@@ -25,7 +25,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from reachy_companion.speech import tool_calls
+from reachy_companion.speech import connection, tool_calls
 from reachy_companion.speech.audio_frames import AdditionalOutputs
 from reachy_companion.speech.speech_ports import SpeechPorts
 from reachy_companion.speech.tool import Tool, ToolDependencies
@@ -107,14 +107,15 @@ class Recording:
 
 
 class _LogRecorder(logging.Handler):
-    """Puts every log line in the recording: its level and text, not the logger's name."""
+    """Puts the log lines in the recording: each one's level and text, not the logger's name."""
 
     def __init__(self, recording: Recording) -> None:
         super().__init__(logging.DEBUG)
         self._recording = recording
 
     def emit(self, record: logging.LogRecord) -> None:
-        if record.name == "asyncio":
+        # A "Where ..." line only says where an error came from, which the line before it named.
+        if record.name == "asyncio" or record.getMessage().startswith("Where the "):
             return
         error = record.exc_info[0] if record.exc_info else None
         raised = error.__name__ if error is not None else None
@@ -125,8 +126,10 @@ class ReplayConnection:
     """The service's end of one session: a script feeds it events, and it records each send.
 
     Attributes:
+        open_seconds: How long the connect takes.
         send_seconds: How long a send takes; None for one that does not wait at all.
         is_lost: Whether every send now fails, as on a closed websocket.
+        answers_close: Whether the service answers a close with a close frame of its own.
         on_create: Called with each response.create sent, so a script can answer it.
     """
 
@@ -134,13 +137,16 @@ class ReplayConnection:
         self,
         recording: Recording,
         *,
+        open_seconds: float,
         send_seconds: float | None,
         on_create: Callable[[dict[str, Any]], None],
     ) -> None:
         self._recording = recording
         self._events: asyncio.Queue[ServiceEvent | Exception | None] = asyncio.Queue()
+        self.open_seconds = open_seconds
         self.send_seconds = send_seconds
         self.is_lost = False
+        self.answers_close = True
         self.on_create = on_create
         self.session = Fields(update=self._sender("session.update"))
         self.conversation = Fields(
@@ -182,12 +188,14 @@ class ReplayConnection:
     async def close(self) -> None:
         """Close the session, as the handler asks."""
         self._recording.add("sent", "close")
-        self.feed(None)
+        self.feed(None if self.answers_close else ConnectionClosedError(None, None))
 
     async def __aenter__(self) -> ReplayConnection:
+        await asyncio.sleep(self.open_seconds)
         return self
 
     async def __aexit__(self, *_error: object) -> None:
+        self._recording.add("connection left")
         self.is_lost = True
 
     def __aiter__(self) -> ReplayConnection:
@@ -262,6 +270,10 @@ class Talk:
         handler: The real speech handler.
         recording: What it did so far.
         send_seconds: How long each send to the service takes; None for no wait at all.
+        build_seconds: How long the service takes to say where to connect.
+        open_seconds: How long the next connect takes.
+        refusal: What the next connect raises.
+        listening_fails: Whether the body cannot be told that a person speaks.
         unplayed: What a flush of the player reports: the reply's seconds, and those not played.
         on_create: Called with each response.create sent.
         connection: The session now open, or the last one.
@@ -270,6 +282,10 @@ class Talk:
     handler: Any
     recording: Recording
     send_seconds: float | None = None
+    build_seconds: float = 0.0
+    open_seconds: float = 0.0
+    refusal: Exception | None = None
+    listening_fails: bool = False
     unplayed: tuple[float, float] | None = None
     on_create: Callable[[dict[str, Any]], None] = _say_nothing
     connection: ReplayConnection = field(init=False)
@@ -277,23 +293,31 @@ class Talk:
 
     def connect(self, **_settings: object) -> ReplayConnection:
         """Open a session, as the service's client does for the handler."""
+        if self.refusal is not None:
+            refusal, self.refusal = self.refusal, None
+            raise refusal
         self.connection = ReplayConnection(
             self.recording,
+            open_seconds=self.open_seconds,
             send_seconds=self.send_seconds,
             on_create=lambda message: self.on_create(message),
         )
         return self.connection
 
+    def begin_session(self) -> None:
+        """Start a session, and do not wait for it."""
+        self._sessions.append(asyncio.create_task(self._run_session()))
+
     async def open_session(self) -> None:
         """Start a session and wait until the handler has set it up."""
-        self._sessions.append(asyncio.create_task(self._run_session()))
+        self.begin_session()
         await self.wait(1.0)
 
     async def _run_session(self) -> None:
         try:
             await self.handler.start_up()
             self.recording.add("session over", None)
-        except ConnectionClosedError as error:
+        except Exception as error:  # noqa: BLE001 whatever ends a session is recorded
             self.recording.add("session over", type(error).__name__)
 
     async def close_session(self) -> None:
@@ -339,7 +363,7 @@ class Talk:
     async def person_said(self, item: str, text: str) -> None:
         """A person stops speaking, and their transcript arrives; an empty text is a false start."""
         await self.hear("input_audio_buffer.speech_stopped", item_id=item)
-        await self.hear("conversation.item.created", item=Fields(id=item, type="message"))
+        await self.hear("conversation.item.created", item=user_item(item))
         await self.hear(
             "conversation.item.input_audio_transcription.completed", item_id=item, transcript=text
         )
@@ -407,13 +431,39 @@ def sound(value: int) -> str:
     return {1: "AQABAA==", 2: "AgACAA==", 3: "AwADAA=="}[value]
 
 
+def now_seconds() -> float:
+    """Return the talk's clock."""
+    return time.monotonic()
+
+
+async def send_frame(talk: Talk, *samples: int, channels: int = 1) -> None:
+    """Give the handler one frame from the microphone, as the console does."""
+    await talk.handler.receive((16000, np.array([samples] * channels, dtype=np.int16).T))
+
+
+async def glance(talk: Talk, *, picture_seconds: float = 0.0, at_open: bool = False) -> None:
+    """Take a picture and add it to the talk, as the console does."""
+    session = talk.handler.connection
+    if session is None:
+        talk.recording.add("glanced", None)
+        return
+    await talk.wait(picture_seconds)
+    added = await send_glance(talk.handler, session, at_open=at_open)
+    talk.recording.add("glanced", added)
+
+
+def user_item(item: str) -> Fields:
+    """Return the item that a person's turn makes in the talk."""
+    return Fields(id=item, type="message", role="user")
+
+
 def finished_response(
     response: str,
     *,
     metadata: dict[str, str] | None = None,
     status: str = "completed",
     reason: str | None = None,
-    tokens: int = 2000,
+    tokens: int | None = 2000,
     text: str | None = None,
 ) -> Fields:
     """Return the response that a response.done carries.
@@ -423,7 +473,7 @@ def finished_response(
         metadata: Its tag, for one asked for outside the conversation or for the nudge.
         status: How it ended.
         reason: Why it ended so.
-        tokens: The input it read, in tokens.
+        tokens: The input it read, in tokens; None when the service does not say.
         text: What it wrote, for a written reply.
     """
     parts = [] if text is None else [Fields(type="output_text", text=text)]
@@ -432,7 +482,11 @@ def finished_response(
         metadata=metadata,
         status=status,
         status_details=Fields(reason=reason),
-        usage=Fields(input_tokens=tokens, output_tokens=20, input_token_details=None),
+        usage=(
+            None
+            if tokens is None
+            else Fields(input_tokens=tokens, output_tokens=20, input_token_details=None)
+        ),
         output=[Fields(id=f"said_{response}", type="message", content=parts)],
     )
 
@@ -469,11 +523,18 @@ async def _play(
 ) -> None:
     talk = _new_talk(recording, registry)
     talk.send_seconds = send_seconds
-    try:
-        await talk.open_session()
-        await script(talk)
-    finally:
-        await talk.finish()
+
+    async def build_client(*_settings: object) -> tuple[Fields, dict[str, str]]:
+        await asyncio.sleep(talk.build_seconds)
+        realtime = Fields(connect=talk.connect)
+        return Fields(realtime=realtime, base_url="wss://service.invalid"), {}
+
+    with patch.object(connection, "build_client", build_client):
+        try:
+            await talk.open_session()
+            await script(talk)
+        finally:
+            await talk.finish()
 
 
 @contextmanager
@@ -490,6 +551,7 @@ def _fixed_world(loop: TalkLoop, recording: Recording, seed: int) -> Iterator[No
             patch.object(time, "monotonic", loop.time),
             patch.object(time, "perf_counter", loop.time),
             patch.object(uuid, "uuid4", lambda: next(ids)),
+            patch.object(random.SystemRandom, "choice", lambda _, lines: random.choice(lines)),
         ):
             yield
     finally:
@@ -509,14 +571,14 @@ def _scripted_surroundings(registry: ToolRegistry) -> Iterator[None]:
     with (
         patch.object(tool_calls, "BackgroundTool", start_on_the_talks_clock),
         patch.multiple(
-            handler_module,
-            get_profile_instructions=lambda: "You are a small robot.",
-            get_thought_instructions=lambda: "Write back.",
-            get_session_voice=lambda default: default,
-            read_session_block=lambda: ("Earlier: a talk about the sea.", {}),
-            get_tool_specs=registry.specs,
+            handler_module.reader,
+            instructions=lambda: "You are a small robot.",
+            thought_instructions=lambda: "Write back.",
+            voice=lambda default: default,
         ),
-        patch.object(handler_module.core_tools, "get_tools", lambda: dict(registry.tools)),
+        patch.object(
+            connection, "read_session_block", lambda: ("Earlier: a talk about the sea.", {})
+        ),
     ):
         yield
 
@@ -524,7 +586,6 @@ def _scripted_surroundings(registry: ToolRegistry) -> Iterator[None]:
 def _new_talk(recording: Recording, registry: ToolRegistry) -> Talk:
     """Build the real handler, with everything outside it recorded or scripted."""
     movement = MagicMock()
-    movement.set_listening = lambda on: recording.add("listening pose", on)
     ports = SpeechPorts(
         camera=Fields(cancel_grabs=lambda why: recording.add("grabs cancelled", why)),
         tools=lambda: registry,
@@ -532,15 +593,27 @@ def _new_talk(recording: Recording, registry: ToolRegistry) -> Talk:
     handler = handler_module.HuggingFaceRealtimeHandler(
         ToolDependencies(reachy_mini=MagicMock(), movement_manager=movement), ports
     )
-    handler._writer.clock = time.monotonic  # its default was bound before the clock was fixed
     talk = Talk(handler, recording)
 
-    async def build_client() -> Fields:
-        return Fields(realtime=Fields(connect=talk.connect), base_url="wss://service.invalid")
+    def set_listening(on: bool) -> None:
+        recording.add("listening pose", on)
+        if talk.listening_fails:
+            raise RuntimeError("no body")
 
-    handler._build_realtime_client = build_client
+    movement.set_listening = set_listening
+
+    # Its default was bound before the clock was fixed.
+    handler._service.talk.writer.clock = time.monotonic
     _record_the_output(talk)
     return talk
+
+
+# These functions, `_play` and `_scripted_surroundings` are all that know the handler's own names.
+
+
+async def send_glance(handler: Any, session: object, *, at_open: bool) -> bool:
+    """Add a glance's picture if its session is still open; return whether it was added."""
+    return await handler.add_glance(PICTURE, asked_on=session, luma=120.0, is_at_open=at_open)
 
 
 def _record_the_output(talk: Talk) -> None:
@@ -570,5 +643,14 @@ def _record_the_output(talk: Talk) -> None:
     handler.set_transcript_observer(lambda *a, **k: recording.add("transcript", *a, k))
     handler.set_session_observer(lambda *a, **k: recording.add("session", *a, k))
     handler.set_tool_call_observer(report)
-    handler.on_sight = lambda *a: recording.add("sight", *a)
-    handler.on_thought_reply = lambda *a: recording.add("thought reply", *a)
+    _observe_the_companions(
+        handler,
+        sight=lambda *a: recording.add("sight", *a),
+        thought_reply=lambda *a: recording.add("thought reply", *a),
+    )
+
+
+def _observe_the_companions(handler: Any, **observers: Callable[..., None]) -> None:
+    """Attach who hears of a picture added to the talk, and of a thought's reply."""
+    handler.observers.sight = observers["sight"]
+    handler.observers.thought_reply = observers["thought_reply"]

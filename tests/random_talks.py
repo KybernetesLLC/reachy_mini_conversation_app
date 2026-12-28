@@ -16,6 +16,7 @@ from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
+from reachy_companion.base.told_part import Part
 from websockets.exceptions import ConnectionClosedError
 
 from reply_replay import (
@@ -24,9 +25,13 @@ from reply_replay import (
     ServiceEvent,
     Talk,
     finished_response,
+    glance,
+    now_seconds,
     play,
     scripted_tools,
+    send_frame,
     sound,
+    user_item,
 )
 
 STEPS = (15, 60)
@@ -106,6 +111,8 @@ class _Improviser:
         self.text = ""
         self.calls = 0
         self.thoughts = 0
+        self.block_version = 0
+        self.pictures: set[asyncio.Task[None]] = set()
         self.answers: set[asyncio.Task[None]] = set()
         self.answer_share = chance.choice((0.0, 0.5, 0.9, 1.0))
         self.settle_share = chance.choice((0.2, 0.7, 1.0))
@@ -131,13 +138,20 @@ class _Improviser:
             self._late_event: 3,
             self._sends_fail: 1,
             self._session_change: 1,
+            self._close_while_connecting: 1,
+            self._event_fails: 1,
+            self._microphone: 3,
+            self._glance: 3,
+            self._reply_heard: 3,
+            self._block_comes: 2,
+            self._many_turns: 1,
         }
         for _ in range(self.chance.randint(*STEPS)):
             step = self.chance.choices(list(steps), list(steps.values()))[0]
             await step()
         await talk.wait(self.chance.choice((0.0, 2.0, 70.0)))
-        for answer in self.answers:
-            answer.cancel()
+        for task in (*self.answers, *self.pictures):
+            task.cancel()
 
     # --- the service --------------------------------------------------------------------------
 
@@ -230,7 +244,7 @@ class _Improviser:
             metadata=metadata,
             status=status,
             reason=reason,
-            tokens=self.chance.choice((2000, 2100, 900)),
+            tokens=self.chance.choice((2000, 2100, 900, 4000, None)),
             text=self.chance.choice(WORDS),
         )
         await self._hear("response.done", response=finished)
@@ -290,8 +304,10 @@ class _Improviser:
             await self.talk.handler.end_user_turn()
             return
         await self._hear("input_audio_buffer.speech_stopped", item_id=item)
-        await self._hear("conversation.item.created", item=Fields(id=item, type="message"))
+        await self._hear("conversation.item.created", item=user_item(item))
         words = "conversation.item.input_audio_transcription"
+        if self.chance.random() < 0.3:
+            await self._hear(f"{words}.delta", item_id=item, delta="Some")
         if ending == "failed":
             await self._hear(f"{words}.failed", item_id=item)
             return
@@ -302,12 +318,67 @@ class _Improviser:
         await self._person_starts()
         await self._person_ends()
 
+    async def _many_turns(self) -> None:
+        """Enough turns, some with no words yet, to fill the talk."""
+        for _ in range(12):
+            self.items += 1
+            item = f"u{self.items}"
+            await self._hear("conversation.item.created", item=user_item(item))
+            if self.chance.random() < 0.7:
+                await self._hear(
+                    "conversation.item.input_audio_transcription.completed",
+                    item_id=item,
+                    transcript="Go on.",
+                )
+
+    async def _block_comes(self) -> None:
+        """The companion sends his block again, cut at one of the last items."""
+        self.block_version += 1
+        through = f"u{max(1, self.items - self.chance.randint(0, 3))}"
+        block = Part(
+            name="block",
+            version=self.block_version,
+            session=self.talk.handler.memory_read_at,
+            value={"text": f"Block {self.block_version}.", "through": through, "top": 1},
+            expires_at=None,
+        )
+        self.talk.handler.parts_changed(Fields(held={"block": block}))
+
     # --- the console --------------------------------------------------------------------------
+
+    async def _microphone(self) -> None:
+        await send_frame(self.talk, self.chance.randint(1, 9), channels=self.chance.choice((1, 2)))
+
+    async def _glance(self) -> None:
+        """A picture is taken beside whatever else goes on."""
+        taking = glance(
+            self.talk,
+            picture_seconds=self.chance.choice((0.0, 0.3, 1.0)),
+            at_open=self.chance.random() < 0.3,
+        )
+        task = asyncio.create_task(self._survive(taking))
+        self.pictures.add(task)
+        task.add_done_callback(self.pictures.discard)
+        await asyncio.sleep(0)
+
+    async def _survive(self, taking: Awaitable[None]) -> None:
+        try:
+            await taking
+        except (RuntimeError, ConnectionClosedError) as error:
+            self.talk.recording.add("glance failed", type(error).__name__)
+
+    async def _reply_heard(self) -> None:
+        pushed_at = now_seconds() - self.chance.choice((0.0, 0.002, 1.0, 31.0))
+        heard_at = pushed_at + self.chance.choice((0.1, 1.0, 31.0))
+        self.talk.handler.mark_reply_heard(pushed_at, heard_at)
 
     async def _console_call(self) -> None:
         handler = self.talk.handler
         call = self.chance.choice(
-            ("say", "say", "interrupt", "interrupt", "ask", "type", "note", "note now", "thought")
+            (
+                *("say", "say", "interrupt", "interrupt", "ask", "type", "note", "note now"),
+                *("thought", "thought again", "instructions"),
+            )
         )
         # With no session open the handler refuses the call; on a failing one the send raises.
         with suppress(RuntimeError, ConnectionClosedError):
@@ -319,8 +390,10 @@ class _Improviser:
                 self.talk.recording.add("asked", await handler.request_reply())
             elif call == "type":
                 await handler.type_text("Typed words.")
-            elif call == "thought":
-                self.thoughts += 1
+            elif call == "instructions":
+                handler.want_instructions("a session opened on a live connection")
+            elif call.startswith("thought"):
+                self.thoughts += call == "thought"
                 await handler.answer_thought(f"t{self.thoughts}", "Sam", "Hello.", [], [])
             else:
                 handler.add_note("Sam has come in.", now=call == "note now")
@@ -336,8 +409,9 @@ class _Improviser:
 
     async def _session_change(self) -> None:
         """The session ends, one way or another, and mostly a new one opens."""
-        ending = self.chance.choice(("lost", "over", "closed"))
+        ending = self.chance.choice(("lost", "over", "closed", "closed"))
         if ending == "closed":
+            self.talk.connection.answers_close = self.chance.random() < 0.5
             await self.talk.close_session()
         elif ending == "over":
             self.talk.connection.feed(None)
@@ -345,6 +419,33 @@ class _Improviser:
             await self.talk.lose_session()
         await self.talk.wait(self.chance.choice((0.01, 2.0)))
         self.replies.clear()
+        self.block_version = 0
+        await self.talk.open_session()
+
+    async def _event_fails(self) -> None:
+        """The handling of an event raises, and he connects again."""
+        self.talk.listening_fails = True
+        await self._person_starts()
+        await self.talk.settle()
+        self.talk.listening_fails = False
+        await self.talk.wait(self.chance.choice((0.01, 2.0)))
+        self.replies.clear()
+        self.block_version = 0
+        await self.talk.open_session()
+
+    async def _close_while_connecting(self) -> None:
+        """The session closes at any moment of the next one's connect, and then one opens."""
+        await self.talk.close_session()
+        self.talk.build_seconds, self.talk.open_seconds = 0.2, 0.2
+        self.talk.begin_session()
+        await self.talk.wait(self.chance.choice((0.1, 0.3, 0.41, 0.6)))
+        await self._console_call()
+        await self.talk.close_session()
+        await self.talk.wait(1.0)
+        await self.talk.close_session()
+        self.talk.build_seconds = self.talk.open_seconds = 0.0
+        self.replies.clear()
+        self.block_version = 0
         await self.talk.open_session()
 
 
