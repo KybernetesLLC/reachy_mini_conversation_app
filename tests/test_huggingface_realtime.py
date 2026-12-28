@@ -103,10 +103,10 @@ def test_a_result_from_a_closed_session_is_reported_as_cancelled() -> None:
 def test_the_writer_has_the_parts_the_console_holds() -> None:
     """At a session's start they are read; after that each change is passed on."""
     handler = _plain_handler()
-    assert handler._held_parts() == {}
+    assert handler._service._held_parts() == {}
     part = object()
     handler.parts_source = lambda: SimpleNamespace(held={"s": part})
-    assert handler._held_parts() == {"s": part}
+    assert handler._service._held_parts() == {"s": part}
     handler._service.talk.writer.parts_changed = changed = MagicMock()
     handler.parts_changed(SimpleNamespace(held={"s": part}))
     changed.assert_called_once_with({"s": part})
