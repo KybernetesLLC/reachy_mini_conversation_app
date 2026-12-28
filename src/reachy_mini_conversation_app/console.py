@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import inspect
 import logging
 import math
 import os
@@ -17,16 +16,17 @@ import gi
 import numpy as np
 from reachy_companion.body.movement.dances import start_dance
 from reachy_companion.base.loops import is_set_within
-from reachy_companion.speech.microphone import Microphone, MicrophoneLinks
+from reachy_companion.speech import sound_files
+from reachy_companion.speech.capture_watch import SEND_STALL_S
 from reachy_companion.speech.pre_roll import BUFFER_SECONDS
-from reachy_companion.speech.speaker import Speaker, SpeakerLinks
-from reachy_companion.speech.talk_gate import TalkGate, TalkGateLinks, TalkOpening
+from reachy_companion.speech.speech import Speech, SpeechLinks
+from reachy_companion.speech.talk_gate import TalkOpening
 from reachy_mini import ReachyMini
 from reachy_mini.apps.jsonrpc_server import JsonRpcServer
 from reachy_mini.io.jsonrpc import JsonRpcError
 from reachy_mini.utils import create_head_pose
 
-from reachy_mini_conversation_app import companion, playback_health, startup
+from reachy_mini_conversation_app import companion, startup
 from reachy_mini_conversation_app import parts as parts_record
 from reachy_mini_conversation_app.audio.startup_config import apply_audio_startup_config
 from reachy_mini_conversation_app.config import (
@@ -131,7 +131,6 @@ class LocalStream:
         - ``instance_path``: directory where per-instance ``.env`` should be stored.
         """
         self._robot = robot
-        self._stop_event = asyncio.Event()
         # conversation.audio_health: each frame's time and level, over the last few seconds.
         self._recent_frames: deque[tuple[float, float]] = deque()
         self._user_level: float | None = None  # the last frame's, for the level meter
@@ -139,49 +138,27 @@ class LocalStream:
         self._send_stall_told = False
         self._now: Callable[[], float] = time.monotonic
         self._background: set[asyncio.Future[Any]] = set()
-        self._speaker = Speaker(
-            robot,
+        self._speech = Speech(
             handler,
-            SpeakerLinks(
-                is_capture_on=lambda: self._microphone.is_capture_on,
-                is_talk_open=lambda: self._gate.is_wanted or self._gate.is_connected(),
+            robot,
+            SpeechLinks(
+                has_backend=lambda: has_hf_realtime_target(),
+                apply_audio_settings=lambda: apply_audio_startup_config(robot, logger=logger),
+                start_glance=self._start_glance_at_open,
+                watch_sends=self.send_watch_loop,
+                on_stall_over=self._tell_stall_over,
+                on_heard=self._note_frame,
+                on_heard_done=lambda frame: self._emit_level("user", frame, self._user_level),
                 on_played=lambda voice: self._emit_level("assistant", voice),
             ),
-            stopping=self._stop_event,
-        )
-        self._microphone = Microphone(
-            robot,
-            handler,
-            MicrophoneLinks(
-                is_connected=lambda: self._gate.is_connected(),
-                run_on_loop=self._run_on_handler_loop_soon,
-                on_capture_on=self._speaker.note_new_stream,
-                on_capture_off=self._end_user_turn_soon,
-                on_frame=self._note_frame,
-                on_frame_done=lambda frame: self._emit_level("user", frame, self._user_level),
-                on_stall_over=self._tell_stall_over,
-            ),
-            stopping=self._stop_event,
-            is_capture_on=startup.capture_on_start(),
-        )
-        self._gate = TalkGate(
-            handler,
-            self._microphone,
-            TalkGateLinks(
-                has_backend=lambda: has_hf_realtime_target(),
-                on_open=self._speaker.refresh_if_idle,
-                start_glance=self._start_glance_at_open,
-            ),
-            stopping=self._stop_event,
             # The companion (R-36): an app the supervisor starts on its own starts
             # parked, so it opens no session and says nothing until asked.
-            is_wanted=startup.session_on_start(),
+            is_talk_wanted=startup.session_on_start(),
+            is_capture_on=startup.capture_on_start(),
         )
-        self._tasks: list[asyncio.Task[None]] = []
         self._settings_app: FastAPI | None = settings_app
         self._instance_path: str | None = instance_path
         self._settings_initialized = False
-        self._asyncio_loop = None
         # JSON-RPC control surface (mounted at /rpc in _init_settings_ui_if_needed).
         # Notifications (conversation.turn/phase/transcript/activity) are pushed
         # here from activity + transcripts. Survives handler rebuilds (mounted once).
@@ -196,12 +173,7 @@ class LocalStream:
         self._thought_replies: dict[str, dict[str, Any]] = {}
         # Per-role throttle timestamps for conversation.level (orb audio meter).
         self._last_level_emit: dict[str, float] = {}
-        self._install_handler(handler)
-
-    def _install_handler(self, handler: ConversationHandler) -> None:
-        """Set the active handler and wire LocalStream-owned helpers into it."""
         self.handler = handler
-        self.handler.clear_queue = self._speaker.clear
         self._attach_observers_to_handler()
 
     def _attach_observers_to_handler(self) -> None:
@@ -464,7 +436,7 @@ class LocalStream:
         under it, which ended the app with "malloc(): unsorted double linked
         list corrupted" after a glance five times on 2026-10-07.
         """
-        loop = self._asyncio_loop
+        loop = self._speech.loop
         try:
             current = asyncio.get_running_loop()
         except RuntimeError:
@@ -490,7 +462,7 @@ class LocalStream:
         glance at a session's open, judged against the first reply (the cold-open
         brief, 2026-10-17).
         """
-        if not self._gate.is_connected():
+        if not self._speech.state.is_connected:
             return {"glanced": False, "reason": "no session"}
         deps = getattr(self.handler, "deps", None)
         if deps is not None and not getattr(deps, "camera_enabled", True):
@@ -531,25 +503,6 @@ class LocalStream:
             return {"glanced": False, "reason": "the session changed"}
         return {"glanced": True}
 
-    def _backend_connection_status(self) -> dict[str, object]:
-        """Return whether the backend is connected and whether a session is wanted."""
-        return {
-            "backend_connected": self._gate.is_connected(),
-            "session_wanted": self._gate.is_wanted,
-        }
-
-    def _start_media_if_wanted(self) -> None:
-        """Start the pipelines, unless the app was started deaf.
-
-        The companion (R-36): then conversation.capture starts them when the
-        supervisor asks.
-        """
-        if not self._microphone.is_capture_on:
-            logger.info("Starting with capture off; conversation.capture turns it on")
-            return
-        self._robot.media.start_recording()
-        self._robot.media.start_playing()
-
     def _init_settings_ui_if_needed(self) -> None:
         """Mount the /rpc control surface on the settings app, once."""
         if self._settings_initialized:
@@ -567,7 +520,12 @@ class LocalStream:
         # SDK isn't marked py.typed, so mypy sees rpc.method as untyped; safe here.
         @rpc.method("conversation.status")  # type: ignore[untyped-decorator]
         def _rpc_status(_params: dict[str, object]) -> dict[str, object]:
-            return {"capture": self._microphone.is_capture_on, **self._backend_connection_status()}
+            state = self._speech.state
+            return {
+                "capture": state.is_capture_on,
+                "backend_connected": state.is_connected,
+                "session_wanted": state.is_talk_wanted,
+            }
 
         @rpc.method("conversation.say")  # type: ignore[untyped-decorator]
         async def _rpc_say(params: dict[str, object]) -> dict[str, object]:
@@ -577,11 +535,7 @@ class LocalStream:
             if not self.handler.is_connected():
                 raise JsonRpcError("no active session", reason="not_running")
 
-            async def _say() -> None:
-                self._speaker.clear()  # barge in if mid-utterance
-                await self.handler.say(text)
-
-            await self._on_handler_loop(_say())
+            await self._on_handler_loop(self._speech.say(text))
             return {"ok": True}
 
         @rpc.method("conversation.breathing")  # type: ignore[untyped-decorator]
@@ -620,11 +574,7 @@ class LocalStream:
             if not self.handler.is_connected():
                 raise JsonRpcError("no active session", reason="not_running")
 
-            async def _type() -> None:
-                self._speaker.clear()  # as speaking over him would
-                await self.handler.type_text(text)
-
-            await self._on_handler_loop(_type())
+            await self._on_handler_loop(self._speech.type_text(text))
             return {"ok": True}
 
         @rpc.method("conversation.interrupt")  # type: ignore[untyped-decorator]
@@ -632,13 +582,7 @@ class LocalStream:
             if not self.handler.is_connected():
                 raise JsonRpcError("no active session", reason="not_running")
 
-            async def _interrupt() -> None:
-                # No await between the flush and the cancel's mark: no delta of the
-                # live reply can reach the player in between.
-                self._speaker.clear()
-                await self.handler.cancel_response()
-
-            await self._on_handler_loop(_interrupt())
+            await self._on_handler_loop(self._speech.interrupt())
             self._last_turn_state = "listening"
             rpc.broadcast_threadsafe(
                 "conversation.turn", {"state": "listening", "reason": "interrupted"}
@@ -648,14 +592,15 @@ class LocalStream:
         @rpc.method("conversation.mic")  # type: ignore[untyped-decorator]
         async def _rpc_mic(params: dict[str, object]) -> dict[str, object]:
             if "muted" in params:
-                is_newly_muted = self._microphone.set_muted(muted=bool(params["muted"]))
-                is_muted = self._microphone.is_muted
+                is_muted = bool(params["muted"])
+                microphone = self._speech.microphone
+                is_newly_muted = microphone.set_muted(muted=is_muted)
                 if is_muted:
-                    await self._call_on_handler_loop(self._microphone.pre_roll.clear)
+                    await self._call_on_handler_loop(microphone.pre_roll.clear)
                 logger.info("Microphone %s via /rpc", "muted" if is_muted else "unmuted")
                 if is_newly_muted:
-                    await self._end_user_turn()
-            return {"muted": self._microphone.is_muted}
+                    await self._on_handler_loop(self._speech.end_user_turn())
+            return {"muted": self._speech.state.is_muted}
 
         @rpc.method("conversation.audio_health")  # type: ignore[untyped-decorator]
         def _rpc_audio_health(_params: dict[str, object]) -> dict[str, object]:
@@ -776,19 +721,17 @@ class LocalStream:
                         anchor_seconds_ago=_anchor_ago(params.get("preroll_anchor_ago")),
                         glances=params.get("glance") is True,
                     )
-                    await self._call_on_handler_loop(lambda: self._gate.open(opening))
+                    await self._call_on_handler_loop(lambda: self._speech.talk_gate.open(opening))
                 else:
-                    await self._on_handler_loop(self._gate.close())
-            return {
-                "wanted": self._gate.is_wanted,
-                "connected": self._gate.is_connected(),
-            }
+                    await self._on_handler_loop(self._speech.talk_gate.close())
+            state = self._speech.state
+            return {"wanted": state.is_talk_wanted, "connected": state.is_connected}
 
         @rpc.method("conversation.capture")  # type: ignore[untyped-decorator]
         def _rpc_capture(params: dict[str, object]) -> dict[str, object]:
             if "on" in params:
-                self._microphone.set_capture(on=bool(params["on"]))
-            return {"on": self._microphone.is_capture_on}
+                self._speech.microphone.set_capture(on=bool(params["on"]))
+            return {"on": self._speech.state.is_capture_on}
 
         @rpc.method("conversation.pose")  # type: ignore[untyped-decorator]
         def _rpc_pose(params: dict[str, object]) -> dict[str, object]:
@@ -882,7 +825,7 @@ class LocalStream:
             """
             media = self._robot.media
             if params.get("stop"):  # off the loop: the stop waits for the playbin's NULL
-                await asyncio.to_thread(playback_health.stop_sound)
+                await asyncio.to_thread(sound_files.stop_sound)
                 return {"playing": False}
             path = params.get("file")
             if not isinstance(path, str) or not os.path.isfile(path):
@@ -1030,13 +973,11 @@ class LocalStream:
             logger.warning("No glance at open: %s", result.get("reason"))
 
     def launch(self) -> None:
-        """Start the recorder/player and run the async processing loops.
+        """Run the conversation on the calling thread until close()."""
+        self._speech.launch(self._prepare)
 
-        Without a Hugging Face target in the environment (the instance .env included) it logs
-        the missing setting and returns.
-        """
-        self._stop_event.clear()
-
+    def _prepare(self) -> bool:
+        """Read the instance .env and mount /rpc; return whether there is a backend target."""
         # Try to load an existing instance .env first (covers subsequent runs)
         if self._instance_path:
             try:
@@ -1057,97 +998,13 @@ class LocalStream:
                 "%s not found. Set it in the app .env before starting the Hugging Face backend.",
                 HF_REALTIME_WS_URL_ENV,
             )
-            return
-
-        # Start media after key is set/available
-        self._start_media_if_wanted()
-
-        async def runner() -> None:
-            # Capture loop for cross-thread personality actions
-            loop = asyncio.get_running_loop()
-            self._asyncio_loop = loop  # type: ignore[assignment]
-            # Connect the backend first so it overlaps the warmup and audio config below.
-            handler_task = asyncio.create_task(self._gate.run(), name="realtime-handler")
-            self._tasks = [handler_task]
-            await asyncio.gather(
-                asyncio.sleep(1),  # give the pipelines time to start
-                asyncio.to_thread(apply_audio_startup_config, self._robot, logger=logger),
-            )
-            self._tasks += [
-                asyncio.create_task(self._microphone.listen(), name="stream-record-loop"),
-                asyncio.create_task(self._speaker.play(), name="stream-play-loop"),
-                asyncio.create_task(self._speaker.watch_playback(), name="playback-watchdog"),
-                asyncio.create_task(self._speaker.judge_replies(), name="playback-guard"),
-                asyncio.create_task(self.send_watch_loop(), name="send-watch"),
-            ]
-            try:
-                await asyncio.gather(*self._tasks)
-            except asyncio.CancelledError:
-                logger.info("Tasks cancelled during shutdown")
-            finally:
-                # Ensure handler connection is closed
-                await self.handler.shutdown()
-
-        asyncio.run(runner())
+            return False
+        return True
 
     def close(self) -> None:
-        """Stop the stream and underlying media pipelines.
-
-        This method:
-        - Stops audio recording and playback first
-        - Sets the stop event to signal async loops to terminate
-        - Cancels all pending async tasks (openai-handler, record-loop, play-loop)
-        """
+        """Stop the conversation, from any thread."""
         logger.info("Stopping LocalStream...")
-        self._speaker.stop_monitor()
-
-        # Stop media pipelines FIRST before cancelling async tasks
-        # This ensures clean shutdown before PortAudio cleanup
-        try:
-            self._robot.media.stop_recording()
-        except Exception as e:
-            logger.debug(f"Error stopping recording (may already be stopped): {e}")
-
-        try:
-            self._robot.media.stop_playing()
-        except Exception as e:
-            logger.debug(f"Error stopping playback (may already be stopped): {e}")
-
-        # close() runs on watcher threads, loop-owned state must change on the loop.
-        loop = self._asyncio_loop
-        if loop is None or not loop.is_running():
-            self._stop_event.set()
-            return
-        loop.call_soon_threadsafe(self._stop_event.set)
-        for task in self._tasks:
-            if not task.done():
-                loop.call_soon_threadsafe(task.cancel)
-
-    async def _end_user_turn(self) -> None:
-        """End a half-heard user turn when the microphone is muted or stopped (audit A4)."""
-        end = getattr(self.handler, "end_user_turn", None)
-        if end is None:
-            return
-        result = end()
-        if inspect.isawaitable(result):
-            try:
-                await self._on_handler_loop(result)
-            except Exception:
-                logger.debug("could not end the user turn", exc_info=True)
-
-    def _end_user_turn_soon(self) -> None:
-        """_end_user_turn from a synchronous route, on the handler's loop."""
-        loop = self._asyncio_loop
-        if loop is not None and loop.is_running():
-            asyncio.run_coroutine_threadsafe(self._end_user_turn(), loop)
-
-    def _run_on_handler_loop_soon(self, call: Callable[[], None]) -> None:
-        """Run ``call`` on the handler's loop soon, from any thread; here when it is not running."""
-        loop = self._asyncio_loop
-        if loop is not None and loop.is_running():
-            loop.call_soon_threadsafe(call)
-        else:
-            call()
+        self._speech.stop()
 
     def _note_frame(self, frame: Any) -> None:
         """Count a microphone frame and its level, for conversation.audio_health.
@@ -1198,16 +1055,13 @@ class LocalStream:
                         current = element.get_property("current-device")
             except Exception:
                 logger.debug("audio_health: could not read the capture element", exc_info=True)
+        state = self._speech.state
         return {
-            "capture": self._microphone.is_capture_on,
-            "muted": self._microphone.is_muted,
+            "capture": state.is_capture_on,
+            "muted": state.is_muted,
             "requested_source": requested,
             "current_source": current,
-            "last_frame_age_s": (
-                None
-                if self._microphone.last_frame_at is None
-                else now - self._microphone.last_frame_at
-            ),
+            "last_frame_age_s": None if state.last_frame_at is None else now - state.last_frame_at,
             "frames_5s": len(recent),
             "rms_5s": float(np.mean(recent)) if recent else 0.0,
         }
@@ -1223,18 +1077,18 @@ class LocalStream:
             if self._rpc is not None:
                 self._rpc.broadcast_threadsafe("conversation.backend_send", {"stalled": False})
 
-    async def send_watch_loop(self, interval_s: float = 1.0) -> None:
+    async def send_watch_loop(self, stopping: asyncio.Event, interval_s: float = 1.0) -> None:
         """Each second, tell the companion while a frame's backend send has not returned.
 
         The record loop waits behind it, so no frames are read: without this the companion
         takes the silence for a deaf microphone (2026-11-05).
         """
-        while not await is_set_within(interval_s, self._stop_event):
-            since = self._microphone.sending_since
+        while not await is_set_within(interval_s, stopping):
+            since = self._speech.state.sending_since
             if since is None:
                 continue
             waited = self._now() - since
-            if waited <= playback_health.SEND_STALL_S:
+            if waited <= SEND_STALL_S:
                 continue
             if not self._send_stall_told:
                 self._send_stall_told = True

@@ -58,9 +58,9 @@ def test_mic_reports_and_toggles_mute_state_over_rpc() -> None:
 
     assert _rpc_call(app, "conversation.mic")["result"] == {"muted": False}
     assert _rpc_call(app, "conversation.mic", {"muted": True})["result"] == {"muted": True}
-    assert stream._microphone.is_muted is True
+    assert stream._speech.microphone.is_muted is True
     assert _rpc_call(app, "conversation.mic", {"muted": False})["result"] == {"muted": False}
-    assert stream._microphone.is_muted is False
+    assert stream._speech.microphone.is_muted is False
 
 
 def test_conversation_session_opens_closes_and_reads_back() -> None:
@@ -74,7 +74,7 @@ def test_conversation_session_opens_closes_and_reads_back() -> None:
     stream._init_settings_ui_if_needed()
     # No startup loop is running here; mark the gate parked directly (see the
     # identical comment in test_closing_and_opening_the_session_keeps_the_handler).
-    stream._gate._parked.set()
+    stream._speech.talk_gate._parked.set()
 
     assert _rpc_call(app, "conversation.session")["result"] == {
         "wanted": True,
@@ -84,13 +84,13 @@ def test_conversation_session_opens_closes_and_reads_back() -> None:
         "wanted": False,
         "connected": False,
     }
-    assert stream._gate._wanted.is_set() is False
+    assert stream._speech.talk_gate._wanted.is_set() is False
 
     assert _rpc_call(app, "conversation.session", {"open": True})["result"] == {
         "wanted": True,
         "connected": False,
     }
-    assert stream._gate._wanted.is_set() is True
+    assert stream._speech.talk_gate._wanted.is_set() is True
 
 
 def test_status_over_rpc_carries_session_wanted() -> None:
@@ -106,7 +106,7 @@ def test_status_over_rpc_carries_session_wanted() -> None:
     stream._init_settings_ui_if_needed()
     # No startup loop is running here; mark the gate parked directly (see the
     # identical comment in test_closing_and_opening_the_session_keeps_the_handler).
-    stream._gate._parked.set()
+    stream._speech.talk_gate._parked.set()
 
     assert _rpc_call(app, "conversation.status")["result"]["session_wanted"] is True
     _rpc_call(app, "conversation.session", {"open": False})
@@ -145,7 +145,7 @@ def test_capture_verb_without_a_parameter_only_reports() -> None:
     robot = _audio_robot(start_recording=MagicMock())
     stream = LocalStream(MagicMock(), robot, settings_app=app)
     stream._init_settings_ui_if_needed()
-    stream._microphone.is_capture_on = False
+    stream._speech.microphone.is_capture_on = False
 
     assert _rpc_call(app, "conversation.capture", {})["result"] == {"on": False}
     assert not robot.media.start_recording.called
@@ -411,15 +411,13 @@ def test_backend_startup_failure_does_not_stop_localstream(
     )
     robot = SimpleNamespace(media=media)
     stream = LocalStream(handler, robot, settings_app=app, instance_path=str(tmp_path))
-    stream._backend_retry_delay = 0
-    stream._microphone.listen = AsyncMock(return_value=None)  # type: ignore[method-assign]
-    stream.play_loop = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    stream._speech.microphone.listen = AsyncMock(return_value=None)  # type: ignore[method-assign]
     monkeypatch.setattr(
         "reachy_mini_conversation_app.console.apply_audio_startup_config", MagicMock()
     )
 
     async def fail_and_stop() -> None:
-        stream._stop_event.set()
+        stream._speech._stopping.set()
         raise RuntimeError("local server unavailable")
 
     handler.start_up = AsyncMock(side_effect=fail_and_stop)
@@ -432,46 +430,6 @@ def test_backend_startup_failure_does_not_stop_localstream(
     handler.start_up.assert_awaited_once()
     data = _rpc_call(app, "conversation.status")["result"]
     assert data["backend_connected"] is False
-
-
-def test_media_warmup_overlaps_audio_startup_config(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Audio configuration should run while the media pipelines warm up."""
-    monkeypatch.setattr("reachy_mini_conversation_app.console.has_hf_realtime_target", lambda: True)
-
-    handler = MagicMock()
-    handler.shutdown = AsyncMock()
-    media = SimpleNamespace(
-        audio=None,
-        backend=None,
-        start_recording=MagicMock(),
-        start_playing=MagicMock(),
-    )
-    stream = LocalStream(handler, SimpleNamespace(media=media))
-    stream._microphone.listen = AsyncMock(return_value=None)  # type: ignore[method-assign]
-    stream.play_loop = AsyncMock(return_value=None)  # type: ignore[method-assign]
-
-    startup_barrier = threading.Barrier(2)
-
-    async def wait_for_audio_config(_delay: float) -> None:
-        await asyncio.to_thread(startup_barrier.wait, 5.0)
-
-    def apply_audio_config(*_args: Any, **_kwargs: Any) -> bool:
-        startup_barrier.wait(5.0)
-        return True
-
-    async def start_and_stop() -> None:
-        stream._stop_event.set()
-
-    handler.start_up = AsyncMock(side_effect=start_and_stop)
-    monkeypatch.setattr("reachy_mini_conversation_app.console.asyncio.sleep", wait_for_audio_config)
-    monkeypatch.setattr(
-        "reachy_mini_conversation_app.console.apply_audio_startup_config", apply_audio_config
-    )
-
-    try:
-        stream.launch()
-    finally:
-        asyncio.set_event_loop(asyncio.new_event_loop())
 
 
 def test_local_stream_launch_returns_without_starting_media_when_the_hf_target_is_missing(
@@ -548,26 +506,13 @@ async def _stop_fake_session_loop(
     stream: LocalStream, handler: _FakeSessionHandler, loop_task: Any
 ) -> None:
     """Tear down a startup loop driven by a _FakeSessionHandler."""
-    stream._stop_event.set()
+    stream._speech._stopping.set()
     handler.stopped.set()
     loop_task.cancel()
     try:
         await loop_task
     except asyncio.CancelledError:
         pass
-
-
-def test_close_without_running_loop_stops_media() -> None:
-    """Closing without a running loop stops the media pipelines and sets the stop event."""
-    robot = _audio_robot(stop_recording=MagicMock(), stop_playing=MagicMock())
-    stream = LocalStream(MagicMock(), robot)
-    stream._asyncio_loop = None
-
-    stream.close()
-
-    robot.media.stop_recording.assert_called_once()
-    robot.media.stop_playing.assert_called_once()
-    assert stream._stop_event.is_set()
 
 
 def _rpc_robot() -> SimpleNamespace:
@@ -593,7 +538,7 @@ def test_rpc_status_and_mic_over_websocket() -> None:
         )
         resp = ws.receive_json()
         assert resp["result"] == {"muted": True}
-    assert stream._microphone.is_muted is True
+    assert stream._speech.microphone.is_muted is True
 
 
 def test_rpc_interrupt_broadcasts_turn_listening() -> None:
@@ -714,11 +659,11 @@ def test_a_parked_start_has_no_session_wanted(monkeypatch: pytest.MonkeyPatch) -
     app = FastAPI()
     stream = LocalStream(MagicMock(), _audio_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
-    assert not stream._gate._wanted.is_set()
+    assert not stream._speech.talk_gate._wanted.is_set()
     assert _rpc_call(app, "conversation.session")["result"]["wanted"] is False
 
 
-def test_a_deaf_start_starts_no_pipeline_until_capture_is_asked_for(
+def test_a_deaf_start_captures_only_once_capture_is_asked_for(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     """R-36: an app started while the robot is asleep must not capture."""
@@ -728,20 +673,9 @@ def test_a_deaf_start_starts_no_pipeline_until_capture_is_asked_for(
     stream = LocalStream(MagicMock(), robot, settings_app=app)
     stream._init_settings_ui_if_needed()
 
-    stream._start_media_if_wanted()
-
     assert not robot.media.start_recording.called and not robot.media.start_playing.called
     assert _rpc_call(app, "conversation.capture", {})["result"] == {"on": False}
     assert _rpc_call(app, "conversation.capture", {"on": True})["result"] == {"on": True}
-    assert robot.media.start_recording.called and robot.media.start_playing.called
-
-
-def test_an_ordinary_start_starts_both_pipelines(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Unset, the app starts both pipelines, as upstream does."""
-    monkeypatch.delenv("REACHY_MINI_CAPTURE_ON_START", raising=False)
-    robot = _audio_robot(start_recording=MagicMock(), start_playing=MagicMock())
-    stream = LocalStream(MagicMock(), robot)
-    stream._start_media_if_wanted()
     assert robot.media.start_recording.called and robot.media.start_playing.called
 
 
@@ -901,7 +835,7 @@ def test_the_session_verb_says_what_the_open_asks_for(
 ) -> None:
     stream, _manager, app = _pose_stream()
     openings: list[TalkOpening] = []
-    stream._gate.open = openings.append
+    stream._speech.talk_gate.open = openings.append
     assert "error" not in _rpc_call(app, "conversation.session", {"open": True, **asked})
     assert openings == [opening]
 
@@ -974,12 +908,12 @@ async def test_the_preroll_goes_in_before_the_glance_at_open(
     handler.deps = SimpleNamespace(camera_enabled=True)
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
     stream = LocalStream(handler, robot)
-    stream._gate._wanted.clear()
-    stream._microphone.pre_roll.append((16000, np.zeros(1600, dtype=np.int16)))
+    stream._speech.talk_gate._wanted.clear()
+    stream._speech.microphone.pre_roll.append((16000, np.zeros(1600, dtype=np.int16)))
 
-    loop_task = asyncio.create_task(stream._gate.run())
+    loop_task = asyncio.create_task(stream._speech.talk_gate.run())
     try:
-        stream._gate.open(TalkOpening(sends_pre_roll=True, glances=True))
+        stream._speech.talk_gate.open(TalkOpening(sends_pre_roll=True, glances=True))
         image = "image:" + base64.b64encode(b"jpg").decode()
         await _wait_until(lambda: image in events)
         assert events[0] == "audio"
@@ -1163,7 +1097,7 @@ async def test_a_glance_sends_on_the_handlers_loop_from_another_loop(
     handler.connection = object()
     stream = LocalStream(handler, SimpleNamespace(media=SimpleNamespace(audio=None, backend=None)))
     loop, thread = _loop_in_a_thread()
-    stream._asyncio_loop = loop
+    stream._speech.loop = loop
     _fake_frames(monkeypatch, (b"jpg", 91.0, None))
     try:
         assert (await stream.glance())["glanced"] is True
@@ -1187,32 +1121,9 @@ async def test_a_send_on_the_handlers_own_loop_or_with_none_runs_inline() -> Non
         return "done"
 
     assert await stream._on_handler_loop(coro()) == "done"  # no loop recorded yet
-    stream._asyncio_loop = asyncio.get_running_loop()
+    stream._speech.loop = asyncio.get_running_loop()
     assert await stream._on_handler_loop(coro()) == "done"  # the same loop
     assert seen == [asyncio.get_running_loop()] * 2
-
-
-@pytest.mark.asyncio
-async def test_say_from_the_rpc_runs_on_the_handlers_loop() -> None:
-    """The say defect (plan 3): a send from another loop ended sessions."""
-    seen: list[asyncio.AbstractEventLoop] = []
-    handler = _FakeSessionHandler()
-    handler.connection = object()
-    handler.is_connected = lambda: True
-
-    async def say(text: str) -> None:
-        seen.append(asyncio.get_running_loop())
-
-    handler.say = say
-    stream = LocalStream(handler, SimpleNamespace(media=SimpleNamespace(audio=None, backend=None)))
-    stream.clear_audio_queue = lambda: None
-    loop, thread = _loop_in_a_thread()
-    stream._asyncio_loop = loop
-    try:
-        await stream._on_handler_loop(handler.say("hello"))
-    finally:
-        _stop_loop(loop, thread)
-    assert seen == [loop]
 
 
 def test_say_over_the_rpc_server_runs_on_the_streams_loop() -> None:
@@ -1225,9 +1136,8 @@ def test_say_over_the_rpc_server_runs_on_the_streams_loop() -> None:
 
     stream.handler.say = say
     stream.handler.is_connected = lambda: True
-    stream.clear_audio_queue = lambda: None
     loop, thread = _loop_in_a_thread()
-    stream._asyncio_loop = loop
+    stream._speech.loop = loop
     try:
         response = _rpc_call(app, "conversation.say", {"text": "hello"})
     finally:
@@ -1257,9 +1167,9 @@ def test_a_session_close_over_the_rpc_runs_on_the_handlers_loop() -> None:
         seen.append(_loop_of_this_call())
 
     stream.handler.shutdown = shutdown
-    stream._gate._parked.set()  # the startup loop is parked: one close settles it
+    stream._speech.talk_gate._parked.set()  # the startup loop is parked: one close settles it
     loop, thread = _loop_in_a_thread()
-    stream._asyncio_loop = loop
+    stream._speech.loop = loop
     try:
         response = _rpc_call(app, "conversation.session", {"open": False})
     finally:
@@ -1272,10 +1182,10 @@ def test_a_session_open_over_the_rpc_runs_on_the_handlers_loop() -> None:
     """The open's gate set is handler state: set on the handler's loop."""
     stream, _manager, app = _pose_stream()
     seen: list[asyncio.AbstractEventLoop | None] = []
-    stream._microphone.pre_roll.arm = lambda _anchor: seen.append(_loop_of_this_call())
-    stream._gate._wanted.clear()  # closed: this open opens it
+    stream._speech.microphone.pre_roll.arm = lambda _anchor: seen.append(_loop_of_this_call())
+    stream._speech.talk_gate._wanted.clear()  # closed: this open opens it
     loop, thread = _loop_in_a_thread()
-    stream._asyncio_loop = loop
+    stream._speech.loop = loop
     try:
         response = _rpc_call(app, "conversation.session", {"open": True, "preroll": True})
     finally:
@@ -1294,14 +1204,14 @@ def test_a_close_before_the_handlers_loop_is_known_does_not_break_later_closes()
 
     async def shutdown() -> None:
         # The startup loop parks just after the close's first check.
-        asyncio.get_running_loop().call_soon(stream._gate._parked.set)
+        asyncio.get_running_loop().call_soon(stream._speech.talk_gate._parked.set)
 
     stream.handler.shutdown = shutdown
-    stream._asyncio_loop = None
+    stream._speech.loop = None
     early = _rpc_call(app, "conversation.session", {"open": False})
-    stream._gate._parked.clear()
+    stream._speech.talk_gate._parked.clear()
     loop, thread = _loop_in_a_thread()
-    stream._asyncio_loop = loop
+    stream._speech.loop = loop
     try:
         later = _rpc_call(app, "conversation.session", {"open": False})
     finally:
@@ -1318,17 +1228,17 @@ def test_the_mute_and_capture_clears_run_on_the_handlers_loop() -> None:
     stream, _manager, app = _pose_stream()
     stream._robot.media.stop_recording = MagicMock()
     stream._robot.media.stop_playing = MagicMock()
-    stream._microphone.is_capture_on = True
+    stream._speech.microphone.is_capture_on = True
     seen: list[tuple[asyncio.AbstractEventLoop | None, bool]] = []
     cleared = threading.Event()
 
     def clear() -> None:
-        seen.append((_loop_of_this_call(), stream._microphone.is_muted))
+        seen.append((_loop_of_this_call(), stream._speech.microphone.is_muted))
         cleared.set()
 
-    stream._microphone.pre_roll.clear = clear
+    stream._speech.microphone.pre_roll.clear = clear
     loop, thread = _loop_in_a_thread()
-    stream._asyncio_loop = loop
+    stream._speech.loop = loop
     try:
         _rpc_call(app, "conversation.mic", {"muted": True})
         assert cleared.wait(2.0)
@@ -1353,9 +1263,8 @@ def test_typed_text_over_the_rpc_is_heard_as_the_persons_words() -> None:
 
     stream.handler.type_text = type_text
     stream.handler.is_connected = lambda: True
-    stream.clear_audio_queue = lambda: None
     loop, thread = _loop_in_a_thread()
-    stream._asyncio_loop = loop
+    stream._speech.loop = loop
     try:
         response = _rpc_call(app, "conversation.type", {"text": "play it again"})
         empty = _rpc_call(app, "conversation.type", {"text": "  "})
@@ -1396,7 +1305,7 @@ def test_a_note_over_the_rpc_runs_on_the_handlers_loop() -> None:
     stream.handler.add_note = add_note
     stream.handler.is_connected.return_value = True
     loop, thread = _loop_in_a_thread()
-    stream._asyncio_loop = loop
+    stream._speech.loop = loop
     try:
         response = _rpc_call(app, "conversation.note", {"text": "Alli (she/her) has joined."})
     finally:
@@ -1421,7 +1330,7 @@ def test_a_note_over_the_rpc_passes_now_only_when_asked() -> None:
     stream.handler.add_note = add_note
     stream.handler.is_connected.return_value = True
     loop, thread = _loop_in_a_thread()
-    stream._asyncio_loop = loop
+    stream._speech.loop = loop
     try:
         _rpc_call(app, "conversation.note", {"text": "a"})
         _rpc_call(app, "conversation.note", {"text": "b", "now": True})
@@ -1458,7 +1367,7 @@ def test_a_note_that_asks_for_a_reply_gets_one_only_when_it_was_sent() -> None:
     stream.handler.note_drop_reason = "response active"
     stream.handler.is_connected.return_value = True
     loop, thread = _loop_in_a_thread()
-    stream._asyncio_loop = loop
+    stream._speech.loop = loop
     try:
         sent = _rpc_call(app, "conversation.note", {"text": "x", "respond": True})
         outcome["sent"] = False
@@ -1484,7 +1393,7 @@ def test_a_now_note_reports_whether_it_was_sent() -> None:
     stream.handler.note_drop_reason = "response active"
     stream.handler.is_connected.return_value = True
     loop, thread = _loop_in_a_thread()
-    stream._asyncio_loop = loop
+    stream._speech.loop = loop
     try:
         refused = _rpc_call(app, "conversation.note", {"text": "a", "now": True})
         outcome["sent"] = True
@@ -1505,7 +1414,7 @@ def test_parts_over_the_rpc_are_kept_on_the_handlers_loop_without_a_session(
     stream, _manager, app = _pose_stream()
     stream.handler.is_connected.return_value = False
     loop, thread = _loop_in_a_thread()
-    stream._asyncio_loop = loop
+    stream._speech.loop = loop
     seen: list[asyncio.AbstractEventLoop] = []
     real_apply = console_mod.parts_record.apply
 
@@ -1597,7 +1506,7 @@ def test_audio_health_reports_frames_and_level() -> None:
     stream._init_settings_ui_if_needed()
     health = _rpc_call(app, "conversation.audio_health")["result"]
     assert health["last_frame_age_s"] is None and health["frames_5s"] == 0
-    stream._microphone.last_frame_at = time.monotonic()
+    stream._speech.microphone.last_frame_at = time.monotonic()
     stream._note_frame(np.full(320, 0.25, dtype=np.float32))
     stream._note_frame(np.zeros(320, dtype=np.float32))
     health = _rpc_call(app, "conversation.audio_health")["result"]
@@ -1718,11 +1627,9 @@ def _on_an_event_loop() -> bool:
 
 def test_a_sound_stop_goes_through_the_sound_teardown(monkeypatch: pytest.MonkeyPatch) -> None:
     """The stop is logged as the sound stream's close."""
-    from reachy_mini_conversation_app import playback_health
-
     _stream, media, app = _sound_stream()
     stopped: list[bool] = []
-    monkeypatch.setattr(playback_health, "stop_sound", lambda: stopped.append(_on_an_event_loop()))
+    monkeypatch.setattr(sound_files, "stop_sound", lambda: stopped.append(_on_an_event_loop()))
     assert _rpc_call(app, "conversation.sound", {"stop": True})["result"] == {"playing": False}
     assert stopped == [False]  # set_state(NULL) runs off the event loop
 
@@ -1915,11 +1822,12 @@ async def test_the_send_watch_tells_the_companion_while_a_send_is_stalled() -> N
     stream._now = lambda: clock[0]  # type: ignore[method-assign]
     rpc = MagicMock()
     stream._rpc = rpc
-    stream._microphone.sending_since = 10.0
+    stream._speech.microphone.sending_since = 10.0
     clock[0] = 13.0
-    task = asyncio.ensure_future(stream.send_watch_loop(interval_s=0.01))
+    stopping = asyncio.Event()
+    task = asyncio.ensure_future(stream.send_watch_loop(stopping, interval_s=0.01))
     await asyncio.sleep(0.05)
-    stream._stop_event.set()
+    stopping.set()
     await task
 
     sent = [c.args for c in rpc.broadcast_threadsafe.call_args_list]
@@ -1942,10 +1850,11 @@ async def test_the_send_watch_is_quiet_for_a_prompt_send() -> None:
     stream = LocalStream(MagicMock(), _audio_robot())
     stream._now = lambda: clock[0]  # type: ignore[method-assign]
     stream._rpc = MagicMock()
-    stream._microphone.sending_since = 9.5
-    task = asyncio.ensure_future(stream.send_watch_loop(interval_s=0.01))
+    stream._speech.microphone.sending_since = 9.5
+    stopping = asyncio.Event()
+    task = asyncio.ensure_future(stream.send_watch_loop(stopping, interval_s=0.01))
     await asyncio.sleep(0.03)
-    stream._stop_event.set()
+    stopping.set()
     await task
 
     stream._rpc.broadcast_threadsafe.assert_not_called()
@@ -1962,7 +1871,7 @@ def test_a_thought_is_queued_on_the_handlers_loop_and_answered_once_a_run() -> N
     stream.handler.answer_thought = answer_thought
     stream.handler.is_connected.return_value = True
     loop, thread = _loop_in_a_thread()
-    stream._asyncio_loop = loop
+    stream._speech.loop = loop
     params = {
         "id": "discord:1",
         "sender": "Hadley",
