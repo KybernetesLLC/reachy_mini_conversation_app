@@ -27,6 +27,7 @@ from openai.types.realtime import (
 )
 from openai.types.realtime.realtime_audio_input_turn_detection_param import ServerVad
 from reachy_companion.base.told_part import CHARS_PER_TOKEN
+from reachy_companion.speech.context_use import ContextUse
 from reachy_companion.speech.leaked_markup import LeakedMarkup, leakable_names
 from reachy_companion.speech.missed_call import MissedCallGuard
 from reachy_companion.speech.reply_gate import ReplyGate
@@ -46,6 +47,7 @@ from reachy_companion.speech.response_tracker import ResponseTracker
 from reachy_companion.speech.speech_ports import SpeechPorts
 from reachy_companion.speech.tool_calls import FACT_KEYS
 from reachy_companion.speech.turn_marks import TurnMarks
+from reachy_companion.speech.wire_log import mark
 from typing_extensions import TypedDict
 from websockets.exceptions import ConnectionClosedError
 
@@ -163,9 +165,6 @@ REALTIME_MAX_MESSAGE_BYTES = 16 * 2**20
 # no response active, so it never sits between a person's last word and the reply (the
 # backend takes one response at a time).
 NOTE_QUIET_SECONDS = 2.0
-# A reply first heard this long after a response's first audio delta is not taken as that response.
-HEARD_AFTER_AUDIO_MAX_SECONDS = 30.0
-FIRST_AUDIO_KEPT = 8  # responses whose first audio delta time is kept for the heard mark
 _NOTE_POLL_SECONDS = 0.25
 
 # A companion note (person recognition, task 11: who has joined, who is no longer
@@ -218,39 +217,6 @@ def session_size(session: Any) -> str:
         f"instructions {len(instructions)} chars, {len(tools)} tools {tools_chars} chars, "
         f"~{(len(instructions) + tools_chars) // CHARS_PER_TOKEN} tokens"
     )
-
-
-def usage_line(usage: Any, *, images: int, image_bytes: int) -> str | None:
-    """The server's token counts for one response, or None when it sent none."""
-    if usage is None:
-        return None
-    details = getattr(usage, "input_token_details", None)
-    parts = [
-        f"{key} {value}"
-        for key in ("text", "audio", "image", "cached")
-        if (value := getattr(details, f"{key}_tokens", None)) is not None
-    ]
-    breakdown = f" ({', '.join(parts)})" if parts else ""
-    return (
-        f"Context: {getattr(usage, 'input_tokens', '?')} input tokens{breakdown}, "
-        f"{getattr(usage, 'output_tokens', '?')} output; {images} images ({image_bytes // 1024} KiB) in this session"
-    )
-
-
-# The hosted backend drops the conversation now and then (the companion, 10-29: 27 times since
-# 10-26, at 13.5k to 26.8k input tokens, mostly 3.5 to 4 minutes apart): a response's input
-# falls back to the bare session's. The companion's memory block carries the recent turns word
-# for word, so the instructions are sent again; a drop is a fall of more than this from the
-# peak since the instructions went to within it of the least since (the bare session's, an
-# opening glance's image never counted in it).
-CONTEXT_DROP_TOKENS = 600  # 11-14: the largest fall not a compaction 365, the least compaction 861
-
-
-def context_dropped(base: int | None, peak: int | None, tokens: int) -> bool:
-    """Whether an in-band response's input shows the conversation dropped by the backend."""
-    if base is None or peak is None:
-        return False
-    return tokens < peak - CONTEXT_DROP_TOKENS and tokens <= base + CONTEXT_DROP_TOKENS
 
 
 # The tool-call-log brief (2026-10-11): one /rpc notification per finished (or
@@ -349,11 +315,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # The only sender of his instructions. The parts it composes are the console's record
         # (parts.py), read through `parts_source`.
         self._writer = instructions_writer.InstructionsWriter(
-            self._prune, connection=lambda: self.connection, on_sent=self._instructions_landed
+            self._prune, connection=lambda: self.connection, on_sent=lambda: self._context.instructions_landed()
         )
         self.parts_source: Callable[[], Any] | None = None
-        # The latest user item whose transcript was heard: a drop's report names it.
-        self._heard_item: str | None = None
 
         # Background tool manager
         self.tool_manager = BackgroundToolManager(ports.tools)
@@ -370,6 +334,14 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             give_up_thought=self._give_up_thought,
         )
         self._turn_marks = TurnMarks()
+        self._context = ContextUse(
+            self._writer,
+            self._prune,
+            tracker=self._tracker,
+            marks=self._turn_marks,
+            observers=self.observers,
+            connection=lambda: self.connection,
+        )
         self._in_flight_tool_calls: set[str] = set()
         # Set by shutdown(), cleared when start_up begins: a close during the client's build
         # opens no session.
@@ -393,22 +365,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         self._thoughts: dict[str, _Thought] = {}
         self._out_text = ""
         self.on_thought_reply: Callable[[str, str | None, str | None], None] | None = None
-        # The cold-open brief (2026-10-17), per session: what went to the voice service,
-        # and the glance at open against the first reply to a person's turn (monotonic).
-        self._session_images = 0
-        self._usage_missing_logged = False
-        # The in-band input tokens since the instructions were sent: the least and the most
-        # (context_dropped).
-        self._ctx_base: int | None = None
-        self._ctx_peak: int | None = None
-        self._ctx_skip = False  # a reply in flight at a reset read the chat before it
-        self._session_image_bytes = 0
+        # The glance at open against the first reply to a person's turn (monotonic).
         self._open_glance_at: float | None = None
         self._first_reply_at: float | None = None
         self._user_speaking = False
         self._last_speech_at = 0.0  # monotonic; the session's open counts as speech
-        # response id -> its first audio delta's arrival (monotonic), for the reply.heard mark
-        self._first_audio_at: dict[str, float] = {}
         self._note_tasks: set[asyncio.Task[Any]] = set()
         # Why the last note was dropped, for the RPC to report (a now note's answer).
         self.note_drop_reason: str | None = None
@@ -649,7 +610,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 await self.connection.response.cancel()
             except Exception as e:
                 logger.debug("say: could not cancel the live response (%s)", e)
-        self._mark_activity("say")
+        self.observers.mark_activity("say")
         self._reply_queue.ask({ANNOUNCEMENT: text})
 
     async def end_user_turn(self) -> None:
@@ -710,8 +671,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 "content": [{"type": "input_text", "text": text}],
             },
         )
-        self._mark_activity("typed")
-        self._emit_transcript("user", text, final=True)
+        self.observers.mark_activity("typed")
+        self.observers.emit_transcript("user", text)
         self._reply_queue.ask()
 
     async def add_image(self, b64_jpeg: str) -> None:
@@ -722,7 +683,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """
         if not self.connection:
             raise RuntimeError("add_image: no active session")
-        self._count_image(b64_jpeg)
+        self._context.count_image(b64_jpeg)
         await self.connection.conversation.item.create(
             item={
                 "type": "message",
@@ -755,39 +716,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         except Exception:
             logger.warning("A frame was not handed over for its sight note", exc_info=True)
 
-    def _log_usage(self, usage: Any) -> None:
-        line = usage_line(usage, images=self._session_images, image_bytes=self._session_image_bytes)
-        if line is not None:
-            logger.info(line)
-        elif not self._usage_missing_logged:
-            self._usage_missing_logged = True
-            logger.info("Context: the server reported no token usage")
-
-    def _watch_context(self, usage: Any) -> bool:
-        """An in-band response's input tokens: True when the backend dropped the conversation.
-        A drop measures afresh at once, so the replies before the instructions land count once.
-        """
-        tokens = getattr(usage, "input_tokens", None)
-        if not isinstance(tokens, int) or tokens <= 0:
-            return False
-        if self._ctx_skip:  # created before the write or its deletes: not this chat's size
-            self._ctx_skip = False
-            return False
-        if self._ctx_base is None or self._ctx_peak is None:
-            self._ctx_base = self._ctx_peak = tokens
-            return False
-        if context_dropped(self._ctx_base, self._ctx_peak, tokens):
-            logger.info(
-                "Context: the backend dropped the conversation (%d to %d input tokens)",
-                self._ctx_peak,
-                tokens,
-            )
-            self._ctx_base = self._ctx_peak = None
-            return True
-        self._ctx_base = min(self._ctx_base, tokens)
-        self._ctx_peak = max(self._ctx_peak, tokens)
-        return False
-
     def _held_parts(self) -> dict[str, Any]:
         """Return the companion's parts as the console holds them (parts.py), or none."""
         source = self.parts_source
@@ -802,89 +730,25 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """Ask the writer to send his instructions again; `why` is for the log."""
         self._writer.want(why)
 
-    def _instructions_landed(self) -> None:
-        """Start the drop detector's measure afresh: the writer changed the chat on purpose.
-
-        A reply already in flight read the chat as it was before, so its end is not measured,
-        or a trim's deletes would show as a drop at the next reply.
-        """
-        self._ctx_base = self._ctx_peak = None
-        self._ctx_skip = not self._tracker.is_idle
-
-    def _after_reply(self, usage: Any) -> None:
-        """Report a conversation drop that an in-band reply's input tokens show.
-
-        Called at the reply's end, after the writer's done write. The drop is reported to the
-        writer and the companion with the latest heard user item; the companion bounds the
-        block there and re-sends it, and the writer sends it and then deletes the items
-        through that one.
-        """
-        if self._watch_context(usage):
-            mark = getattr(self.connection, "wire_mark", None)  # the wire log's reader clears here
-            if callable(mark):
-                mark("context.dropped", input_tokens=getattr(usage, "input_tokens", None))
-            self._writer.report_drop(self._heard_item)
-            self._notify_session("context_dropped", item_id=self._heard_item)
-
-    def _note_first_audio(self, response_id: str | None) -> None:
-        """Keep when a response's first audio delta arrived; only the newest few are kept."""
-        if not response_id or response_id in self._first_audio_at:
-            return
-        self._first_audio_at[response_id] = time.monotonic()
-        while len(self._first_audio_at) > FIRST_AUDIO_KEPT:
-            del self._first_audio_at[next(iter(self._first_audio_at))]
-
     def mark_reply_heard(self, first_push_at: float, heard_at: float) -> None:
-        """Note in the wire log which response was first heard, and how long after its first audio.
-
-        The heard reply is the newest response whose first audio delta arrived by the reply's
-        first push. Writes a ``reply.heard`` mark with that response's id, the seconds from its
-        first audio delta to ``heard_at``, and the push-to-sound lag. Each response is marked
-        once; with no such response, or one older than HEARD_AFTER_AUDIO_MAX_SECONDS, nothing.
+        """Note in the wire log which response was first heard, and how long that took.
 
         Args:
             first_push_at: When the reply's audio was first pushed to the speaker, monotonic.
             heard_at: When the speaker's monitor first heard it, monotonic.
 
         """
-        started = [(at, rid) for rid, at in self._first_audio_at.items() if at <= first_push_at]
-        if not started:
+        heard = self._turn_marks.take_heard(first_push_at, heard_at)
+        if heard is None:
             return
-        audio_at, response_id = max(started)
-        for rid in [rid for rid, at in self._first_audio_at.items() if at <= audio_at]:
-            del self._first_audio_at[rid]  # this one, and any older: none can be heard later
-        if heard_at - audio_at > HEARD_AFTER_AUDIO_MAX_SECONDS:
-            return
-        mark = getattr(self.connection, "wire_mark", None)
-        if callable(mark):
-            mark(
-                "reply.heard",
-                response_id=response_id,
-                after_first_audio_seconds=round(heard_at - audio_at, 3),
-                push_to_sound_seconds=round(heard_at - first_push_at, 3),
-            )
-
-    def _maybe_trim(self) -> None:
-        """Start a trim once the ledger holds talk_prune.TRIM_AT user items.
-
-        A trim runs as a conversation drop started on purpose: the companion is told the trim
-        point, bounds the block there and re-sends it, and the writer deletes through it after
-        that write. Nothing starts while a drop or trim waits for its block.
-        """
-        if self.connection is None or self._writer.drop_pending():
-            return
-        item = self._prune.trim_point()
-        if item is None:
-            return
-        logger.info("Talk prune: %d user items in the chat; trimming to %d",
-                    len([i for i in self._prune.items if i in self._prune.users]),
-                    talk_prune.TRIM_TO)  # fmt: skip
-        self._writer.report_drop(item)
-        self._notify_session("context_dropped", item_id=item, why="trim")
-
-    def _count_image(self, b64_jpeg: str) -> None:
-        self._session_images += 1
-        self._session_image_bytes += b64_size(b64_jpeg)
+        response_id, seconds = heard
+        mark(
+            self.connection,
+            "reply.heard",
+            response_id=response_id,
+            after_first_audio_seconds=round(seconds, 3),
+            push_to_sound_seconds=round(heard_at - first_push_at, 3),
+        )
 
     def open_glance_in(self) -> None:
         """Mark the glance at a session's open as in, and judge it against the first reply."""
@@ -1047,7 +911,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         del self._thoughts[thought_id]
         if status != "completed":
             logger.info("thought %s not answered: %s (%s)", thought_id, status, reason)
-            self._mark_activity("thought_done")
+            self.observers.mark_activity("thought_done")
             return
         # A backend that sends no text events has the text only in the done's output.
         written = self._out_text or "".join(
@@ -1077,11 +941,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self.on_thought_reply(thought_id, reply, why)
             except Exception:
                 logger.exception("thought %s: the reply could not be reported", thought_id)
-        self._mark_activity("thought_done")
+        self.observers.mark_activity("thought_done")
         line = thought_line(thought.sender, thought.text)
-        self._emit_transcript("user", line, final=True, thought=thought_id)
+        self.observers.emit_transcript("user", line, thought=thought_id)
         if reply:
-            self._emit_transcript("assistant", reply, final=True, thought=thought_id)
+            self.observers.emit_transcript("assistant", reply, thought=thought_id)
         # He is told the thought and his reply by the companion's "messages" part (route all,
         # Unit 6), built from the reply reported above; the app keeps no record of its own.
 
@@ -1151,7 +1015,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         try:
             send_result_to_model = not completed_tool.is_idle_tool_call
             if send_result_to_model:
-                self._mark_activity("tool_result_ready")
+                self.observers.mark_activity("tool_result_ready")
             model_result_submitted = False
             if send_result_to_model and isinstance(completed_tool.id, str):
                 if not await self._tracker.wait_own_done(completed_tool.turn_id):
@@ -1211,7 +1075,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 jpeg_bytes = (
                     jpeg_bytes_value if isinstance(jpeg_bytes_value, int) else b64_size(b64_im)
                 )
-                self._count_image(b64_im)
+                self._context.count_image(b64_im)
                 await self.connection.conversation.item.create(
                     item={
                         "type": "message",
@@ -1259,7 +1123,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         completed_tool.tool_name,
                     )
                     # Nothing more comes for this turn: not left "thinking" after the result.
-                    self._mark_activity("tool_followup_skipped")
+                    self.observers.mark_activity("tool_followup_skipped")
                 elif self._tool_batch_only_gestured:
                     # 2026-10-23: the greeting spoke and called express; its follow-up, with
                     # nothing left to say, read the context aloud. A skipped follow-up no longer
@@ -1302,13 +1166,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._writer.tail_created(item_id)
             return
         self._prune.seen(item)
-        self._maybe_trim()
+        self._context.trim_if_full()
 
     async def _on_speech_started(self, event: Any) -> None:
         """Open the person's turn: stop his reply's playback, listen, and tell the writer."""
         self._user_speaking = True
         self._last_speech_at = time.monotonic()
-        self._mark_activity("user_speech_started", getattr(event, "item_id", None))
+        self.observers.mark_activity("user_speech_started", getattr(event, "item_id", None))
         self._turn_marks.speech_started()
         self._gate.drop_held()
         cut = self._flush_player()
@@ -1319,7 +1183,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         started = getattr(event, "item_id", None)
         # a reply cut mid-way goes on if the turn proves empty
         self._reply_queue.speech_started(started, is_reply_cut=left > MID_REPLY_LEFT_S)
-        await self._writer.turn_started(started, self._heard_item)
+        await self._writer.turn_started(started, self._turn_marks.heard_item)
         logger.debug("User speech started")
 
     async def _on_error(self, event: Any) -> None:
@@ -1428,14 +1292,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             # The open counts as speech: the first note waits for a quiet moment.
             self._user_speaking = False
             self._last_speech_at = time.monotonic()
-            self._session_images = self._session_image_bytes = 0
-            self._usage_missing_logged = False  # each session says once whether usage comes
-            self._ctx_base = self._ctx_peak = None
-            self._ctx_skip = False
-            self._heard_item = None
+            self._context.session_opened()
             self._open_glance_at = self._first_reply_at = None
             self._turn_marks.session_opened()
-            self._notify_session("started")  # the companion's turn pairing starts again
+            self.observers.notify_session("started")  # the companion's turn pairing starts again
 
             response_sender_task: asyncio.Task[None] | None = None
             try:
@@ -1466,7 +1326,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     if event.type == "input_audio_buffer.speech_stopped":
                         self._user_speaking = False
                         self._last_speech_at = time.monotonic()
-                        self._mark_activity("user_speech_stopped", getattr(event, "item_id", None))
+                        self.observers.mark_activity("user_speech_stopped", getattr(event, "item_id", None))
                         self.deps.movement_manager.set_listening(False)
                         logger.debug("User speech stopped - server will auto-commit with VAD")
 
@@ -1485,7 +1345,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     if event.type == "response.created":
                         self._tracker.created(
                             response_id(event),
-                            heard_item=self._heard_item,
+                            heard_item=self._turn_marks.heard_item,
                             in_band=is_in_band(event),
                         )
                         self._reply_queue.response_created(in_band=is_in_band(event))
@@ -1499,7 +1359,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._gate.response_created()
                         self._out_text = ""
                         thought = response_tag(event) == THOUGHT_TAG
-                        self._mark_activity("response_created")
+                        self.observers.mark_activity("response_created")
                         if not thought and self._turn_marks.response_created():
                             if self._first_reply_at is None:
                                 self._first_reply_created()
@@ -1522,13 +1382,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             response_id(event),
                         )
                         usage = getattr(getattr(event, "response", None), "usage", None)
-                        self._log_usage(usage)
+                        self._context.log_usage(usage)
                         if not self._gate.has_sound and not thought:
                             # A reply with no audio (tool-only): the companion's say waits on
                             # a transcript, so it learns at once that none is coming.
-                            self._mark_activity("response_done_silent")
+                            self.observers.mark_activity("response_done_silent")
                         if is_in_band(event):
-                            self._after_reply(usage)
+                            self._context.reply_ended(usage)
                         self._gate.response_done()
                         # Before the first await: a finished tool waits on this response's done.
                         self._missed_calls.response_done(
@@ -1540,12 +1400,12 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         )
 
                     if event.type == "conversation.item.input_audio_transcription.delta":
-                        self._mark_activity("user_transcription_delta")
+                        self.observers.mark_activity("user_transcription_delta")
 
                     # A failed transcription has no completion. The companion pairs each user
                     # speech window with its item's completion, so it hears of this one too.
                     if event.type == "conversation.item.input_audio_transcription.failed":
-                        self._mark_activity(
+                        self.observers.mark_activity(
                             "user_transcription_failed", getattr(event, "item_id", None)
                         )
                         # rule 9: the failed end withdraws the open item's line; rule 14: it ends
@@ -1559,7 +1419,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                     # Handle completed transcription (user finished speaking)
                     if event.type == "conversation.item.input_audio_transcription.completed":
-                        self._mark_activity(
+                        self.observers.mark_activity(
                             "user_transcription_completed",
                             getattr(event, "item_id", None),
                         )
@@ -1582,10 +1442,9 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         # rule 14 until that done.
                         self._writer.turn_ended(ended, text=True)
                         self._reply_queue.transcript_came()
-                        self._heard_item = getattr(event, "item_id", None) or self._heard_item
                         self._prune.mark_heard(getattr(event, "item_id", None))
 
-                        self._turn_marks.transcript_came()
+                        self._turn_marks.transcript_came(getattr(event, "item_id", None))
                         # L13: tools still running stay in flight, so their batch gets one
                         # follow-up; every call brings a result (cancelled ones too), and a
                         # new session clears the set.
@@ -1596,14 +1455,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         await self.output_queue.put(
                             AdditionalOutputs({"role": "user", "content": transcript})
                         )
-                        self._emit_transcript(
+                        self.observers.emit_transcript(
                             "user",
                             transcript,
-                            final=True,
                             item_id=getattr(event, "item_id", None),
                         )
                         # after the transcript: the companion holds the turn before the report
-                        self._maybe_trim()
+                        self._context.trim_if_full()
 
                     # Handle assistant transcription
                     if event.type == "response.output_audio_transcript.delta":
@@ -1612,7 +1470,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         self._gate.add_words(getattr(event, "delta", "") or "")
 
                     if event.type == "response.output_audio_transcript.done":
-                        self._mark_activity("assistant_transcript_done")
+                        self.observers.mark_activity("assistant_transcript_done")
                         self._gate.take_transcript(event.transcript or "")
                         logger.debug(f"Assistant transcript: {event.transcript}")
                         await self.output_queue.put(
@@ -1624,18 +1482,17 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         if kept or not said:
                             # rule 5: the item it answered, by this response's own id; after a
                             # barge-in the text is what was generated, not all of it played
-                            self._emit_transcript(
+                            self.observers.emit_transcript(
                                 "assistant",
                                 kept,
-                                final=True,
                                 artifact=self._gate.cut_kind,
                                 answers=self._tracker.answered_item(
                                     getattr(event, "response_id", None)
                                 ),
                             )
                         else:  # played, but only markup: logged by the supervisor, never kept (the review)
-                            self._emit_transcript(
-                                "assistant", said, final=True, artifact="leaked tool call"
+                            self.observers.emit_transcript(
+                                "assistant", said, artifact="leaked tool call"
                             )
                         self._leaks.act_on(said, is_marked=was_cut or kept != said)
                         self._missed_calls.said(event.transcript or "")
@@ -1648,14 +1505,13 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         decoded_pcm = np.frombuffer(decoded_pcm_bytes, dtype=np.int16).reshape(
                             1, -1
                         )
-                        self._mark_activity("assistant_audio_delta")
-                        self._note_first_audio(getattr(event, "response_id", None))
+                        self.observers.mark_activity("assistant_audio_delta")
                         self._missed_calls.spoke()
-                        self._turn_marks.sound_came()
+                        self._turn_marks.sound_came(getattr(event, "response_id", None))
                         self._gate.take_sound((self.SAMPLE_RATE, decoded_pcm))
                     # ---- tool-calling plumbing ----
                     if event.type == "response.function_call_arguments.done":
-                        self._mark_activity("tool_call_received")
+                        self.observers.mark_activity("tool_call_received")
                         tool_name = getattr(event, "name", None)
                         args_json_str = getattr(event, "arguments", None)
                         call_id: str = str(getattr(event, "call_id", uuid.uuid4()))
@@ -1712,12 +1568,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                     if event.type == "error":
                         await self._on_error(event)
             finally:
-                logger.info(
-                    "Session to the voice service: %d images, %d KB, %d response.create",
-                    self._session_images,
-                    self._session_image_bytes // 1024,
-                    self._reply_queue.creates_sent,
-                )
+                self._context.log_session(creates_sent=self._reply_queue.creates_sent)
                 # Audio still held belongs to a response this session will not finish.
                 self._gate.session_closed()
 

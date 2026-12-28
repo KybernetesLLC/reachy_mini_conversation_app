@@ -25,7 +25,7 @@ def give_tools(monkeypatch: pytest.MonkeyPatch, tools: Mapping[str, Any]) -> Non
 
 def start_reply(handler: Any, response_id: str = "live") -> None:
     """Have the service begin a reply of his, as its created event would."""
-    handler._tracker.created(response_id, heard_item=handler._heard_item, in_band=True)
+    handler._tracker.created(response_id, heard_item=handler._turn_marks.heard_item, in_band=True)
 
 
 def end_replies(handler: Any) -> None:

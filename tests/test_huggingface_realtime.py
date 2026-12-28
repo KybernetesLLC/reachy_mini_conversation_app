@@ -178,14 +178,14 @@ async def _wait_notes(handler: HuggingFaceRealtimeHandler) -> None:
 def _watch_connected(handler: HuggingFaceRealtimeHandler) -> asyncio.Event:
     """Return an event set when the handler tells its session observer "started"."""
     connected = asyncio.Event()
-    tell_observer = handler._notify_session
+    tell_observer = handler.observers.notify_session
 
     def spy(state: str, **extra: Any) -> None:
         tell_observer(state, **extra)
         if state == "started":
             connected.set()
 
-    handler._notify_session = spy  # type: ignore[method-assign]
+    handler.observers.notify_session = spy  # type: ignore[method-assign]
     return connected
 
 
@@ -688,14 +688,6 @@ async def test_a_user_turns_item_id_travels_with_its_speech_and_transcript(
         assert (reason, "item_2") in seen
     assert ("user", "Hi", "item_2") in said
     assert sessions == ["started"]  # each realtime session, the restarts included
-
-
-def test_an_activity_with_no_item_id_keeps_the_one_argument_call() -> None:
-    handler = _plain_handler()
-    seen: list[str] = []
-    handler.set_activity_observer(seen.append)
-    handler._mark_activity("say")
-    assert seen == ["say"]
 
 
 @pytest.mark.asyncio
@@ -1263,21 +1255,6 @@ async def test_run_session_guard_nudged_tool_call_reports_missed_call_guard_sour
     assert kwargs["turn_id"] == "resp-8"
 
 
-def test_mark_activity_swallows_observer_errors() -> None:
-    """The activity observer is notified, and a raising observer is ignored."""
-    handler = _plain_handler()
-    seen: list[str] = []
-    handler.set_activity_observer(seen.append)
-    handler._mark_activity("user_speech_started")
-    assert seen == ["user_speech_started"]
-
-    def _raise(_reason: str) -> None:
-        raise RuntimeError("observer boom")
-
-    handler.set_activity_observer(_raise)
-    handler._mark_activity("later")  # must not raise
-
-
 @pytest.mark.asyncio
 async def test_receive_without_connection_is_dropped() -> None:
     """A frame received before the connection opens is dropped."""
@@ -1572,7 +1549,7 @@ async def test_a_camera_picture_is_handed_over_and_asks_only_for_the_reply(
     ]
     create.assert_called_once_with()
     assert got == [("abc", "camera")]
-    assert handler._session_images == 1
+    assert handler._context._images == 1
 
 
 @pytest.mark.asyncio
@@ -1724,7 +1701,7 @@ async def test_a_turn_left_open_by_the_session_before_does_not_make_a_reply_befo
             _FakeEvent("response.done", response=spoken),
         ),
     )
-    handler._turn_marks.transcript_came()
+    handler._turn_marks.transcript_came(None)
     await handler._run_realtime_session()
     assert handler._first_reply_at is None
 
@@ -1734,7 +1711,7 @@ async def test_a_session_logs_what_it_sent_the_voice_service(monkeypatch: Any, c
     """Images, their bytes and response.create calls per session (the brief's measure)."""
     sent: list[tuple[str, Any]] = []
     handler = _session_handler(monkeypatch, ())
-    handler._session_images = 7  # from a session before: reset at the open
+    handler._context._images = 7  # from a session before: reset at the open
 
     async def _traffic() -> None:
         await handler.add_image("A" * 4096)
@@ -2168,7 +2145,7 @@ async def test_a_done_of_the_nudge_is_handled_as_his_reply(
         await real(event)
 
     monkeypatch.setattr(handler._leaks, "scrub", scrub)
-    monkeypatch.setattr(handler, "_after_reply", after.append)
+    monkeypatch.setattr(handler._context, "reply_ended", after.append)
     await handler._run_realtime_session()
 
     assert (_no_tails(conn.sent) == [("delete", "it20")]) is in_band
@@ -2704,34 +2681,6 @@ def test_the_session_size_line_counts_instructions_and_tools() -> None:
     assert hf_mod.session_size(session) == (
         f"instructions 400 chars, 1 tools {tools_chars} chars, ~{(400 + tools_chars) // 4} tokens"
     )
-
-
-def test_the_usage_line_reads_the_servers_counts() -> None:
-    usage = SimpleNamespace(
-        input_tokens=9100,
-        output_tokens=40,
-        input_token_details=SimpleNamespace(
-            text_tokens=8000, audio_tokens=300, image_tokens=800, cached_tokens=7000
-        ),
-    )
-    assert hf_mod.usage_line(usage, images=2, image_bytes=150_000) == (
-        "Context: 9100 input tokens (text 8000, audio 300, image 800, cached 7000), 40 output; "
-        "2 images (146 KiB) in this session"
-    )
-    assert hf_mod.usage_line(None, images=0, image_bytes=0) is None
-
-
-@pytest.mark.asyncio
-async def test_a_reply_logs_the_context_or_says_once_that_none_came(
-    monkeypatch: Any, caplog: Any
-) -> None:
-    handler = _session_handler(monkeypatch, _reply_events("Hello there.", audio_first=False))
-    handler.clear_queue = lambda: None
-    with caplog.at_level(logging.INFO, logger=hf_mod.logger.name):
-        await handler._run_realtime_session()
-    said = [r.getMessage() for r in caplog.records]
-    assert any(m.startswith("Realtime session size: instructions ") for m in said)
-    assert said.count("Context: the server reported no token usage") == 1
 
 
 @pytest.mark.asyncio
@@ -3342,122 +3291,6 @@ async def test_a_tool_cancelled_with_its_session_sends_nothing_into_the_next(
     assert [(r["name"], r["status"], r["session"]) for r in reports] == [
         ("express", "cancelled", False)
     ]
-
-
-def test_a_dropped_conversation_is_told_from_this_mornings_numbers() -> None:
-    """The companion, 10-29 07:41-07:55: base 11401, peaks 15410, 14562, 13562, each followed by
-    a fall to about 11600; growth and the out-of-band 4489s are not drops."""
-    from reachy_mini_conversation_app.huggingface_realtime import context_dropped
-
-    assert context_dropped(11401, 15410, 11601)
-    assert context_dropped(11401, 14562, 11679)
-    assert not context_dropped(11401, 15410, 15000)  # a small dip
-    assert not context_dropped(11401, 12100, 11700)  # under the margin from the peak
-    # The round-6 review (11-14): the least compaction fell 861, the largest other fall 365.
-    assert hf_mod.CONTEXT_DROP_TOKENS == 600
-    assert context_dropped(11401, 12400, 12400 - 861)
-    assert not context_dropped(11401, 12400, 12400 - 365)
-    assert not context_dropped(None, None, 11601)  # no base yet
-
-
-@pytest.mark.asyncio
-async def test_a_drop_is_reported_with_the_latest_heard_item_and_sends_nothing_itself() -> None:
-    """Route all, rule 9 (a_noctxblock): a drop at a reply's end is reported to the companion with
-    the latest heard user item; nothing is re-read or sent here (the writer sends the companion's
-    block when it comes). The least since the instructions is the base; a drop measures afresh."""
-    handler = _handler()
-    marks: list = []
-    reports: list = []
-    handler.connection = SimpleNamespace(
-        session=SimpleNamespace(update=AsyncMock()),
-        wire_mark=lambda kind, **data: marks.append((kind, data)),
-    )
-    handler.set_session_observer(lambda state, **kw: reports.append((state, kw)))
-    handler._heard_item = "item_7"
-    u = lambda t: SimpleNamespace(input_tokens=t)  # noqa: E731
-    for t in (11900, 11401, 15410):  # an opening glance's reply first: the least is the base
-        handler._after_reply(u(t))
-    assert handler._ctx_base == 11401 and marks == [] and reports == []
-    handler._after_reply(u(11601))  # the drop
-    assert marks == [("context.dropped", {"input_tokens": 11601})]  # the wire log's mark
-    assert reports == [("context_dropped", {"item_id": "item_7"})]
-    assert handler._writer._drop == "item_7"
-    handler._after_reply(u(11650))  # measured afresh: no second report
-    assert len(reports) == 1
-    handler.connection.session.update.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_a_trim_reports_its_point_and_deletes_nothing_before_its_block() -> None:
-    """The owner's trim (11-22), rule 9's sequence on purpose: at TRIM_AT user items the
-    companion is told the trim point; nothing is deleted until the block naming it is written;
-    one trim at a time."""
-    from reachy_mini_conversation_app import talk_prune as tp
-
-    handler = _handler()
-    deletes = AsyncMock()
-    handler.connection = SimpleNamespace(
-        session=SimpleNamespace(update=AsyncMock()),
-        conversation=SimpleNamespace(item=SimpleNamespace(delete=deletes)),
-    )
-    reports: list = []
-    handler.set_session_observer(lambda state, **kw: reports.append((state, kw)))
-    for n in range(tp.TRIM_AT):
-        handler._prune.seen(SimpleNamespace(id=f"u{n}", type="message", role="user"))
-        handler._prune.mark_heard(f"u{n}")
-        handler._maybe_trim()
-    point = f"u{tp.TRIM_AT - tp.TRIM_TO - 1}"
-    assert reports == [("context_dropped", {"item_id": point, "why": "trim"})]
-    assert handler._writer._drop == point
-    handler._prune.seen(SimpleNamespace(id="u99", type="message", role="user"))
-    handler._maybe_trim()
-    assert len(reports) == 1  # one at a time
-    deletes.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_a_trims_deletes_never_show_as_a_drop() -> None:
-    """The trim and S's join shrink the chat on purpose. A reply in flight at the write read the
-    chat before the deletes; the reply after them reads it smaller. Neither is a drop."""
-    from reachy_mini_conversation_app import talk_prune as tp
-
-    handler = _handler()
-    handler.connection = SimpleNamespace(
-        session=SimpleNamespace(update=AsyncMock()),
-        conversation=SimpleNamespace(item=SimpleNamespace(delete=AsyncMock())),
-    )
-    reports: list = []
-    handler.set_session_observer(lambda state, **kw: reports.append((state, kw)))
-    handler._writer.connect(5.0, "BASE", "## Your memory\nold", {"top": 1}, {})
-    for n in range(tp.TRIM_AT):
-        handler._prune.seen(SimpleNamespace(id=f"u{n}", type="message", role="user"))
-        handler._prune.mark_heard(f"u{n}")
-    handler._after_reply(SimpleNamespace(input_tokens=9000))  # the measure before
-    handler._maybe_trim()
-    point = handler._writer._drop
-    start_reply(handler)  # this turn's reply is in flight
-    block = {
-        "text": "## Your memory\nthrough the point",
-        "top": 4,
-        "through": point,
-        "s": None,
-        "catch_up": None,
-    }
-    handler._writer.parts_changed(
-        {
-            "block": SimpleNamespace(
-                name="block", version=2, value=block, session=5.0, expires_at=None
-            )
-        }
-    )
-    for _ in range(5):
-        await asyncio.sleep(0)
-    assert handler.connection.conversation.item.delete.await_count > 0  # the trim went
-    handler._after_reply(SimpleNamespace(input_tokens=9200))  # in flight: read the chat before
-    end_replies(handler)
-    handler._after_reply(SimpleNamespace(input_tokens=9200 - 1500))  # after the deletes
-    handler._after_reply(SimpleNamespace(input_tokens=7900))
-    assert [kw.get("why") for state, kw in reports if state == "context_dropped"] == ["trim"]
 
 
 @pytest.mark.asyncio
@@ -4822,7 +4655,7 @@ def _heard_was(handler: Any, item: str) -> Callable[[], None]:
     """Return an event step that sets H's heard item, as a transcript with text would."""
 
     def set_() -> None:
-        handler._heard_item = item
+        handler._turn_marks.heard_item = item
 
     return set_
 
@@ -5088,7 +4921,7 @@ def _line_session(
         record.append("nudge" if is_nudge(kwargs) else "create")
 
     async def _heard() -> None:
-        handler._heard_item = "i1"
+        handler._turn_marks.heard_item = "i1"
 
     async def _queue() -> None:
         handler.connection.response.create = _create
@@ -5285,7 +5118,7 @@ async def test_the_reply_done_ends_the_newer_turn(monkeypatch: Any) -> None:
 
     def _heard(item: str) -> Callable[[], None]:
         def set_() -> None:
-            handler._heard_item = item
+            handler._turn_marks.heard_item = item
 
         return set_
 
@@ -5474,35 +5307,3 @@ async def test_a_plain_create_during_an_open_turn_reaches_the_server_without_the
     assert len(tails) == 1 and told_text.LINE_HEADING not in tails[0]
 
 
-def test_a_heard_reply_is_marked_with_its_response_and_the_time_from_its_first_audio() -> None:
-    """reply.heard pairs with the response whose audio was pushed, each response once."""
-    handler = _handler()
-    marks: list[tuple[str, dict]] = []
-    handler.connection = SimpleNamespace(wire_mark=lambda kind, **data: marks.append((kind, data)))
-    handler._first_audio_at = {"r1": 10.0, "r2": 20.0}
-
-    handler.mark_reply_heard(first_push_at=10.5, heard_at=11.0)  # r1's audio
-    handler.mark_reply_heard(first_push_at=10.6, heard_at=11.2)  # r1 is marked already
-    handler.mark_reply_heard(first_push_at=5.0, heard_at=6.0)  # before any first audio
-    handler._first_audio_at["r3"] = 30.0
-    handler.mark_reply_heard(first_push_at=30.2, heard_at=30.0 + 31.0)  # too long after
-
-    assert marks == [
-        (
-            "reply.heard",
-            {"response_id": "r1", "after_first_audio_seconds": 1.0, "push_to_sound_seconds": 0.5},
-        )
-    ]
-    assert handler._first_audio_at == {}  # r2 was older than the heard r3
-
-
-def test_only_a_responses_first_audio_delta_is_kept_and_only_the_newest_few() -> None:
-    """The heard mark's first-audio times: one per response, bounded."""
-    handler = _handler()
-    for number in range(12):
-        handler._note_first_audio(f"r{number}")
-    first = handler._first_audio_at["r11"]
-    handler._note_first_audio("r11")
-
-    assert list(handler._first_audio_at) == [f"r{n}" for n in range(4, 12)]
-    assert handler._first_audio_at["r11"] == first
