@@ -5,7 +5,6 @@ import base64
 import logging
 import threading
 import time
-from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -16,6 +15,7 @@ import pytest
 from fastapi import FastAPI
 from fastapi.testclient import TestClient
 from reachy_companion.speech import sound_files
+from reachy_companion.speech.talk_gate import TalkOpening
 from reachy_mini.utils import create_head_pose
 
 import reachy_mini_conversation_app.console as console_mod
@@ -49,12 +49,6 @@ async def _wait_until(predicate: Any, timeout: float = 1.0) -> None:
     raise AssertionError("Timed out waiting for condition")
 
 
-async def _loop_turns(count: int) -> None:
-    """Let the event loop run ``count`` turns: what is ready to run runs, with no wall time."""
-    for _ in range(count):
-        await asyncio.sleep(0)
-
-
 def test_mic_reports_and_toggles_mute_state_over_rpc() -> None:
     """The mic starts live; conversation.mic exposes and flips the pause state."""
     app = FastAPI()
@@ -69,97 +63,6 @@ def test_mic_reports_and_toggles_mute_state_over_rpc() -> None:
     assert stream._microphone.is_muted is False
 
 
-def _gate_stream() -> LocalStream:
-    """A headless LocalStream over a mock handler."""
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    return LocalStream(MagicMock(), robot)
-
-
-@pytest.mark.asyncio
-async def test_session_gate_parks_the_startup_loop_when_the_session_is_closed(
-    monkeypatch: Any,
-) -> None:
-    """A cleared gate stops the loop before start_up(), and never rebuilds the handler."""
-    stream = _gate_stream()
-    started: list[str] = []
-
-    async def _start_up() -> None:
-        started.append("start_up")
-
-    stream.handler.start_up = _start_up
-    monkeypatch.setattr(console_mod, "has_hf_realtime_target", lambda: True)
-
-    stream._session_wanted.clear()
-    loop_task = asyncio.create_task(stream._run_handler_startup_loop())
-    await asyncio.sleep(0.05)
-    assert started == []  # parked: no session was opened
-
-    stream._session_wanted.set()
-    await _wait_until(lambda: started == ["start_up"])  # woken by the gate alone
-
-    stream._stop_event.set()
-    loop_task.cancel()
-
-
-@pytest.mark.asyncio
-async def test_closing_and_opening_the_session_keeps_the_handler() -> None:
-    """The open path builds no new handler: a fresh handler greets again."""
-    stream = _gate_stream()
-    handler = stream.handler
-    stream.handler.shutdown = AsyncMock()
-    # No startup loop is running here, so nothing will ever mark the gate parked;
-    # mark it directly so close_session's retry-until-parked wait resolves at once.
-    stream._session_parked.set()
-
-    await stream.close_session()
-    assert stream._session_wanted.is_set() is False
-
-    await stream.open_session()
-    assert stream._session_wanted.is_set() is True
-    assert stream.handler is handler
-
-
-@pytest.mark.asyncio
-async def test_closing_drops_responses_queued_for_the_next_session(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    """A close mid-turn must not leave a response.create() for the next session.
-
-    shutdown() drains output_queue and not the reply queue, and the sender
-    runs while there is a connection, so a queued item survives the close and the next
-    session's sender fires it at once — the robot speaking unprompted after the
-    microphone was switched off and on again.
-    """
-    stream = _gate_stream()
-    caplog.set_level(logging.INFO)
-    stream.handler.shutdown = AsyncMock()
-    stream.handler.drop_waiting_replies = MagicMock(return_value=2)
-    # No startup loop is running here; mark the gate parked directly (see the
-    # identical comment in test_closing_and_opening_the_session_keeps_the_handler).
-    stream._session_parked.set()
-
-    await stream.close_session()
-
-    stream.handler.drop_waiting_replies.assert_called_once_with()
-    assert "Dropped 2 queued response(s) on session close." in caplog.text
-
-
-def test_status_payload_distinguishes_closed_on_purpose_from_broken() -> None:
-    """Closed on purpose must be distinguishable from merely disconnected."""
-    stream = _gate_stream()
-    stream.handler.connection = None
-
-    stream._session_wanted.clear()
-    payload = stream._backend_connection_status()
-    assert payload["session_wanted"] is False
-    assert payload["backend_connected"] is False
-
-    stream._session_wanted.set()
-    payload = stream._backend_connection_status()
-    assert payload["session_wanted"] is True
-    assert payload["backend_connected"] is False
-
-
 def test_conversation_session_opens_closes_and_reads_back() -> None:
     """conversation.session mirrors conversation.mic: optional param, state returned."""
     app = FastAPI()
@@ -171,7 +74,7 @@ def test_conversation_session_opens_closes_and_reads_back() -> None:
     stream._init_settings_ui_if_needed()
     # No startup loop is running here; mark the gate parked directly (see the
     # identical comment in test_closing_and_opening_the_session_keeps_the_handler).
-    stream._session_parked.set()
+    stream._gate._parked.set()
 
     assert _rpc_call(app, "conversation.session")["result"] == {
         "wanted": True,
@@ -181,13 +84,13 @@ def test_conversation_session_opens_closes_and_reads_back() -> None:
         "wanted": False,
         "connected": False,
     }
-    assert stream._session_wanted.is_set() is False
+    assert stream._gate._wanted.is_set() is False
 
     assert _rpc_call(app, "conversation.session", {"open": True})["result"] == {
         "wanted": True,
         "connected": False,
     }
-    assert stream._session_wanted.is_set() is True
+    assert stream._gate._wanted.is_set() is True
 
 
 def test_status_over_rpc_carries_session_wanted() -> None:
@@ -203,7 +106,7 @@ def test_status_over_rpc_carries_session_wanted() -> None:
     stream._init_settings_ui_if_needed()
     # No startup loop is running here; mark the gate parked directly (see the
     # identical comment in test_closing_and_opening_the_session_keeps_the_handler).
-    stream._session_parked.set()
+    stream._gate._parked.set()
 
     assert _rpc_call(app, "conversation.status")["result"]["session_wanted"] is True
     _rpc_call(app, "conversation.session", {"open": False})
@@ -464,142 +367,6 @@ def test_pose_without_a_movement_manager_reports_not_running() -> None:
     assert resp["error"]["data"]["reason"] == "not_running"
 
 
-@pytest.mark.asyncio
-async def test_close_session_keeps_closing_until_the_loop_actually_parks(
-    monkeypatch: Any,
-) -> None:
-    """A close landing while a session is being established must not be satisfied
-    by a single shutdown() call that has nothing yet to close.
-
-    _run_realtime_session assigns handler.connection only after the websocket
-    handshake and the first session.update; start_up() spends real time with
-    connection still None before that, including retry backoff sleeps. A close
-    arriving in that window finds shutdown()'s `if self.connection:` guard is a
-    no-op, so clearing the gate and calling shutdown() exactly once would let
-    that session finish establishing anyway, with the gate already reporting
-    closed -- audio would keep reaching the provider while the readback claims
-    otherwise. close_session must keep closing until the loop is actually
-    parked with nothing connected.
-    """
-    stream = _gate_stream()
-    stream.handler.connection = None  # unset until the fake start_up "connects"
-    stream._backend_retry_delay = 0.05  # keep the loop's own retry sleep short
-    monkeypatch.setattr(console_mod, "has_hf_realtime_target", lambda: True)
-
-    close_live_calls: list[str] = []
-    original_close_live_session = type(stream)._close_live_session
-
-    async def _counting_close_live_session(self: Any) -> None:
-        close_live_calls.append("close")
-        await original_close_live_session(self)
-
-    monkeypatch.setattr(type(stream), "_close_live_session", _counting_close_live_session)
-
-    entered_connecting = asyncio.Event()
-    session_ended = asyncio.Event()
-
-    async def _start_up() -> None:
-        entered_connecting.set()
-        # Simulate the handshake + session.update delay, during which the real
-        # handler's connection attribute is still None.
-        await asyncio.sleep(0.1)
-        stream.handler.connection = object()  # assigned only once "connected"
-        await session_ended.wait()
-        stream.handler.connection = None  # mirrors the real start_up's own `finally`
-
-    async def _shutdown() -> None:
-        # Mirrors handler.shutdown()'s own `if self.connection:` guard: nothing
-        # to close while still connecting.
-        if stream.handler.connection is not None:
-            stream.handler.connection = None
-            session_ended.set()
-
-    stream.handler.start_up = _start_up
-    stream.handler.shutdown = _shutdown
-
-    loop_task = asyncio.create_task(stream._run_handler_startup_loop())
-    await entered_connecting.wait()
-
-    # Land the close while the fake handshake is still in flight: connection is
-    # still None at this instant, so a single close attempt has nothing to close.
-    assert stream.handler.connection is None
-    result = await stream.close_session(timeout=2.0)
-
-    assert result is True
-    assert stream._session_wanted.is_set() is False
-    assert stream._session_parked.is_set() is True
-    assert stream._backend_connected() is False
-    assert len(close_live_calls) > 1  # the no-op attempt, and the one that closed
-
-    stream._stop_event.set()
-    stream._session_wanted.set()
-    loop_task.cancel()
-
-
-@pytest.mark.asyncio
-async def test_close_session_returns_false_when_it_cannot_settle() -> None:
-    """A close that cannot get the connection down and the loop parked within its
-    budget reports failure rather than claiming success it did not achieve.
-    """
-    stream = _gate_stream()
-    stream.handler.connection = object()  # never actually closes
-    stream.handler.shutdown = AsyncMock()  # does not touch handler.connection
-
-    result = await stream.close_session(timeout=0.1)
-
-    assert result is False
-    assert stream._session_wanted.is_set() is False  # the intent to close still recorded
-
-
-@pytest.mark.asyncio
-async def test_the_retry_sleep_wakes_when_the_session_gate_is_cleared() -> None:
-    """A voice-operated off switch cannot wait out a five-second retry delay."""
-    stream = _bare_stream()
-    stream._session_wanted.set()
-
-    task = asyncio.ensure_future(stream._sleep_until_gate_changes(5.0))
-    await _loop_turns(1)  # the sleep is parked on its waiters
-    assert not task.done()
-    stream._session_wanted.clear()
-    stream._session_gate_changed.set()
-    await _loop_turns(20)  # a few turns of the loop, not seconds: the 5 s delay is not waited out
-    assert task.done()
-
-
-@pytest.mark.asyncio
-async def test_close_session_settles_quickly_during_a_real_retry_sleep(
-    monkeypatch: Any,
-) -> None:
-    """The end-to-end promise: a close must not wait out a real retry delay.
-
-    Runs the real _run_handler_startup_loop(), with a start_up() that fails,
-    so the loop is genuinely parked inside its retry sleep at the real
-    BACKEND_RETRY_DELAY_SECONDS -- not a hand-set gate event and not a
-    shortened delay -- when close_session() is called.
-    """
-    stream = _gate_stream()
-    stream.handler.connection = None
-    stream.handler.shutdown = AsyncMock()
-    stream._backend_retry_delay = 5.0
-    monkeypatch.setattr(console_mod, "has_hf_realtime_target", lambda: True)
-
-    async def _failing_start_up() -> None:
-        raise RuntimeError("simulated connect failure")
-
-    stream.handler.start_up = _failing_start_up
-
-    loop_task = asyncio.create_task(stream._run_handler_startup_loop())
-    await asyncio.sleep(0.1)  # let the loop fail start_up() and enter the retry sleep
-
-    result = await asyncio.wait_for(stream.close_session(), timeout=1.0)
-
-    assert result is True
-
-    stream._stop_event.set()
-    stream._session_wanted.set()
-    loop_task.cancel()
-
-
 def test_rest_api_is_removed_in_favor_of_rpc() -> None:
     """The /api/v1 REST + SSE surface is gone; control is JSON-RPC over /rpc."""
     app = FastAPI()
@@ -730,12 +497,6 @@ def test_local_stream_launch_returns_without_starting_media_when_the_hf_target_i
     media.start_playing.assert_not_called()
 
 
-def _bare_stream() -> LocalStream:
-    """Return a LocalStream with a no-audio robot, enough for helper-method tests."""
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    return LocalStream(MagicMock(), robot)
-
-
 def _audio_robot(**media_attrs: Any) -> SimpleNamespace:
     """Return a robot whose media exposes only the attributes a test drives."""
     return SimpleNamespace(media=SimpleNamespace(audio=None, backend=None, **media_attrs))
@@ -794,341 +555,6 @@ async def _stop_fake_session_loop(
         await loop_task
     except asyncio.CancelledError:
         pass
-
-
-@pytest.mark.asyncio
-async def test_open_with_preroll_flushes_the_buffer_in_order(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Open with preroll and expect the buffer flushed in order, then emptied.
-
-    conversation.session {"open": true, "preroll": true} feeds the buffered
-    frames into the handler, in order, right after the connection comes up.
-    """
-    monkeypatch.setattr(console_mod, "has_hf_realtime_target", lambda: True)
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    handler = _FakeSessionHandler()
-    stream = LocalStream(handler, robot)
-    stream._session_wanted.clear()
-    stream._backend_retry_delay = 0.01
-
-    frame_a = (16000, np.full(4, 1, dtype=np.int16))
-    frame_b = (16000, np.full(4, 2, dtype=np.int16))
-    stream._microphone.pre_roll.append(frame_a)
-    stream._microphone.pre_roll.append(frame_b)
-
-    loop_task = asyncio.create_task(stream._run_handler_startup_loop())
-    try:
-        await stream.open_session(preroll=True)
-        await _wait_until(lambda: len(handler.received) >= 2)
-
-        assert [r for r, _ in handler.received] == [16000, 16000]
-        assert [s.tolist() for _, s in handler.received] == [
-            frame_a[1].tolist(),
-            frame_b[1].tolist(),
-        ]
-        assert len(stream._microphone.pre_roll._frames) == 0
-        assert stream._microphone.pre_roll.is_armed is False
-    finally:
-        await _stop_fake_session_loop(stream, handler, loop_task)
-
-
-@pytest.mark.asyncio
-async def test_preroll_frames_and_live_frames_arrive_in_one_unbroken_order(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Run record_loop and the startup loop concurrently, end to end.
-
-    With a real yielding handler.receive(), frames must still arrive strictly
-    in the order they were spoken -- pre-roll frames first, then whatever
-    record_loop produced while the connection was coming up and the flush
-    was draining, with nothing skipped, duplicated, or reordered.
-    """
-    monkeypatch.setattr(console_mod, "has_hf_realtime_target", lambda: True)
-    sample_rate = 16000
-    total_frames = 8
-    produced = {"n": 0}
-
-    robot = _audio_robot(
-        get_input_audio_samplerate=MagicMock(return_value=sample_rate), get_audio_sample=MagicMock()
-    )
-    handler = _FakeSessionHandler()
-    stream = LocalStream(handler, robot)
-    stream._session_wanted.clear()
-    stream._backend_retry_delay = 0.01
-
-    def _next_frame() -> np.ndarray | None:
-        # The first two frames arrive before the connection exists (the
-        # pre-roll); the rest arrive only once it does, so they exercise the
-        # "live frame during an active flush" path record_loop now guards.
-        if handler.connection is None and produced["n"] >= 2:
-            return None
-        tag = produced["n"]
-        produced["n"] += 1
-        if tag >= total_frames:
-            stream._stop_event.set()
-            return None
-        return np.full(4, tag, dtype=np.int16)
-
-    robot.media.get_audio_sample.side_effect = _next_frame
-
-    loop_task = asyncio.create_task(stream._run_handler_startup_loop())
-    record_task = asyncio.create_task(stream._microphone.listen())
-    try:
-        await _wait_until(lambda: produced["n"] >= 2)  # the pre-roll frames buffered
-        await stream.open_session(preroll=True)
-        await _wait_until(lambda: len(handler.received) >= total_frames)
-
-        tags = [int(samples[0]) for _, samples in handler.received]
-        assert tags == list(range(total_frames))
-    finally:
-        stream._stop_event.set()
-        handler.stopped.set()
-        for task in (loop_task, record_task):
-            task.cancel()
-            try:
-                await task
-            except asyncio.CancelledError:
-                pass
-
-
-@pytest.mark.asyncio
-async def test_open_without_preroll_discards_the_buffer(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Open a session without preroll and expect the buffer discarded, not flushed.
-
-    A session opened for any other reason has no authorisation for the two
-    seconds already buffered.
-    """
-    monkeypatch.setattr(console_mod, "has_hf_realtime_target", lambda: True)
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    handler = _FakeSessionHandler()
-    stream = LocalStream(handler, robot)
-    stream._session_wanted.clear()
-    stream._backend_retry_delay = 0.01
-    stream._microphone.pre_roll.append((16000, np.full(4, 9, dtype=np.int16)))
-
-    loop_task = asyncio.create_task(stream._run_handler_startup_loop())
-    try:
-        await stream.open_session()  # preroll defaults to False
-        await _wait_until(lambda: handler.started.is_set())
-        await _wait_until(lambda: len(stream._microphone.pre_roll._frames) == 0)
-
-        assert handler.received == []
-    finally:
-        await _stop_fake_session_loop(stream, handler, loop_task)
-
-
-@pytest.mark.asyncio
-async def test_the_apps_own_reconnect_does_not_flush(monkeypatch: pytest.MonkeyPatch) -> None:
-    """Expect no flush when the session ends on its own and the app reconnects.
-
-    The gate stays set through that reconnect -- it is not the wake word
-    opening a new session, so whatever has accumulated since must be
-    discarded, not flushed.
-    """
-    monkeypatch.setattr(console_mod, "has_hf_realtime_target", lambda: True)
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    handler = _FakeSessionHandler()
-    stream = LocalStream(handler, robot)
-    stream._session_wanted.clear()
-    stream._backend_retry_delay = 0.01
-    stream._microphone.pre_roll.append((16000, np.full(4, 1, dtype=np.int16)))
-
-    loop_task = asyncio.create_task(stream._run_handler_startup_loop())
-    try:
-        await stream.open_session(preroll=True)
-        await _wait_until(lambda: len(handler.received) >= 1)
-        assert stream._microphone.pre_roll.is_armed is False  # consumed by the first connect
-
-        # The realtime side ends the session on its own -- not a
-        # close_session() call, so the gate (_session_wanted) is never
-        # touched, unlike a deliberate close/reopen.
-        handler.started.clear()
-        handler.stopped.set()
-        await _wait_until(lambda: handler.connection is None)
-        handler.stopped.clear()
-        assert stream._session_wanted.is_set() is True  # gate untouched
-
-        stream._microphone.pre_roll.append((16000, np.full(4, 2, dtype=np.int16)))
-        await _wait_until(lambda: handler.started.is_set())
-        await _wait_until(lambda: len(stream._microphone.pre_roll._frames) == 0)
-
-        assert len(handler.received) == 1  # the second frame was never flushed
-    finally:
-        await _stop_fake_session_loop(stream, handler, loop_task)
-
-
-@pytest.mark.asyncio
-async def test_preroll_on_an_already_open_session_arms_nothing(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Expect preroll=True on an already-open gate to be a no-op for the flag.
-
-    An already-open session has no "before it connected" left to authorise.
-    If it armed the flag anyway, a later reconnect after this session ends on
-    its own would flush audio the wake word never asked for, which is
-    exactly what the "app's own reconnect" case above forbids.
-    """
-    monkeypatch.setattr(console_mod, "has_hf_realtime_target", lambda: True)
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    handler = _FakeSessionHandler()
-    stream = LocalStream(handler, robot)  # gate starts open (the default)
-    stream._backend_retry_delay = 0.01
-
-    loop_task = asyncio.create_task(stream._run_handler_startup_loop())
-    try:
-        await _wait_until(lambda: handler.started.is_set())
-
-        await stream.open_session(preroll=True)  # already open: must not arm anything
-        assert stream._microphone.pre_roll.is_armed is False
-
-        stream._microphone.pre_roll.append((16000, np.full(4, 7, dtype=np.int16)))
-
-        # The session ends on its own and the app reconnects.
-        handler.started.clear()
-        handler.stopped.set()
-        await _wait_until(lambda: handler.connection is None)
-        handler.stopped.clear()
-
-        await _wait_until(lambda: handler.started.is_set())
-        await _wait_until(lambda: len(stream._microphone.pre_roll._frames) == 0)
-
-        assert handler.received == []  # nothing was ever flushed
-    finally:
-        await _stop_fake_session_loop(stream, handler, loop_task)
-
-
-class _FlakySessionHandler(_FakeSessionHandler):
-    """Fails the first start_up() attempt before ever connecting, then behaves normally."""
-
-    def __init__(self) -> None:
-        super().__init__()
-        self.attempts = 0
-
-    async def start_up(self) -> None:
-        self.attempts += 1
-        if self.attempts == 1:
-            raise RuntimeError("transient connect failure")
-        await super().start_up()
-
-
-@pytest.mark.asyncio
-async def test_a_failed_connect_does_not_leave_the_flush_flag_armed_for_the_retry(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """The authorisation covers the attempt open_session(preroll=True) caused.
-
-    If that attempt fails before handler.connection is ever set, a later
-    retry must not inherit the flag and flush whatever has accumulated by
-    the time it connects -- that connection was never actually asked for.
-    """
-    monkeypatch.setattr(console_mod, "has_hf_realtime_target", lambda: True)
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    handler = _FlakySessionHandler()
-    stream = LocalStream(handler, robot)
-    stream._session_wanted.clear()
-    stream._backend_retry_delay = 0.01
-    stream._microphone.pre_roll.append((16000, np.full(4, 4, dtype=np.int16)))
-
-    loop_task = asyncio.create_task(stream._run_handler_startup_loop())
-    try:
-        await stream.open_session(preroll=True)
-        await _wait_until(lambda: handler.attempts >= 1)
-        await _wait_until(
-            lambda: stream._microphone.pre_roll.is_armed is False
-        )  # cleared despite the failure
-
-        await _wait_until(lambda: handler.started.is_set())  # the retry connects
-        await _wait_until(
-            lambda: len(stream._microphone.pre_roll._frames) == 0
-        )  # discarded, not flushed
-
-        assert handler.received == []
-        assert handler.attempts >= 2
-    finally:
-        await _stop_fake_session_loop(stream, handler, loop_task)
-
-
-@pytest.mark.asyncio
-async def test_mute_then_reopen_with_preroll_flushes_only_post_unmute_audio(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """End-to-end: audio buffered before a mute must never reach the handler.
-
-    Not directly, and not through a later preroll flush either -- only audio
-    buffered after the unmute may.
-    """
-    monkeypatch.setattr(console_mod, "has_hf_realtime_target", lambda: True)
-    sample_rate = 16000
-    app = FastAPI()
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    handler = _FakeSessionHandler()
-    stream = LocalStream(handler, robot, settings_app=app)
-    stream._init_settings_ui_if_needed()
-    stream._session_wanted.clear()
-    stream._backend_retry_delay = 0.01
-
-    # Pre-mute audio buffers while disconnected (AMBIENT); then the mic is
-    # muted over the real /rpc verb, which clears it.
-    stream._microphone.pre_roll.append((sample_rate, np.full(4, 1, dtype=np.int16)))
-    assert _rpc_call(app, "conversation.mic", {"muted": True})["result"] == {"muted": True}
-
-    loop_task = asyncio.create_task(stream._run_handler_startup_loop())
-    try:
-        await stream.open_session(preroll=True)  # the wake word, still muted
-        await _wait_until(lambda: handler.started.is_set())
-        await _wait_until(lambda: stream._microphone.pre_roll.is_armed is False)
-        assert handler.received == []  # nothing pre-mute was ever flushed
-
-        # Back to AMBIENT, unmute over the real /rpc verb, fresh audio
-        # buffers, wake word again.
-        assert await stream.close_session() is True
-        assert _rpc_call(app, "conversation.mic", {"muted": False})["result"] == {"muted": False}
-        stream._microphone.pre_roll.append((sample_rate, np.full(4, 2, dtype=np.int16)))
-        handler.stopped.clear()
-        await stream.open_session(preroll=True)
-        await _wait_until(lambda: len(handler.received) >= 1)
-
-        tags = [int(s[0]) for _, s in handler.received]
-        assert tags == [2]  # only the post-unmute frame, never the pre-mute one
-    finally:
-        await _stop_fake_session_loop(stream, handler, loop_task)
-
-
-@pytest.mark.asyncio
-async def test_closing_the_session_clears_the_preroll_buffer() -> None:
-    """Closing the session clears the buffer -- and cancels any pending flush."""
-    stream = _gate_stream()
-    stream.handler.shutdown = AsyncMock()
-    stream._session_parked.set()
-    stream._microphone.pre_roll.append((16000, np.zeros(4, dtype=np.int16)))
-    stream._microphone.pre_roll.is_armed = True
-
-    await stream.close_session()
-
-    assert len(stream._microphone.pre_roll._frames) == 0
-    assert stream._microphone.pre_roll.is_armed is False
-
-
-def test_conversation_session_open_without_preroll_is_unchanged() -> None:
-    """Expect a caller that omits 'preroll' to get the prior behaviour byte for byte.
-
-    Omitting the parameter must also never arm the pre-roll flush.
-    """
-    app = FastAPI()
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    handler = MagicMock()
-    handler.connection = None
-    handler.shutdown = AsyncMock()
-    stream = LocalStream(handler, robot, settings_app=app)
-    stream._init_settings_ui_if_needed()
-    stream._session_parked.set()
-    stream._session_wanted.clear()
-
-    result = _rpc_call(app, "conversation.session", {"open": True})["result"]
-
-    assert result == {"wanted": True, "connected": False}
-    assert stream._microphone.pre_roll.is_armed is False
 
 
 def test_close_without_running_loop_stops_media() -> None:
@@ -1288,7 +714,7 @@ def test_a_parked_start_has_no_session_wanted(monkeypatch: pytest.MonkeyPatch) -
     app = FastAPI()
     stream = LocalStream(MagicMock(), _audio_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
-    assert not stream._session_wanted.is_set()
+    assert not stream._gate._wanted.is_set()
     assert _rpc_call(app, "conversation.session")["result"]["wanted"] is False
 
 
@@ -1457,25 +883,37 @@ def test_a_bad_dance_is_refused_and_moves_nothing(params: dict[str, Any], reason
     stream._robot.disable_wobbling.assert_not_called()
 
 
-def test_the_session_verb_passes_the_anchor() -> None:
-    _stream, _manager, app = _pose_stream()
-    stream = _stream
-    seen = {}
+@pytest.mark.parametrize(
+    ("asked", "opening"),
+    [
+        ({}, TalkOpening()),
+        ({"greet": True}, TalkOpening()),  # an older companion's key, not refused
+        (
+            {"preroll": True, "preroll_anchor_ago": 0.7, "glance": True},
+            TalkOpening(sends_pre_roll=True, anchor_seconds_ago=0.7, glances=True),
+        ),
+        ({"preroll": True, "preroll_anchor_ago": "x"}, TalkOpening(sends_pre_roll=True)),
+        ({"preroll": True, "preroll_anchor_ago": 11.0}, TalkOpening(sends_pre_roll=True)),
+    ],
+)
+def test_the_session_verb_says_what_the_open_asks_for(
+    asked: dict[str, Any], opening: TalkOpening
+) -> None:
+    stream, _manager, app = _pose_stream()
+    openings: list[TalkOpening] = []
+    stream._gate.open = openings.append
+    assert "error" not in _rpc_call(app, "conversation.session", {"open": True, **asked})
+    assert openings == [opening]
 
-    async def open_session(
-        *, preroll: bool = False, anchor_ago: float | None = None, glance: bool = False
-    ) -> None:
-        seen.update(preroll=preroll, anchor_ago=anchor_ago)
 
-    stream.open_session = open_session
-    _rpc_call(
-        app, "conversation.session", {"open": True, "preroll": True, "preroll_anchor_ago": 0.7}
-    )
-    assert seen == {"preroll": True, "anchor_ago": 0.7}
-    _rpc_call(
-        app, "conversation.session", {"open": True, "preroll": True, "preroll_anchor_ago": "x"}
-    )
-    assert seen == {"preroll": True, "anchor_ago": None}
+def test_the_glance_verb_glances() -> None:
+    stream, _manager, app = _pose_stream()
+
+    async def glance() -> dict[str, object]:
+        return {"glanced": True}
+
+    stream.glance = glance
+    assert _rpc_call(app, "conversation.glance")["result"] == {"glanced": True}
 
 
 # --- glances (the owner, 2026-10-06): a frame into the session, with no response ---
@@ -1536,13 +974,12 @@ async def test_the_preroll_goes_in_before_the_glance_at_open(
     handler.deps = SimpleNamespace(camera_enabled=True)
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
     stream = LocalStream(handler, robot)
-    stream._session_wanted.clear()
-    stream._backend_retry_delay = 0.01
+    stream._gate._wanted.clear()
     stream._microphone.pre_roll.append((16000, np.zeros(1600, dtype=np.int16)))
 
-    loop_task = asyncio.create_task(stream._run_handler_startup_loop())
+    loop_task = asyncio.create_task(stream._gate.run())
     try:
-        await stream.open_session(preroll=True, glance=True)
+        stream._gate.open(TalkOpening(sends_pre_roll=True, glances=True))
         image = "image:" + base64.b64encode(b"jpg").decode()
         await _wait_until(lambda: image in events)
         assert events[0] == "audio"
@@ -1568,23 +1005,6 @@ async def test_a_glance_needs_a_session_and_a_usable_frame(monkeypatch: pytest.M
     handler.deps.camera_enabled = False
     assert (await stream.glance())["glanced"] is False
     assert events == ["image:" + base64.b64encode(b"jpg").decode()]
-
-
-def test_the_glance_verb_and_the_session_flag() -> None:
-    _stream, _manager, app = _pose_stream()
-    seen: dict[str, Any] = {}
-
-    async def open_session(**kwargs: Any) -> None:
-        seen.update(kwargs)
-
-    async def glance() -> dict[str, object]:
-        return {"glanced": True}
-
-    _stream.open_session = open_session
-    _stream.glance = glance
-    _rpc_call(app, "conversation.session", {"open": True, "preroll": True, "glance": True})
-    assert seen["glance"] is True
-    assert _rpc_call(app, "conversation.glance", {})["result"] == {"glanced": True}
 
 
 def test_the_cue_loads_the_library_off_the_apps_loop(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -1837,7 +1257,7 @@ def test_a_session_close_over_the_rpc_runs_on_the_handlers_loop() -> None:
         seen.append(_loop_of_this_call())
 
     stream.handler.shutdown = shutdown
-    stream._session_parked.set()  # the startup loop is parked: one close settles it
+    stream._gate._parked.set()  # the startup loop is parked: one close settles it
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     try:
@@ -1852,12 +1272,12 @@ def test_a_session_open_over_the_rpc_runs_on_the_handlers_loop() -> None:
     """The open's gate set is handler state: set on the handler's loop."""
     stream, _manager, app = _pose_stream()
     seen: list[asyncio.AbstractEventLoop | None] = []
-    stream._speaker.refresh_if_idle = lambda: seen.append(_loop_of_this_call())
-    stream._session_wanted.clear()  # closed: this open opens it
+    stream._microphone.pre_roll.arm = lambda _anchor: seen.append(_loop_of_this_call())
+    stream._gate._wanted.clear()  # closed: this open opens it
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     try:
-        response = _rpc_call(app, "conversation.session", {"open": True})
+        response = _rpc_call(app, "conversation.session", {"open": True, "preroll": True})
     finally:
         _stop_loop(loop, thread)
     assert response["result"]["wanted"] is True
@@ -1874,12 +1294,12 @@ def test_a_close_before_the_handlers_loop_is_known_does_not_break_later_closes()
 
     async def shutdown() -> None:
         # The startup loop parks just after the close's first check.
-        asyncio.get_running_loop().call_soon(stream._session_parked.set)
+        asyncio.get_running_loop().call_soon(stream._gate._parked.set)
 
     stream.handler.shutdown = shutdown
     stream._asyncio_loop = None
     early = _rpc_call(app, "conversation.session", {"open": False})
-    stream._session_parked.clear()
+    stream._gate._parked.clear()
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     try:
@@ -2150,21 +1570,6 @@ def test_a_note_whose_session_closes_mid_hop_is_a_graceful_result() -> None:
     response = _rpc_call(app, "conversation.note", {"text": "x"})
 
     assert response.get("result") == {"queued": False, "reason": "no session"}
-
-
-def test_the_session_verb_ignores_a_greet_key_from_an_older_companion() -> None:
-    """Ticket 217: the opener is gone; a `greet` still sent is ignored, not refused."""
-    stream, _manager, app = _pose_stream()
-    seen: list[dict[str, Any]] = []
-
-    async def open_session(**kw: Any) -> None:
-        seen.append(kw)
-
-    stream.open_session = open_session
-    for greet in (False, True, "yes"):
-        response = _rpc_call(app, "conversation.session", {"open": True, "greet": greet})
-        assert "error" not in response
-    assert all("greet" not in kw for kw in seen) and len(seen) == 3
 
 
 # --- the companion's audio audit, 2026-10-09 -------------------------------------------------
@@ -2499,21 +1904,6 @@ def test_a_new_session_forgets_the_last_turn_state() -> None:
     stream._last_turn_state = "thinking"
     stream._dispatch_session("started")
     assert stream._last_turn_state is None
-
-
-@pytest.mark.asyncio
-async def test_an_open_on_a_live_connection_sends_the_instructions_again() -> None:
-    """The companion, 10-29: back-to-back sessions share one connection, and the second kept
-    the instructions (the memory block) sent before the first one's words."""
-    from unittest.mock import MagicMock
-
-    stream = _gate_stream()
-    stream._session_wanted.set()
-    stream.handler.want_instructions = MagicMock()
-    await stream.open_session()  # only the wish is marked: no websocket write from this thread
-    stream.handler.want_instructions.assert_called_once_with(
-        "a session opened on a live connection"
-    )
 
 
 @pytest.mark.asyncio

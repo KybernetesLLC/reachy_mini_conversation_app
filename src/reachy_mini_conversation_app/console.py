@@ -2,7 +2,6 @@
 
 import asyncio
 import base64
-import contextlib
 import inspect
 import logging
 import math
@@ -17,10 +16,11 @@ from typing import Any
 import gi
 import numpy as np
 from reachy_companion.body.movement.dances import start_dance
-from reachy_companion.base.loops import stops_within
+from reachy_companion.base.loops import is_set_within
 from reachy_companion.speech.microphone import Microphone, MicrophoneLinks
 from reachy_companion.speech.pre_roll import BUFFER_SECONDS
 from reachy_companion.speech.speaker import Speaker, SpeakerLinks
+from reachy_companion.speech.talk_gate import TalkGate, TalkGateLinks, TalkOpening
 from reachy_mini import ReachyMini
 from reachy_mini.apps.jsonrpc_server import JsonRpcServer
 from reachy_mini.io.jsonrpc import JsonRpcError
@@ -101,10 +101,6 @@ def _held_body_yaw(value: object) -> float:
     return yaw
 
 
-BACKEND_RETRY_DELAY_SECONDS = 5.0
-_PREROLL_POLL_INTERVAL_S = 0.01
-
-
 def _anchor_ago(value: object) -> float | None:
     """Read conversation.session's ``preroll_anchor_ago``.
 
@@ -136,22 +132,6 @@ class LocalStream:
         """
         self._robot = robot
         self._stop_event = asyncio.Event()
-        # Session control. The gate decides whether the supervising loop below may
-        # open a realtime session at all. It starts set, so an untouched start is
-        # upstream's behaviour exactly.
-        self._session_wanted = asyncio.Event()
-        self._session_wanted.set()
-        # The companion (R-36): an app the supervisor starts on its own starts
-        # parked, so it opens no session and says nothing until asked.
-        if not startup.session_on_start():
-            self._session_wanted.clear()
-        # How often the startup loop, parked with the session closed on purpose, wakes to
-        # look at the stop event.
-        self._parked_wake_seconds = 60.0
-        # Set while the startup loop is parked at the gate with no session open.
-        # close_session waits for it, because clearing the gate alone does not
-        # close a session that is still being established.
-        self._session_parked = asyncio.Event()
         # conversation.audio_health: each frame's time and level, over the last few seconds.
         self._recent_frames: deque[tuple[float, float]] = deque()
         self._user_level: float | None = None  # the last frame's, for the level meter
@@ -164,7 +144,7 @@ class LocalStream:
             handler,
             SpeakerLinks(
                 is_capture_on=lambda: self._microphone.is_capture_on,
-                is_talk_open=lambda: self._session_wanted.is_set() or self._backend_connected(),
+                is_talk_open=lambda: self._gate.is_wanted or self._gate.is_connected(),
                 on_played=lambda voice: self._emit_level("assistant", voice),
             ),
             stopping=self._stop_event,
@@ -173,7 +153,7 @@ class LocalStream:
             robot,
             handler,
             MicrophoneLinks(
-                is_connected=self._backend_connected,
+                is_connected=lambda: self._gate.is_connected(),
                 run_on_loop=self._run_on_handler_loop_soon,
                 on_capture_on=self._speaker.note_new_stream,
                 on_capture_off=self._end_user_turn_soon,
@@ -184,20 +164,24 @@ class LocalStream:
             stopping=self._stop_event,
             is_capture_on=startup.capture_on_start(),
         )
-        # The companion's glance at a session's open: one fresh frame added at
-        # connect, beside the pre-roll flush, so the first response sees the room.
-        self._glance_on_connect = False
-        # Set whenever _session_wanted changes, so the retry sleep can wake on a
-        # close the way it already wakes on a restart request. Separate from
-        # _session_wanted itself because the sleep must wake on *clearing* it, and
-        # an asyncio.Event cannot be waited on for the cleared state.
-        self._session_gate_changed = asyncio.Event()
+        self._gate = TalkGate(
+            handler,
+            self._microphone,
+            TalkGateLinks(
+                has_backend=lambda: has_hf_realtime_target(),
+                on_open=self._speaker.refresh_if_idle,
+                start_glance=self._start_glance_at_open,
+            ),
+            stopping=self._stop_event,
+            # The companion (R-36): an app the supervisor starts on its own starts
+            # parked, so it opens no session and says nothing until asked.
+            is_wanted=startup.session_on_start(),
+        )
         self._tasks: list[asyncio.Task[None]] = []
         self._settings_app: FastAPI | None = settings_app
         self._instance_path: str | None = instance_path
         self._settings_initialized = False
         self._asyncio_loop = None
-        self._backend_retry_delay = BACKEND_RETRY_DELAY_SECONDS
         # JSON-RPC control surface (mounted at /rpc in _init_settings_ui_if_needed).
         # Notifications (conversation.turn/phase/transcript/activity) are pushed
         # here from activity + transcripts. Survives handler rebuilds (mounted once).
@@ -388,14 +372,6 @@ class LocalStream:
                 self._last_turn_state = state
                 self._rpc.broadcast_threadsafe("conversation.turn", {"state": state})
 
-    def _backend_connected(self) -> bool:
-        """Return whether the active handler currently has a realtime connection."""
-        try:
-            handler_state = vars(self.handler)
-        except TypeError:
-            handler_state = {}
-        return handler_state.get("connection") is not None
-
     async def _queue_dance(self, params: dict[str, object]) -> dict[str, object]:
         """conversation.dance's body (the RPC above)."""
         manager = self._movement_manager()
@@ -477,84 +453,6 @@ class LocalStream:
         """Return the active handler's movement manager, if any."""
         return getattr(getattr(self.handler, "deps", None), "movement_manager", None)
 
-    async def _sleep_until_gate_changes(self, delay: float) -> None:
-        """Sleep for a retry interval, waking early on a session close.
-
-        Waking on the session gate cuts a deliberate close from about 5.3 s to
-        about the 0.65 s the connection actually takes, which is what a
-        voice-operated microphone switch needs.
-        """
-        if not self._session_wanted.is_set():
-            return
-        self._session_gate_changed.clear()
-        try:
-            await asyncio.wait_for(self._session_gate_changed.wait(), timeout=delay)
-        except TimeoutError:
-            pass
-
-    async def _await_session_wanted(self) -> None:
-        """Park the startup loop while the realtime session is closed on request."""
-        if self._session_wanted.is_set():
-            return
-        self._session_parked.set()
-        logger.info("Realtime session closed on request; waiting for conversation.session.")
-        try:
-            while not self._stop_event.is_set() and not self._session_wanted.is_set():
-                try:
-                    await asyncio.wait_for(
-                        self._session_wanted.wait(),
-                        timeout=self._parked_wake_seconds,
-                    )
-                except TimeoutError:
-                    pass
-        finally:
-            self._session_parked.clear()
-
-    async def open_session(
-        self,
-        *,
-        preroll: bool = False,
-        anchor_ago: float | None = None,
-        glance: bool = False,
-    ) -> None:
-        """Let the startup loop open a realtime session, and wake it now.
-
-        ``preroll=True`` marks the connection this opens as one a wake word
-        authorised: the pre-roll buffer's couple of seconds of audio, spoken
-        before the session finished connecting, are fed into the handler the
-        moment it does, so a name and the command that follows it in the same
-        breath are not lost. Any other open leaves that audio to be discarded,
-        unflushed, at that same moment.
-
-        Only a call that actually opens a closed gate can arm this. A session
-        that is already open or connecting has no "before it connected" left
-        to authorise, so ``preroll=True`` on one is a no-op -- not a promise
-        to flush whatever accumulates next, which could otherwise leak into
-        an unrelated later reconnect.
-
-        The authorisation covers exactly one connection attempt: the one this
-        call causes. If that attempt fails before ever connecting, it is
-        consumed anyway rather than carried over -- a later retry, or a
-        handler rebuilt for an unrelated reason, connects with the flag
-        already cleared, and needs a fresh ``preroll=True`` call of its own
-        to flush anything.
-        """
-        if self._session_wanted.is_set():
-            # A session opening on the live connection (10-29): its instructions go again at the
-            # next reply's end, on the handler's own loop, so the memory block carries what was
-            # said since it connected. Only the wish is marked here (this may be the RPC thread).
-            want = getattr(self.handler, "want_instructions", None)  # every ConversationHandler
-            if want is not None:
-                want("a session opened on a live connection")
-            return
-        self._glance_on_connect = glance
-        if preroll:
-            self._microphone.pre_roll.arm(anchor_ago)
-        logger.info("Realtime session open requested.")
-        self._speaker.refresh_if_idle()
-        self._session_wanted.set()
-        self._session_gate_changed.set()
-
     async def _on_handler_loop(self, coro: Any) -> Any:
         """Run `coro` on the handler's own loop, from any loop.
 
@@ -592,7 +490,7 @@ class LocalStream:
         glance at a session's open, judged against the first reply (the cold-open
         brief, 2026-10-17).
         """
-        if not self._backend_connected():
+        if not self._gate.is_connected():
             return {"glanced": False, "reason": "no session"}
         deps = getattr(self.handler, "deps", None)
         if deps is not None and not getattr(deps, "camera_enabled", True):
@@ -633,66 +531,11 @@ class LocalStream:
             return {"glanced": False, "reason": "the session changed"}
         return {"glanced": True}
 
-    async def close_session(self, timeout: float = 15.0) -> bool:
-        """Close the realtime session and keep it closed until asked to reopen.
-
-        Returns True once the startup loop is parked at the gate with no
-        connection open. Clearing the gate is not enough on its own: the loop
-        checks it once per iteration, and _run_realtime_session assigns
-        self.connection only after the websocket handshake and the first
-        session.update, so a close arriving while a session is being established
-        has nothing to close and the loop would go on to run that session with
-        the gate clear. Keep closing until the loop has actually parked.
-        """
-        logger.info("Realtime session close requested.")
-        self._session_wanted.clear()
-        self._session_gate_changed.set()
-        self._reset_preroll()
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        await self._close_live_session()
-        while True:
-            if self._session_parked.is_set() and not self._backend_connected():
-                return True
-            if loop.time() >= deadline:
-                logger.warning(
-                    "Session close did not settle within %.0f s; connected=%s parked=%s",
-                    timeout,
-                    self._backend_connected(),
-                    self._session_parked.is_set(),
-                )
-                return False
-            # Polled, not awaited: a close before launch() records the handler's loop runs on
-            # the RPC server's, and waiting there would bind the Event to that loop for good.
-            await asyncio.sleep(0.2)
-            if self._backend_connected():
-                await self._close_live_session()
-
-    async def _close_live_session(self) -> None:
-        """Drop the live realtime connection so start_up() returns.
-
-        Also drops anything still queued for the response sender. The handler's
-        shutdown() drains output_queue but not the reply queue, and the sender
-        runs while there is a connection — so a close in the middle of a turn
-        leaves a response.create() sitting in the queue for the *next* session's
-        sender to fire the moment it starts. The robot would speak unprompted
-        after the microphone had been switched off and on again.
-        """
-        try:
-            await self.handler.shutdown()
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.debug("Handler shutdown ignored while closing the session: %s", e)
-        dropped = self.handler.drop_waiting_replies()
-        if dropped:
-            logger.info("Dropped %d queued response(s) on session close.", dropped)
-
     def _backend_connection_status(self) -> dict[str, object]:
         """Return whether the backend is connected and whether a session is wanted."""
         return {
-            "backend_connected": self._backend_connected(),
-            "session_wanted": self._session_wanted.is_set(),
+            "backend_connected": self._gate.is_connected(),
+            "session_wanted": self._gate.is_wanted,
         }
 
     def _start_media_if_wanted(self) -> None:
@@ -928,21 +771,17 @@ class LocalStream:
         async def _rpc_session(params: dict[str, object]) -> dict[str, object]:
             if "open" in params:
                 if bool(params["open"]):
-                    # On the handler's loop (L10): close's shutdown() writes the websocket, and
-                    # the gate's clear and shutdown's flag are then one step on the loop that
-                    # starts the next session.
-                    await self._on_handler_loop(
-                        self.open_session(
-                            preroll=bool(params.get("preroll", False)),
-                            anchor_ago=_anchor_ago(params.get("preroll_anchor_ago")),
-                            glance=params.get("glance") is True,
-                        )
+                    opening = TalkOpening(
+                        sends_pre_roll=bool(params.get("preroll", False)),
+                        anchor_seconds_ago=_anchor_ago(params.get("preroll_anchor_ago")),
+                        glances=params.get("glance") is True,
                     )
+                    await self._call_on_handler_loop(lambda: self._gate.open(opening))
                 else:
-                    await self._on_handler_loop(self.close_session())
+                    await self._on_handler_loop(self._gate.close())
             return {
-                "wanted": self._session_wanted.is_set(),
-                "connected": self._backend_connected(),
+                "wanted": self._gate.is_wanted,
+                "connected": self._gate.is_connected(),
             }
 
         @rpc.method("conversation.capture")  # type: ignore[untyped-decorator]
@@ -1168,55 +1007,11 @@ class LocalStream:
 
         self._settings_initialized = True
 
-    async def _settle_preroll_on_connect(self) -> None:
-        """Wait for the next connection, then flush or discard the pre-roll buffer.
-
-        Runs alongside one handler.start_up() attempt. Once a connection comes
-        up, the buffer is fed into the handler, in order, if open_session()
-        marked this connection for it; otherwise it is discarded unflushed.
-
-        Wrapped in one try/finally covering the whole method, so the buffer
-        and the flag are reset on every exit -- not just a successful flush
-        or discard, but also a stop, or this task being cancelled while still
-        waiting for a connection that never came (start_up() failed before
-        handler.connection was ever set). Without that, an attempt that never
-        connects would leave the flag armed for whichever later retry, or
-        handler rebuilt for an unrelated reason, happens to connect next --
-        authorising a flush that connection was never actually asked for.
-
-        Drains left-to-right until the buffer is genuinely empty, not just
-        however many frames were there when the connection came up: while a
-        flush is in flight, record_loop queues live frames behind it (see
-        record_loop) instead of sending them directly, so whatever arrives
-        during the drain is caught here too, in order, rather than racing the
-        drain's own handler.receive() calls to the handler. Each frame is
-        also checked against its own arrival time and dropped, unsent, if it
-        has sat in the buffer longer than PREROLL_SECONDS -- the duration
-        bound only limits how much audio accumulates, not how long any of it
-        has been waiting, so a long gap with nothing new to trim the buffer
-        (a mute, a stretch of silence) would otherwise let stale audio ride
-        along into a much later flush.
-        """
-        try:
-            while not self._backend_connected():
-                if self._stop_event.is_set():
-                    return
-                await asyncio.sleep(_PREROLL_POLL_INTERVAL_S)
-
-            if self._glance_on_connect:
-                # The cold-open brief (2026-10-17): the glance runs beside the pre-roll
-                # flush, not ahead of it, so the person's words reach the server about
-                # 1.1 s sooner. Its frame lands long before the first reply can be
-                # created; the handler logs the margin either way.
-                self._glance_on_connect = False
-                glance = asyncio.ensure_future(self._glance_at_open())
-                self._background.add(glance)
-                glance.add_done_callback(self._background.discard)
-
-            if self._microphone.pre_roll.is_armed:
-                await self._microphone.send_pre_roll()
-        finally:
-            self._reset_preroll()
+    def _start_glance_at_open(self) -> None:
+        """Start the glance at a session's open, on the handler's loop."""
+        glance = asyncio.ensure_future(self._glance_at_open())
+        self._background.add(glance)
+        glance.add_done_callback(self._background.discard)
 
     async def _glance_at_open(self) -> None:
         """Glance at a wake's open, beside the pre-roll flush.
@@ -1233,53 +1028,6 @@ class LocalStream:
             logger.info("Glance at open: %s", result)
         else:
             logger.warning("No glance at open: %s", result.get("reason"))
-
-    async def _run_handler_startup_loop(self) -> None:
-        """Start the realtime handler and keep settings UI alive after backend failures."""
-        while not self._stop_event.is_set():
-            await self._await_session_wanted()
-            if self._stop_event.is_set():
-                return
-            if not has_hf_realtime_target():
-                await self._sleep_until_gate_changes(0.5)
-                continue
-
-            preroll_watch = asyncio.ensure_future(self._settle_preroll_on_connect())
-            try:
-                await self.handler.start_up()
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.warning(
-                    "Backend failed to start: %s. retrying in %.1f seconds.",
-                    e,
-                    self._backend_retry_delay,
-                    exc_info=logger.isEnabledFor(logging.DEBUG),
-                )
-            else:
-                if self._stop_event.is_set():
-                    return
-                logger.info(
-                    "Backend session ended. retrying in %.1f seconds.",
-                    self._backend_retry_delay,
-                )
-            finally:
-                preroll_watch.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await preroll_watch
-                if not self._backend_connected():
-                    # Safety net alongside _settle_preroll_on_connect's own
-                    # try/finally: if start_up() fails (or is cancelled)
-                    # before ever yielding control -- a purely synchronous
-                    # failure -- preroll_watch can be cancelled before it has
-                    # run a single line of its own body, including its
-                    # finally, so it never gets the chance to consume the
-                    # flag itself. Idempotent with that reset when the
-                    # watcher did run (this attempt's flag is already False
-                    # by then); the fix only when it did not.
-                    self._microphone.pre_roll.disarm()
-
-            await self._sleep_until_gate_changes(self._backend_retry_delay)
 
     def launch(self) -> None:
         """Start the recorder/player and run the async processing loops.
@@ -1319,9 +1067,7 @@ class LocalStream:
             loop = asyncio.get_running_loop()
             self._asyncio_loop = loop  # type: ignore[assignment]
             # Connect the backend first so it overlaps the warmup and audio config below.
-            handler_task = asyncio.create_task(
-                self._run_handler_startup_loop(), name="realtime-handler"
-            )
+            handler_task = asyncio.create_task(self._gate.run(), name="realtime-handler")
             self._tasks = [handler_task]
             await asyncio.gather(
                 asyncio.sleep(1),  # give the pipelines time to start
@@ -1466,11 +1212,6 @@ class LocalStream:
             "rms_5s": float(np.mean(recent)) if recent else 0.0,
         }
 
-    def _reset_preroll(self) -> None:
-        """Discard the pre-roll buffer and cancel any pending flush."""
-        self._microphone.pre_roll.reset()
-        self._glance_on_connect = False
-
     def _tell_stall_over(self, waited: float) -> None:
         """Tell the companion that a stalled send returned, if it was told of the stall."""
         if self._send_stall_told:
@@ -1488,7 +1229,7 @@ class LocalStream:
         The record loop waits behind it, so no frames are read: without this the companion
         takes the silence for a deaf microphone (2026-11-05).
         """
-        while not await stops_within(interval_s, self._stop_event):
+        while not await is_set_within(interval_s, self._stop_event):
             since = self._microphone.sending_since
             if since is None:
                 continue
