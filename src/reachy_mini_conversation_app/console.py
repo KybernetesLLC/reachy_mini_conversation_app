@@ -367,8 +367,9 @@ class LocalStream:
         tool_call_setter = getattr(self.handler, "set_tool_call_observer", None)
         if callable(tool_call_setter):
             tool_call_setter(self._dispatch_tool_call)
-        if hasattr(self.handler, "on_sight"):
-            self.handler.on_sight = self._dispatch_sight
+        observers = getattr(self.handler, "observers", None)
+        if observers is not None:
+            observers.sight = self._dispatch_sight
         if hasattr(self.handler, "on_thought_reply"):
             self.handler.on_thought_reply = self._dispatch_thought_reply
         if hasattr(self.handler, "parts_source"):  # the companion's parts, for the writer
@@ -865,11 +866,11 @@ class LocalStream:
             logger.info("Glance: a frame added to the session (luma %s)", luma)
             if at_open and callable(getattr(handler, "open_glance_in", None)):
                 handler.open_glance_in()
-            note_image = getattr(handler, "note_image", None)
-            if callable(note_image):
+            observers = getattr(handler, "observers", None)
+            if observers is not None:
                 # The inner monologue (2026-10-07): a note to itself of the same frame,
                 # written by the companion since 2026-10-17.
-                note_image(b64, "glance")
+                observers.hand_over_sight(b64, "glance")
             return True
 
         # The sends go on the handler's loop: this runs on the RPC server's.

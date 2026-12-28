@@ -2394,7 +2394,7 @@ async def test_a_glance_also_hands_its_frame_over_for_a_sight_note(
     def note_image(b64: str, source: str) -> None:
         events.append(f"note:{source}:{b64}")
 
-    handler.note_image = note_image
+    handler.observers = SimpleNamespace(hand_over_sight=note_image)
     handler.connection = object()
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
     stream = LocalStream(handler, robot)
@@ -2506,7 +2506,7 @@ async def test_a_glance_sends_on_the_handlers_loop_from_another_loop(
         events.append(f"note:{b64}")
 
     handler.add_image = add_image
-    handler.note_image = note_image
+    handler.observers = SimpleNamespace(hand_over_sight=note_image)
     handler.deps = SimpleNamespace(camera_enabled=True)
     handler.connection = object()
     stream = LocalStream(handler, SimpleNamespace(media=SimpleNamespace(audio=None, backend=None)))

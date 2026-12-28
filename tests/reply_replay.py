@@ -569,7 +569,6 @@ def _scripted_surroundings(registry: ToolRegistry) -> Iterator[None]:
             read_session_block=lambda: ("Earlier: a talk about the sea.", {}),
             get_tool_specs=registry.specs,
         ),
-        patch.object(handler_module.core_tools, "get_tools", lambda: dict(registry.tools)),
     ):
         yield
 
@@ -612,7 +611,7 @@ async def send_glance(handler: Any, session: object, *, at_open: bool) -> bool:
     await handler.add_image(PICTURE)
     if at_open:
         handler.open_glance_in()
-    handler.note_image(PICTURE, "glance")
+    handler.observers.hand_over_sight(PICTURE, "glance")
     return True
 
 
@@ -659,5 +658,5 @@ def _record_the_output(talk: Talk) -> None:
 
 def _observe_the_companions(handler: Any, **observers: Callable[..., None]) -> None:
     """Attach who hears of a picture added to the talk, and of a thought's reply."""
-    handler.on_sight = observers["sight"]
+    handler.observers.sight = observers["sight"]
     handler.on_thought_reply = observers["thought_reply"]

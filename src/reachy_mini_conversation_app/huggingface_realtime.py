@@ -45,7 +45,7 @@ from reachy_companion.speech.response_requests import (
 )
 from reachy_companion.speech.response_tracker import ResponseTracker
 from reachy_companion.speech.speech_ports import SpeechPorts
-from reachy_companion.speech.tool_calls import FACT_KEYS
+from reachy_companion.speech.tool_results import ToolResults, tool_report
 from reachy_companion.speech.turn_marks import TurnMarks
 from reachy_companion.speech.wire_log import mark
 from typing_extensions import TypedDict
@@ -79,7 +79,6 @@ from reachy_mini_conversation_app.prompts import (
     read_session_block,
 )
 from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_int16, wait_for_item
-from reachy_mini_conversation_app.tools import core_tools
 from reachy_mini_conversation_app.tools.background_tool_manager import (
     BackgroundToolManager,
     ToolCallRoutine,
@@ -90,8 +89,6 @@ from reachy_mini_conversation_app.tools.core_tools import (
     ToolSpec,
     get_tool_specs,
 )
-from reachy_mini_conversation_app.tools.tool_constants import ToolState
-from reachy_mini_conversation_app.utils import b64_size
 
 if TYPE_CHECKING:
     from openai.resources.realtime.realtime import AsyncRealtimeConnection
@@ -228,63 +225,6 @@ def session_size(session: Any) -> str:
 # While the supervisor (or no /rpc peer at all) is unreachable, reports pile up
 # here instead of blocking a tool call; past this many, the oldest is dropped.
 TOOL_REPORT_QUEUE_MAX: Final[int] = 100
-_TOOL_ARG_STRING_LIMIT: Final[int] = 200
-
-_TOOL_REPORT_STATUS: Final[dict[ToolState, str]] = {
-    ToolState.COMPLETED: "ok",
-    ToolState.FAILED: "error",
-    ToolState.CANCELLED: "cancelled",
-}
-
-
-def _cut_long_strings(value: Any, limit: int = _TOOL_ARG_STRING_LIMIT) -> Any:
-    """Return `value` with every string truncated to `limit` characters, recursively.
-
-    The brief: args are logged as-is (this is the household's own robot, no
-    redaction), just capped so one long string can't bloat the report.
-    """
-    if isinstance(value, str):
-        return value[:limit]
-    if isinstance(value, dict):
-        return {key: _cut_long_strings(item, limit) for key, item in value.items()}
-    if isinstance(value, list):
-        return [_cut_long_strings(item, limit) for item in value]
-    return value
-
-
-def _tool_duration_ms_and_bytes(completed: ToolNotification) -> tuple[float, int]:
-    """Return (ms from call to result, bytes of the JSON result or error)."""
-    ms = completed.duration_s * 1000 if completed.duration_s is not None else -1.0
-    payload = completed.error if completed.error is not None else completed.result
-    size = len(json.dumps(payload, default=str)) if payload is not None else 0
-    return ms, size
-
-
-def _tool_report_status_and_reason(
-    completed: ToolNotification,
-) -> tuple[str, str | None]:
-    """Map a finished call to the conversation.tool report's status + a short reason.
-
-    A tool that refuses (the companion's stay_quiet, express, or a quiet-hours
-    gate) returns an ordinary successful result, not an error -- the generic dispatcher
-    (speech/tool_calls.py in the companion) cannot tell a refusal from a success by itself.
-    A dict result is reported as `status: "refused"` when it has `"ok": False`
-    or `"refused": True`. The short text is its "why", else its "reason" (""
-    for `ok: False` with neither). An error still wins; a result without `ok`
-    stays "ok".
-    """
-    status = _TOOL_REPORT_STATUS.get(completed.status, "error")
-    reason = completed.error
-    result = completed.result
-    if status == "ok" and isinstance(result, dict):
-        if result.get("ok") is False:
-            status = "refused"
-            reason = result.get("why") or result.get("reason") or ""
-        elif result.get("refused") is True:
-            status = "refused"
-            reason = result.get("why") or result.get("reason")
-    return status, reason
-
 
 class HuggingFaceRealtimeHandler(ConversationHandler):
     """Realtime stream handler for the Hugging Face OpenAI-compatible endpoint."""
@@ -342,7 +282,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             observers=self.observers,
             connection=lambda: self.connection,
         )
-        self._in_flight_tool_calls: set[str] = set()
         # Set by shutdown(), cleared when start_up begins: a close during the client's build
         # opens no session.
         self._closing_on_request = False
@@ -350,16 +289,23 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._turn_marks,
             ask=self._reply_queue.ask,
             is_connected=self.is_connected,
-            is_call_running=lambda call_id: call_id in self._in_flight_tool_calls,
+            is_call_running=lambda call_id: self._results.is_running(call_id),
             tools=ports.tools,
             choose_line=random.choice,
         )
-        self._tool_batch_needs_response = False
-        # Whether every tool in this batch so far is a gesture whose response already spoke.
-        self._tool_batch_only_gestured = True
-        # Each frame added to the conversation, handed to the companion for its sight
-        # note (Claude Haiku, 2026-10-17): (base64 JPEG, source). Set by the console.
-        self.on_sight: Callable[..., None] | None = None
+        self._results = ToolResults(
+            ports.tools,
+            queue=self._reply_queue,
+            tracker=self._tracker,
+            marks=self._turn_marks,
+            missed_calls=self._missed_calls,
+            context=self._context,
+            observers=self.observers,
+            connection=lambda: self.connection,
+            connection_lost=self._connection_lost,
+            show=lambda line: self.output_queue.put_nowait(line),
+            report=self._report_tool_call,
+        )
         # Thoughts in flight this session, by id; a response's text output (a thought's
         # reply); and where a thought's reply goes, (id, text, why). Set by the console.
         self._thoughts: dict[str, _Thought] = {}
@@ -390,19 +336,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             play=lambda frame: self.output_queue.put_nowait(frame),
             flush=self._flush_player,
         )
-
-    @staticmethod
-    def _sanitize_tool_result_for_model(
-        tool_name: str, tool_result: dict[str, Any]
-    ) -> dict[str, Any]:
-        """Remove bulky transport-only fields before echoing tool output back to the model."""
-        if tool_name == "camera" and "b64_im" in tool_result:
-            # the pose and the Frame id are for the companion's kept picture, not for the model
-            drop = ("b64_im", "pose", "frame_id")
-            sanitized = {k: v for k, v in tool_result.items() if k not in drop}
-            sanitized["image_attached"] = True
-            return sanitized
-        return tool_result
 
     def _resolve_backend_voice(
         self,
@@ -513,45 +446,19 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         """Drop the replies asked for and not yet sent; return how many there were."""
         return self._reply_queue.drop_waiting()
 
+    def _connection_lost(self) -> None:
+        """Forget the connection a send found closed, and the replies being made on it."""
+        self.connection = None
+        self._tracker.clear()
+
     def _flush_player(self) -> object:
         """Empty the sound waiting to play, and return what the app says of it (`clear_queue`)."""
         return self.clear_queue() if self.clear_queue else None
 
-    def _log_tool_latency(self, completed: Any) -> None:
-        ms, size = _tool_duration_ms_and_bytes(completed)
-        # Parsed by the companion's tools/search_stats.py: keep the wording.
-        logger.info(
-            "tool latency: %s %.0f ms, %d bytes, %s",
-            completed.tool_name,
-            ms,
-            size,
-            completed.status.value,
-        )
-
-    def _build_tool_report(self, completed_tool: ToolNotification) -> dict[str, Any]:
-        """Build the conversation.tool /rpc payload for one finished (or refused) call."""
-        ms, result_bytes = _tool_duration_ms_and_bytes(completed_tool)
-        status, reason = _tool_report_status_and_reason(completed_tool)
-        return {
-            "name": completed_tool.tool_name,
-            "args": _cut_long_strings(completed_tool.args),
-            "status": status,
-            "error": reason,
-            "ms": round(ms, 1),
-            "result_bytes": result_bytes,
-            # Every tool call in this app runs through BackgroundToolManager
-            # (speech/tool_calls.call_tool has no other caller); always true today.
-            "background": True,
-            "session": self.connection is not None,
-            "source": completed_tool.source,
-            "turn_id": completed_tool.turn_id,
-        }
-
     def _report_dropped_tool(self, completed_tool: ToolNotification) -> None:
         """Report a result from a closed session as cancelled; nothing goes to the model."""
-        payload = self._build_tool_report(completed_tool)
+        payload = tool_report(completed_tool, is_connected=False)
         payload["status"] = "cancelled"
-        payload["session"] = False
         self._report_tool_call(payload)
 
     def _report_tool_call(self, payload: dict[str, Any]) -> None:
@@ -697,24 +604,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 ],
             },
         )
-
-    def note_image(self, b64_jpeg: str, source: str, facts: dict[str, Any] | None = None) -> None:
-        """Hand a frame just added to the conversation to the companion, for its sight note.
-
-        `source`: "glance" or "camera". The supervisor writes the note with Claude Haiku,
-        off the voice service (the cold-open brief, 2026-10-17); nothing here waits on it.
-        `facts`: a camera picture's facts and question, for the companion's kept copy.
-        """
-        sink = self.on_sight
-        if sink is None:
-            return
-        try:
-            if facts:
-                sink(b64_jpeg, source, facts)
-            else:
-                sink(b64_jpeg, source)
-        except Exception:
-            logger.warning("A frame was not handed over for its sight note", exc_info=True)
 
     def _held_parts(self) -> dict[str, Any]:
         """Return the companion's parts as the console holds them (parts.py), or none."""
@@ -957,198 +846,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         if self._thoughts.pop(thought_id, None):
             logger.info("thought %s not answered: its create was not sent", thought_id)
 
-    async def _handle_tool_result(self, completed_tool: ToolNotification) -> None:
-        """Process the result of a tool call."""
-        self._log_tool_latency(completed_tool)
-        if self.ports.tools().kind(completed_tool.tool_name) == "search":
-            self._turn_marks.search_result_came()
-        if completed_tool.error is not None:
-            logger.error(
-                "Tool '%s' (id=%s) failed with error: %s",
-                completed_tool.tool_name,
-                completed_tool.id,
-                completed_tool.error,
-            )
-            tool_result = {"error": completed_tool.error}
-            tool_result_for_model = tool_result
-        elif completed_tool.result is not None:
-            tool_result = completed_tool.result
-            tool_result_for_model = (
-                self._sanitize_tool_result_for_model(completed_tool.tool_name, tool_result)
-                if isinstance(tool_result, dict)
-                else tool_result
-            )
-            logger.info(
-                "Tool '%s' (id=%s) executed successfully.",
-                completed_tool.tool_name,
-                completed_tool.id,
-            )
-            logger.debug(
-                "Tool '%s' model-visible result: %s",
-                completed_tool.tool_name,
-                tool_result_for_model,
-            )
-        else:
-            logger.warning(
-                "Tool '%s' (id=%s) returned no result and no error",
-                completed_tool.tool_name,
-                completed_tool.id,
-            )
-            tool_result = {"error": "No result returned from tool execution"}
-            tool_result_for_model = tool_result
-
-        # The tool-call-log brief (2026-10-11): built once, here, so `session`
-        # reflects whether a conversation was open when the call finished, and
-        # sent exactly once on every exit below (including a closed connection).
-        report_payload = self._build_tool_report(completed_tool)
-
-        # Connection may have closed while tool was running
-        if not self.connection:
-            logger.warning(
-                "Connection closed during tool '%s' (id=%s) execution; cannot send result back",
-                completed_tool.tool_name,
-                completed_tool.id,
-            )
-            self._report_tool_call(report_payload)
-            return
-
-        try:
-            self.observers.mark_activity("tool_result_ready")
-            model_result_submitted = False
-            if isinstance(completed_tool.id, str):
-                if not await self._tracker.wait_own_done(completed_tool.turn_id):
-                    logger.warning(
-                        "Dropping realtime model result for tool '%s' (id=%s) because response.done was not observed",
-                        completed_tool.tool_name,
-                        completed_tool.id,
-                    )
-                elif not self.connection:
-                    logger.warning(
-                        "Connection closed before sending tool '%s' (id=%s) result back",
-                        completed_tool.tool_name,
-                        completed_tool.id,
-                    )
-                    return
-                else:
-                    await self.connection.conversation.item.create(
-                        item={
-                            "type": "function_call_output",
-                            "call_id": completed_tool.id,
-                            "output": json.dumps(tool_result_for_model),
-                        },
-                    )
-                    model_result_submitted = True
-
-            await self.output_queue.put(
-                AdditionalOutputs(
-                    {
-                        "role": "assistant",
-                        "content": json.dumps(tool_result_for_model),
-                    },
-                ),
-            )
-
-            sight_note: str | None = None
-            sight_facts: dict[str, Any] | None = None
-            if (
-                model_result_submitted
-                and completed_tool.tool_name == "camera"
-                and "b64_im" in tool_result
-            ):
-                # use raw base64, don't json.dumps (which adds quotes)
-                b64_im = tool_result["b64_im"]
-                if not isinstance(b64_im, str):
-                    logger.warning("Unexpected type for b64_im: %s", type(b64_im))
-                    b64_im = str(b64_im)
-                sight_note = b64_im
-                sight_facts = {k: tool_result[k] for k in FACT_KEYS if k in tool_result}
-                question = (completed_tool.args or {}).get("question")
-                if isinstance(question, str):
-                    sight_facts["question"] = question[:300]
-                image_width = tool_result.get("image_width")
-                image_height = tool_result.get("image_height")
-                jpeg_bytes_value = tool_result.get("jpeg_bytes")
-                jpeg_bytes = (
-                    jpeg_bytes_value if isinstance(jpeg_bytes_value, int) else b64_size(b64_im)
-                )
-                self._context.count_image(b64_im)
-                await self.connection.conversation.item.create(
-                    item={
-                        "type": "message",
-                        "role": "user",
-                        "content": [
-                            {
-                                "type": "input_image",
-                                "image_url": f"data:image/jpeg;base64,{b64_im}",
-                            },
-                        ],
-                    },
-                )
-                if isinstance(image_width, int) and isinstance(image_height, int):
-                    logger.info(
-                        "Added camera image to conversation frame=%sx%s jpeg_bytes=%s",
-                        image_width,
-                        image_height,
-                        jpeg_bytes,
-                    )
-                else:
-                    logger.info(
-                        "Added camera image to conversation jpeg_bytes=%s",
-                        jpeg_bytes,
-                    )
-
-            if isinstance(completed_tool.id, str):
-                self._in_flight_tool_calls.discard(completed_tool.id)
-
-            tool = core_tools.get_tools().get(completed_tool.tool_name)
-            # Always surface errors, skip the spoken follow-up for tools that opt out.
-            if model_result_submitted and (
-                completed_tool.error is not None or tool is None or tool.needs_response
-            ):
-                self._tool_batch_needs_response = True
-                if not self._missed_calls.only_gestured(completed_tool):
-                    self._tool_batch_only_gestured = False
-
-            # Parallel tool calls in one turn: respond once every result is in, not per tool.
-            if self._tool_batch_needs_response and not self._in_flight_tool_calls:
-                self._tool_batch_needs_response = False
-                interrupted = self._tracker.was_interrupted(completed_tool.turn_id)
-                if interrupted:
-                    logger.info(
-                        "tool follow-up skipped: the companion interrupted its response (%s)",
-                        completed_tool.tool_name,
-                    )
-                    # Nothing more comes for this turn: not left "thinking" after the result.
-                    self.observers.mark_activity("tool_followup_skipped")
-                elif self._tool_batch_only_gestured:
-                    # 2026-10-23: the greeting spoke and called express; its follow-up, with
-                    # nothing left to say, read the context aloud. A skipped follow-up no longer
-                    # adds a stored assistant reply, which the express trial counts.
-                    logger.info(
-                        "tool follow-up skipped: the response already spoke and only gestured (%s)",
-                        completed_tool.tool_name,
-                    )
-                else:
-                    self._reply_queue.ask_follow_up(completed_tool.tool_name)
-                self._tool_batch_only_gestured = True
-            if sight_note is not None:
-                self.note_image(sight_note, "camera", sight_facts)
-
-        except ConnectionClosedError:
-            logger.warning("Connection closed while sending tool result")
-            self.connection = None
-            self._tracker.clear()
-        finally:
-            if isinstance(completed_tool.id, str):
-                # After the follow-up create is queued, so a held create merges with it.
-                # A dropped or failed output is settled too: nothing more will be sent.
-                self._reply_queue.settle_output(completed_tool.id)
-                # Out of its batch however it ended (L13 keeps the set across a user turn)
-                self._in_flight_tool_calls.discard(completed_tool.id)
-            # Sent after the result reaches the model (or the attempt fails):
-            # the report itself is in-memory only and never blocks a tool call.
-            self._report_tool_call(report_payload)
-
     def _on_item_created(self, event: Any) -> None:
         """Record a conversation item the backend created: a tail to the writer, any other in the ledger.
 
@@ -1282,9 +979,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                 self._thoughts.clear()
             # Session-state hygiene: the last session's batch is over. Its cancelled tools'
             # results are dropped by the tool manager, never handled here.
-            self._in_flight_tool_calls.clear()
-            self._tool_batch_needs_response = False
-            self._tool_batch_only_gestured = True
+            self._results.session_opened()
             # The open counts as speech: the first note waits for a quiet moment.
             self._user_speaking = False
             self._last_speech_at = time.monotonic()
@@ -1297,7 +992,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             try:
                 # Start the background tool manager
                 self.tool_manager.start_up(
-                    tool_callbacks=[self._handle_tool_result],
+                    tool_callbacks=[self._results.give],
                     dropped_callbacks=[self._report_dropped_tool],
                 )
 
@@ -1444,8 +1139,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         # L13: tools still running stay in flight, so their batch gets one
                         # follow-up; every call brings a result (cancelled ones too), and a
                         # new session clears the set.
-                        self._tool_batch_needs_response = False
-                        self._tool_batch_only_gestured = True
+                        self._results.turn_heard()
                         self._missed_calls.turn_heard()
 
                         await self.output_queue.put(
@@ -1530,8 +1224,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             )
                             continue
 
-                        self._in_flight_tool_calls.add(call_id)
-                        self._reply_queue.owe_output(call_id)
+                        self._results.call_started(call_id)
                         self._missed_calls.called_tool()
                         background_tool = await self.tool_manager.start_tool(
                             call_id=call_id,
