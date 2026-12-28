@@ -62,12 +62,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         )
         self.output_queue = self._service.output_queue
         self.tool_manager = self._service.tool_manager
-        # What the console calls that is a part's own method.
-        talk, events = self._service.talk, self._service.events
-        self.type_text = talk.notes.type_text
-        self.add_glance = talk.notes.add_glance
-        self.end_user_turn = events.end_user_turn
-        self.mark_reply_heard = events.mark_reply_heard
+        self.add_glance = self._service.talk.notes.add_glance
 
     @property
     def connection(self) -> "LiveConnection | None":
@@ -102,6 +97,18 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
     async def say(self, text: str) -> None:
         """Have him say this in his own words (`Notes.say`)."""
         await self._service.talk.notes.say(text)
+
+    async def type_text(self, text: str) -> None:
+        """Take a typed line as the person's own words (`Notes.type_text`)."""
+        await self._service.talk.notes.type_text(text)
+
+    async def end_user_turn(self) -> None:
+        """End a turn half heard (`ServiceEvents.end_user_turn`)."""
+        await self._service.events.end_user_turn()
+
+    def mark_reply_heard(self, first_push_at: float, heard_at: float) -> None:
+        """Note which reply was first heard (`ServiceEvents.mark_reply_heard`)."""
+        self._service.events.mark_reply_heard(first_push_at, heard_at)
 
     async def cancel_response(self) -> None:
         """Stop the reply being made (`ServiceEvents.interrupt`)."""

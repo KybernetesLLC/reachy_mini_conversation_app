@@ -2,13 +2,10 @@
 
 import asyncio
 import base64
-import contextlib
-import inspect
 import logging
 import math
 import os
 import re
-import threading
 import time
 from collections import deque
 from collections.abc import Callable
@@ -17,12 +14,19 @@ from typing import Any
 
 import gi
 import numpy as np
+from reachy_companion.body.movement.dances import start_dance
+from reachy_companion.base.loops import is_set_within
+from reachy_companion.speech import sound_files
+from reachy_companion.speech.capture_watch import SEND_STALL_S
+from reachy_companion.speech.pre_roll import KEPT_SECONDS
+from reachy_companion.speech.speech import Speech, SpeechLinks
+from reachy_companion.speech.talk_gate import TalkOpening
 from reachy_mini import ReachyMini
 from reachy_mini.apps.jsonrpc_server import JsonRpcServer
 from reachy_mini.io.jsonrpc import JsonRpcError
 from reachy_mini.utils import create_head_pose
 
-from reachy_mini_conversation_app import companion, playback_health, startup
+from reachy_mini_conversation_app import companion, startup
 from reachy_mini_conversation_app import parts as parts_record
 from reachy_mini_conversation_app.audio.startup_config import apply_audio_startup_config
 from reachy_mini_conversation_app.config import (
@@ -34,7 +38,7 @@ from reachy_mini_conversation_app.conversation_handler import (
     ConversationHandler,
 )
 from reachy_mini_conversation_app.moves import BODY_YAW_HIGH, BODY_YAW_LOW
-from reachy_mini_conversation_app.streaming import AdditionalOutputs, audio_to_float32, frame_rms
+from reachy_mini_conversation_app.streaming import audio_to_float32, frame_rms
 from reachy_mini_conversation_app.utils import clamp, finite_number
 
 gi.require_version("Gst", "1.0")
@@ -54,10 +58,8 @@ def _finite_float(value: object, message: str) -> float:
     return parsed
 
 
-# conversation.dance (the companion's dance intention, 2026-11-10): the tempos it takes, and
-# how long past the dance's own length the wobbler's return waits for its last move.
+# conversation.dance (the companion's dance intention, 2026-11-10): the tempos it takes.
 DANCE_BPM_LOW, DANCE_BPM_HIGH = 40.0, 240.0
-DANCE_WOBBLE_SLACK_S = 30.0
 DANCE_MAX_S = (
     60.0  # the companion's dances are at most 40 s with a beat's wait; wobbling is off throughout
 )
@@ -91,29 +93,12 @@ def _held_body_yaw(value: object) -> float:
 
     Wider than a turn's on purpose. The supervisor holds at the body yaw it reads, and a read can
     lie past a commanded limit. The mover clips what it sends and steps such a body inward
-    (moves._within_body_range); refusing here would fail the hold instead.
+    (robot_output.within_body_range); refusing here would fail the hold instead.
     """
     yaw = _finite_float(value, "pose body_yaw must be numeric")
     if abs(yaw) > _BODY_YAW_SDK_LIMIT:
         raise _bad_body_yaw()
     return yaw
-
-
-BACKEND_RETRY_DELAY_SECONDS = 5.0
-# At most this many seconds of recent mic frames are kept while no realtime
-# connection is up, so a wake word and the command spoken in the same breath
-# are not lost during the moment it takes a session to connect. See
-# LocalStream's pre-roll buffer, below. 4 s (the companion's audit D27): 2 s
-# counted back from connect left about 0.7 s, and a wake decided with the
-# camera (its decision 030) spends most of that before the session opens.
-PREROLL_SECONDS = 4.0
-# How much the buffer holds: the pre-roll counted back from the wake word's
-# peak (the companion passes how long ago it was), plus the time from the name
-# to the session connecting, about 1.3 s, and the companion's camera check
-# after a quiet name. "Set a timer for 30 seconds, Reachy" needs the words
-# before the name (the owner, 2026-10-06).
-PREROLL_BUFFER_SECONDS = 10.0
-_PREROLL_POLL_INTERVAL_S = 0.01
 
 
 def _anchor_ago(value: object) -> float | None:
@@ -123,104 +108,7 @@ def _anchor_ago(value: object) -> float | None:
     unusable means no anchor.
     """
     ago = finite_number(value)
-    return ago if ago is not None and 0.0 <= ago <= PREROLL_BUFFER_SECONDS else None
-
-
-def _flush_appsrc(appsrc: Any) -> None:
-    """Drop the audio queued in the playback appsrc, without pausing the pipeline.
-
-    The companion's audio audit (2026-10-09, A1): the SDK's clear_player() sets the
-    one pipeline that carries both playback and the microphone to PAUSED and back,
-    so every barge-in corked the microphone ("Can't record audio fast enough", and
-    PipeWire relinked the capture). A flush on the appsrc alone drops the queued
-    speech and leaves the record branch running; measured on the robot the same day
-    with the SDK's own branch layout.
-
-    2026-10-10: without resetting the running time. reset_time=True reset the
-    playback branch's clock under a pipeline that kept its base time, so the next
-    reply, stamped with the pipeline's running time, was held for as long as the
-    pipeline had been running (silent replies from 07:17, released only when a
-    capture change restarted the pipeline). The SDK's clear_player() avoided this
-    by pausing and resuming, which is what corked the microphone.
-
-    2026-10-15: the flush stops at the SDK's audiomixer (an aggregator forwards a
-    flush only as part of a flushing seek), so audio the mixer had already output
-    still played: up to the speaker queue's second, and more while the sink holds
-    the branch back. Pushing a flush below the mixer instead pauses the mixer's
-    task for good, so those buffers are dropped as they leave each queue below the
-    mixer, up to the running time of the barge-in. Later audio is untouched.
-    """
-    barge_in_at = appsrc.get_current_running_time()
-    appsrc.send_event(Gst.Event.new_flush_start())
-    appsrc.send_event(Gst.Event.new_flush_stop(False))
-    if barge_in_at != Gst.CLOCK_TIME_NONE:
-        for queue in _queues_below_mixer(appsrc):
-            _drop_until(queue.get_static_pad("src"), barge_in_at)
-
-
-def _next_elements(element: Any) -> list[Any]:
-    """Return the elements linked to ``element``'s source pads, walked with next() (no gst-python overrides)."""
-    found: list[Any] = []
-    pads = element.iterate_src_pads()
-    while True:
-        result, pad = pads.next()
-        if result != Gst.IteratorResult.OK:
-            return found
-        peer = pad.get_peer()
-        if peer is not None and peer.get_parent_element() is not None:
-            found.append(peer.get_parent_element())
-
-
-def _queues_below_mixer(appsrc: Any) -> list[Any]:
-    """Every ``queue`` downstream of the audiomixer the appsrc feeds; empty without a mixer."""
-    seen: list[Any] = []
-    below_mixer = False
-    frontier = [appsrc]
-    queues: list[Any] = []
-    while frontier:
-        element = frontier.pop()
-        if any(element is s for s in seen):
-            continue
-        seen.append(element)
-        factory = element.get_factory()
-        name = factory.get_name() if factory is not None else ""
-        if name == "audiomixer":
-            below_mixer = True
-        elif below_mixer and name == "queue":
-            queues.append(element)
-        frontier.extend(_next_elements(element))
-    return queues
-
-
-# One barge-in drop probe per pad: with no audio flowing a probe never meets a later
-# buffer and stays, so each barge-in replaces the last one rather than adding to it.
-_DROP_PROBES: dict[str, int] = {}
-_DROP_PROBES_LOCK = threading.Lock()
-
-
-def _drop_until(pad: Any, running_time: int) -> None:
-    """Drop buffers leaving ``pad`` that end by ``running_time``; remove itself at the first later one."""
-    key = pad.get_path_string()
-    probe_id: list[int] = []
-
-    def probe(_pad: Any, info: Any) -> Any:
-        buf = info.get_buffer()
-        if buf is None or buf.pts == Gst.CLOCK_TIME_NONE:
-            return Gst.PadProbeReturn.OK
-        end = buf.pts + (buf.duration if buf.duration != Gst.CLOCK_TIME_NONE else 0)
-        if end <= running_time:
-            return Gst.PadProbeReturn.DROP
-        with _DROP_PROBES_LOCK:
-            if probe_id and _DROP_PROBES.get(key) == probe_id[0]:
-                del _DROP_PROBES[key]
-        return Gst.PadProbeReturn.REMOVE
-
-    with _DROP_PROBES_LOCK:
-        previous = _DROP_PROBES.pop(key, None)
-        if previous is not None:
-            pad.remove_probe(previous)  # superseded: this barge-in's running time is later
-        probe_id.append(pad.add_probe(Gst.PadProbeType.BUFFER, probe))
-        _DROP_PROBES[key] = probe_id[0]
+    return ago if ago is not None and 0.0 <= ago <= KEPT_SECONDS else None
 
 
 _HEALTH_WINDOW_S = 5.0
@@ -236,101 +124,41 @@ class LocalStream:
         *,
         settings_app: FastAPI | None = None,
         instance_path: str | None = None,
-        preroll_clock: Callable[[], float] = time.monotonic,
     ):
         """Initialize the stream with a realtime handler and pipelines.
 
         - ``settings_app``: the Reachy Mini Apps FastAPI to attach settings endpoints.
         - ``instance_path``: directory where per-instance ``.env`` should be stored.
-        - ``preroll_clock``: monotonic clock used to timestamp the pre-roll buffer's frames
-          (see ``_append_preroll``); injectable so tests can advance time without a real sleep.
         """
         self._robot = robot
-        self._stop_event = asyncio.Event()
-        # Session control. The gate decides whether the supervising loop below may
-        # open a realtime session at all. It starts set, so an untouched start is
-        # upstream's behaviour exactly.
-        self._session_wanted = asyncio.Event()
-        self._session_wanted.set()
-        # The companion (R-36): an app the supervisor starts on its own starts
-        # parked, so it opens no session and says nothing until asked.
-        if not startup.session_on_start():
-            self._session_wanted.clear()
-        # How often the startup loop, parked with the session closed on purpose, wakes to
-        # look at the stop event.
-        self._parked_wake_seconds = 60.0
-        # Set while the startup loop is parked at the gate with no session open.
-        # close_session waits for it, because clearing the gate alone does not
-        # close a session that is still being established.
-        self._session_parked = asyncio.Event()
-        # Capture control. The session gate above closes the connection; this
-        # stops the microphone itself, for callers that need the mic provably
-        # off rather than merely disconnected. Starts True because launch()
-        # starts the pipelines -- unless the app was started deaf (R-36).
-        self._capture_on = startup.capture_on_start()
-        # Pre-roll buffer. record_loop keeps the most recent PREROLL_SECONDS of
-        # mic frames here while no realtime connection is up (or muted, or
-        # queued behind an in-flight flush), and never writes them to disk.
-        # The buffer is flushed into the handler only when the connection it
-        # is waiting for was explicitly marked for it (see open_session);
-        # every other new connection -- and a mute, a capture-off, and a
-        # close -- discards it instead. _preroll_times mirrors _preroll's
-        # length exactly, one arrival timestamp per frame, so a flush can
-        # drop anything that aged past PREROLL_SECONDS while sitting there
-        # (see _settle_preroll_on_connect) -- duration alone only bounds how
-        # much audio is buffered, not how long it has been waiting.
-        self._preroll: deque[tuple[int, Any]] = deque()
-        self._preroll_times: deque[float] = deque()
-        self._preroll_duration = 0.0
-        self._preroll_flush_pending = False
-        # conversation.audio_health (the companion's audio audit, A2).
-        self._last_frame_at: float | None = None
+        # conversation.audio_health: each frame's time and level, over the last few seconds.
         self._recent_frames: deque[tuple[float, float]] = deque()
-        # The capture-gap trigger: every frame the pipeline delivers, muted or not.
-        self._capture_watch = playback_health.CaptureWatch()
-        # When the frame now being sent to the backend was handed over (None: no send in
-        # flight), and whether its stall was reported (playback_health.SEND_STALL_S).
-        self._send_since: float | None = None
+        self._user_level: float | None = None  # the last frame's, for the level meter
+        # Whether the stall of the frame now being sent was reported.
         self._send_stall_told = False
         self._now: Callable[[], float] = time.monotonic
         self._background: set[asyncio.Future[Any]] = set()
-        # conversation.dance: each dance's number, so only the latest brings wobbling back.
-        self._dance_number = 0
-        # The unheard-reply trigger: replies pushed, judged against the speaker's monitor.
-        self._replies = playback_health.ReplyTracker()
-        self._speaker_sink_cache: dict[str, Any] = {}
-        # Every play_sound caller is seen from the start (the app tools use it directly),
-        # and each sound's playbin is closed at its end: the SDK leaves its stream open.
-        try:
-            sdk_audio = getattr(getattr(robot, "media", None), "audio", None)
-            if sdk_audio is not None:
-                playback_health.install_sound_wrap(sdk_audio)
-        except Exception:
-            logger.warning("Could not wrap the SDK's play_sound", exc_info=True)
-        self._speaker_monitor = playback_health.SpeakerMonitor(self._on_monitor_buffer)
-        # The idle refresh: when the speaker stream last started (here, or capture on).
-        self._speaker_started_at: float | None = self._now()
-        # The speech stream's idle rebuilds: at a session's open, and on the watchdog's tick.
-        self._open_policy, self._tick_policy = playback_health.idle_policies()
-        self._preroll_clock = preroll_clock
-        # Where the pre-roll counts back from, on _preroll_clock: the wake word's
-        # peak when the opener said when it was, else None (the connect).
-        self._preroll_anchor: float | None = None
-        # The companion's glance at a session's open: one fresh frame added at
-        # connect, beside the pre-roll flush, so the first response sees the room.
-        self._glance_on_connect = False
-        # Set whenever _session_wanted changes, so the retry sleep can wake on a
-        # close the way it already wakes on a restart request. Separate from
-        # _session_wanted itself because the sleep must wake on *clearing* it, and
-        # an asyncio.Event cannot be waited on for the cleared state.
-        self._session_gate_changed = asyncio.Event()
-        self._tasks: list[asyncio.Task[None]] = []
+        self._speech = Speech(
+            handler,
+            robot,
+            SpeechLinks(
+                has_backend=lambda: has_hf_realtime_target(),
+                apply_audio_settings=lambda: apply_audio_startup_config(robot, logger=logger),
+                start_glance=self._start_glance_at_open,
+                watch_sends=self.send_watch_loop,
+                on_stall_over=self._tell_stall_over,
+                on_heard=self._note_frame,
+                on_heard_done=lambda frame: self._emit_level("user", frame, self._user_level),
+                on_played=lambda voice: self._emit_level("assistant", voice),
+            ),
+            # The companion (R-36): an app the supervisor starts on its own starts
+            # parked, so it opens no session and says nothing until asked.
+            is_talk_wanted=startup.session_on_start(),
+            is_capture_on=startup.capture_on_start(),
+        )
         self._settings_app: FastAPI | None = settings_app
         self._instance_path: str | None = instance_path
         self._settings_initialized = False
-        self._asyncio_loop = None
-        self._mic_muted = False  # mic starts live; the UI toggles it via the settings API
-        self._backend_retry_delay = BACKEND_RETRY_DELAY_SECONDS
         # JSON-RPC control surface (mounted at /rpc in _init_settings_ui_if_needed).
         # Notifications (conversation.turn/phase/transcript/activity) are pushed
         # here from activity + transcripts. Survives handler rebuilds (mounted once).
@@ -345,12 +173,7 @@ class LocalStream:
         self._thought_replies: dict[str, dict[str, Any]] = {}
         # Per-role throttle timestamps for conversation.level (orb audio meter).
         self._last_level_emit: dict[str, float] = {}
-        self._install_handler(handler)
-
-    def _install_handler(self, handler: ConversationHandler) -> None:
-        """Set the active handler and wire LocalStream-owned helpers into it."""
         self.handler = handler
-        self.handler.clear_queue = self.clear_audio_queue
         self._attach_observers_to_handler()
 
     def _attach_observers_to_handler(self) -> None:
@@ -521,10 +344,6 @@ class LocalStream:
                 self._last_turn_state = state
                 self._rpc.broadcast_threadsafe("conversation.turn", {"state": state})
 
-    def _backend_connected(self) -> bool:
-        """Return whether the active handler currently has a realtime connection."""
-        return getattr(self.handler, "connection", None) is not None
-
     async def _queue_dance(self, params: dict[str, object]) -> dict[str, object]:
         """conversation.dance's body (the RPC above)."""
         manager = self._movement_manager()
@@ -593,207 +412,18 @@ class LocalStream:
             )
             move.ends_on_release = True
             moves.append(move)
-        dance = GridDanceMove(moves, grid_at=grid_at, period_s=period)
+        dance = GridDanceMove(moves, grid_at=grid_at, period_seconds=period)
         if dance.duration > DANCE_MAX_S:
             raise JsonRpcError(
                 f"a dance is at most {DANCE_MAX_S:.0f}s", reason="invalid_params", code=-32602
             )
-        self._dance_number += 1
-        number = self._dance_number
-        await asyncio.to_thread(self._wobbling, False)
-        done = manager.queue_watched_move(dance)
-        seconds = dance.duration  # at most one beat's wait for the grid, then its moves
-        waiter = threading.Thread(
-            target=self._wobble_after_dance,
-            args=(manager, done, number, seconds + DANCE_WOBBLE_SLACK_S),
-            name="dance-wobble",
-            daemon=True,
-        )
-        waiter.start()
+        seconds = await start_dance(dance, self._robot, manager)
         logger.info("Dance: %d moves at %.1f bpm over %.1fs", len(moves), bpm, seconds)
         return {"queued": len(moves), "seconds": seconds}
-
-    def _wobble_after_dance(
-        self, manager: Any, done: threading.Event, number: int, wait_s: float
-    ) -> None:
-        """Turn wobbling back on once the dance's last move has played or was dropped.
-
-        Not after a later dance began (it owns the wobbler), nor once the movement manager
-        has stopped (going to sleep turned wobbling off on purpose).
-        """
-        ended = done.wait(wait_s)
-        if number != self._dance_number:
-            return
-        if not ended:
-            logger.warning("Dance: its last move had not ended %.0fs on; wobbling back on", wait_s)
-        stopped = getattr(manager, "_stop_event", None)
-        if stopped is not None and stopped.is_set():
-            return
-        self._wobbling(True)
-
-    def _wobbling(self, on: bool) -> None:
-        """Turn the SDK's audio-reactive head wobble on or off; a robot without it is left alone."""
-        call = getattr(self._robot, "enable_wobbling" if on else "disable_wobbling", None)
-        if not callable(call):
-            return
-        try:
-            call()
-        except Exception as e:
-            logger.warning("Dance: wobbling %s failed: %s", "on" if on else "off", e)
 
     def _movement_manager(self) -> Any:
         """Return the active handler's movement manager, if any."""
         return getattr(getattr(self.handler, "deps", None), "movement_manager", None)
-
-    async def _sleep_until_gate_changes(self, delay: float) -> None:
-        """Sleep for a retry interval, waking early on a session close.
-
-        Waking on the session gate cuts a deliberate close from about 5.3 s to
-        about the 0.65 s the connection actually takes, which is what a
-        voice-operated microphone switch needs.
-        """
-        if not self._session_wanted.is_set():
-            return
-        self._session_gate_changed.clear()
-        try:
-            await asyncio.wait_for(self._session_gate_changed.wait(), timeout=delay)
-        except TimeoutError:
-            pass
-
-    async def _await_session_wanted(self) -> None:
-        """Park the startup loop while the realtime session is closed on request."""
-        if self._session_wanted.is_set():
-            return
-        self._session_parked.set()
-        logger.info("Realtime session closed on request; waiting for conversation.session.")
-        try:
-            while not self._stop_event.is_set() and not self._session_wanted.is_set():
-                try:
-                    await asyncio.wait_for(
-                        self._session_wanted.wait(),
-                        timeout=self._parked_wake_seconds,
-                    )
-                except TimeoutError:
-                    pass
-        finally:
-            self._session_parked.clear()
-
-    async def open_session(
-        self,
-        *,
-        preroll: bool = False,
-        anchor_ago: float | None = None,
-        glance: bool = False,
-    ) -> None:
-        """Let the startup loop open a realtime session, and wake it now.
-
-        ``preroll=True`` marks the connection this opens as one a wake word
-        authorised: the pre-roll buffer's couple of seconds of audio, spoken
-        before the session finished connecting, are fed into the handler the
-        moment it does, so a name and the command that follows it in the same
-        breath are not lost. Any other open leaves that audio to be discarded,
-        unflushed, at that same moment.
-
-        Only a call that actually opens a closed gate can arm this. A session
-        that is already open or connecting has no "before it connected" left
-        to authorise, so ``preroll=True`` on one is a no-op -- not a promise
-        to flush whatever accumulates next, which could otherwise leak into
-        an unrelated later reconnect.
-
-        The authorisation covers exactly one connection attempt: the one this
-        call causes. If that attempt fails before ever connecting, it is
-        consumed anyway rather than carried over -- a later retry, or a
-        handler rebuilt for an unrelated reason, connects with the flag
-        already cleared, and needs a fresh ``preroll=True`` call of its own
-        to flush anything.
-        """
-        if self._session_wanted.is_set():
-            # A session opening on the live connection (10-29): its instructions go again at the
-            # next reply's end, on the handler's own loop, so the memory block carries what was
-            # said since it connected. Only the wish is marked here (this may be the RPC thread).
-            want = getattr(self.handler, "want_instructions", None)  # every ConversationHandler
-            if want is not None:
-                want("a session opened on a live connection")
-            return
-        self._glance_on_connect = glance
-        if preroll:
-            self._preroll_flush_pending = True
-            if anchor_ago is not None:
-                # ``anchor_ago``: how many seconds before this call the wake word
-                # peaked. The flush then keeps PREROLL_SECONDS before that moment
-                # and everything after it, wherever the connect lands.
-                self._preroll_anchor = self._preroll_clock() - anchor_ago
-        logger.info("Realtime session open requested.")
-        self._refresh_speaker_if_idle()
-        self._session_wanted.set()
-        self._session_gate_changed.set()
-
-    def _rebuild_speaker_if_idle(
-        self,
-        audio: Any,
-        policy: playback_health.IdlePolicy,
-        holds: Callable[[], list[str]] = list,
-    ) -> None:
-        """Rebuild the speaker stream off the event loop if ``policy`` finds it idle for long.
-
-        Through GOVERNOR, so every trigger shares one cooldown. Not awaited: at a session's
-        open the rebuild (about 40 ms, at most its 2 s block wait) runs while the session
-        connects, and a reply pushed meanwhile only completes the block early. ``holds``
-        names what holds the rebuild back; the worker asks it again under MEDIA_LOCK just
-        before it rebuilds, since a session or a sound may have started in between.
-        """
-        governor = playback_health.GOVERNOR
-        rebuilt_at = governor.last_rebuild_at
-        fresh_at = (self._replies.last_pushed_at, rebuilt_at, self._speaker_started_at)
-        verdict = governor.idle_verdict(self._now(), policy, fresh_at, holds())
-        if verdict.action != "rebuild":
-            return
-
-        def rebuild() -> bool:
-            with playback_health.MEDIA_LOCK:
-                # A session opened during the ~40 ms rebuild still meets it: accepted, since
-                # the rebuild is short and the speech it might clip has not started yet.
-                held = holds()
-                if held:
-                    logger.info(
-                        "Speaker stream rebuild skipped (trigger: %s): held when it ran: %s",
-                        policy.trigger,
-                        ", ".join(held),
-                    )
-                    return False
-                return governor.rebuild(audio, policy.trigger, verdict.cause)
-
-        self._run_off_loop(rebuild)
-
-    def _refresh_speaker_if_idle(self) -> None:
-        """Run the idle refresh at a session's open: nothing holds it back."""
-        audio = getattr(getattr(self._robot, "media", None), "audio", None)
-        if audio is not None:
-            self._rebuild_speaker_if_idle(audio, self._open_policy)
-
-    def _speaker_holds(self) -> list[str]:
-        """Name what holds the periodic idle rebuild back: a reply, a session or a sound."""
-        busy = (
-            (self._replies.pending(self._now()), "a reply is playing"),
-            (
-                self._session_wanted.is_set() or self._backend_connected(),
-                "a session is open",
-            ),
-            (playback_health.SOUNDS.state()[0], "a sound is playing"),
-        )
-        return [why for on, why in busy if on]
-
-    def _tick_speaker_rebuild(self, audio: Any) -> None:
-        """Run the periodic idle rebuild from the watchdog's tick.
-
-        A reply, a session or a sound holds it back, checked at the tick and again when
-        the worker runs. Only with capture on: with it off the pipeline is NULL and its
-        stream closed, and every tried rebuild would log a skip. Upstream's mode keeps a
-        session wanted all the time, so it never runs there; the companion parks the app
-        (R-36).
-        """
-        if self._capture_on:
-            self._rebuild_speaker_if_idle(audio, self._tick_policy, self._speaker_holds)
 
     async def _on_handler_loop(self, coro: Any) -> Any:
         """Run `coro` on the handler's own loop, from any loop.
@@ -806,7 +436,7 @@ class LocalStream:
         under it, which ended the app with "malloc(): unsorted double linked
         list corrupted" after a glance five times on 2026-10-07.
         """
-        loop = self._asyncio_loop
+        loop = self._speech.loop
         try:
             current = asyncio.get_running_loop()
         except RuntimeError:
@@ -832,7 +462,7 @@ class LocalStream:
         glance at a session's open, judged against the first reply (the cold-open
         brief, 2026-10-17).
         """
-        if not self._backend_connected():
+        if not self._speech.state.is_connected:
             return {"glanced": False, "reason": "no session"}
         deps = getattr(self.handler, "deps", None)
         if deps is not None and not getattr(deps, "camera_enabled", True):
@@ -858,188 +488,6 @@ class LocalStream:
             return {"glanced": False, "reason": "the session changed"}
         return {"glanced": True}
 
-    async def close_session(self, timeout: float = 15.0) -> bool:
-        """Close the realtime session and keep it closed until asked to reopen.
-
-        Returns True once the startup loop is parked at the gate with no
-        connection open. Clearing the gate is not enough on its own: the loop
-        checks it once per iteration, and _run_realtime_session assigns
-        self.connection only after the websocket handshake and the first
-        session.update, so a close arriving while a session is being established
-        has nothing to close and the loop would go on to run that session with
-        the gate clear. Keep closing until the loop has actually parked.
-        """
-        logger.info("Realtime session close requested.")
-        self._session_wanted.clear()
-        self._session_gate_changed.set()
-        self._reset_preroll()
-        loop = asyncio.get_running_loop()
-        deadline = loop.time() + timeout
-        await self._close_live_session()
-        while True:
-            if self._session_parked.is_set() and not self._backend_connected():
-                return True
-            if loop.time() >= deadline:
-                logger.warning(
-                    "Session close did not settle within %.0f s; connected=%s parked=%s",
-                    timeout,
-                    self._backend_connected(),
-                    self._session_parked.is_set(),
-                )
-                return False
-            # Polled, not awaited: a close before launch() records the handler's loop runs on
-            # the RPC server's, and waiting there would bind the Event to that loop for good.
-            await asyncio.sleep(0.2)
-            if self._backend_connected():
-                await self._close_live_session()
-
-    async def _close_live_session(self) -> None:
-        """Drop the live realtime connection so start_up() returns.
-
-        Also drops anything still queued for the response sender. The handler's
-        shutdown() drains output_queue but not the reply queue, and the sender
-        runs while there is a connection — so a close in the middle of a turn
-        leaves a response.create() sitting in the queue for the *next* session's
-        sender to fire the moment it starts. The robot would speak unprompted
-        after the microphone had been switched off and on again.
-        """
-        try:
-            await self.handler.shutdown()
-        except asyncio.CancelledError:
-            raise
-        except Exception as e:
-            logger.debug("Handler shutdown ignored while closing the session: %s", e)
-        dropped = self.handler.drop_waiting_replies()
-        if dropped:
-            logger.info("Dropped %d queued response(s) on session close.", dropped)
-
-    def _backend_connection_status(self) -> dict[str, object]:
-        """Return whether the backend is connected and whether a session is wanted."""
-        return {
-            "backend_connected": self._backend_connected(),
-            "session_wanted": self._session_wanted.is_set(),
-        }
-
-    def _start_media_if_wanted(self) -> None:
-        """Start the pipelines, unless the app was started deaf.
-
-        The companion (R-36): then conversation.capture starts them when the
-        supervisor asks.
-        """
-        if not self._capture_on:
-            logger.info("Starting with capture off; conversation.capture turns it on")
-            return
-        self._robot.media.start_recording()
-        self._robot.media.start_playing()
-
-    async def playback_watchdog_loop(
-        self, interval_s: float = playback_health.CHECK_INTERVAL_S
-    ) -> None:
-        """Log the last measured reply lag once per interval (playback_health.check_playback).
-
-        Off the event loop. A lag over the bound is the playback guard's WARNING. Each
-        tick also runs the periodic idle rebuild.
-        """
-        while not self._stop_event.is_set():
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval_s)
-                return
-            except TimeoutError:
-                pass
-            audio = getattr(getattr(self._robot, "media", None), "audio", None)
-            pipeline = getattr(audio, "_pipeline", None)
-            if pipeline is None:
-                continue
-            try:
-                self._tick_speaker_rebuild(audio)
-            except Exception:
-                logger.warning("Idle speaker rebuild check failed", exc_info=True)
-            try:
-                await asyncio.to_thread(
-                    playback_health.check_playback, pipeline, replies=self._replies
-                )
-            except Exception:
-                logger.warning("Playback latency check failed", exc_info=True)
-
-    async def playback_guard_loop(self, interval_s: float = 0.5) -> None:
-        """Judge pushed replies against the speaker's monitor; three unheard in a row rebuild, one heard late warns.
-
-        The monitor is kept on the device the speaker plays to, off the event loop.
-        """
-        tick = 0
-        while not self._stop_event.is_set():
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval_s)
-                return
-            except TimeoutError:
-                pass
-            audio = getattr(getattr(self._robot, "media", None), "audio", None)
-            tick += 1
-            if tick % 2 == 0 and audio is not None:
-                await asyncio.to_thread(self._keep_speaker_watches, audio, self._now())
-            self._judge_replies(audio)
-
-    def _keep_speaker_watches(self, audio: Any, now: float) -> None:
-        """Keep the speaker monitor on, in one worker hop.
-
-        The speaker sink is looked up once (one MEDIA_LOCK). play_sound is wrapped again if
-        the SDK made its audio object anew.
-        """
-        try:
-            playback_health.install_sound_wrap(audio)
-        except Exception:
-            logger.warning("Could not wrap the SDK's play_sound", exc_info=True)
-        try:
-            found = playback_health.current_speaker_sink(audio, self._speaker_sink_cache)
-        except Exception:
-            logger.warning("Speaker sink lookup failed", exc_info=True)
-            return
-        try:
-            playback_health.keep_monitor(self._speaker_monitor, audio, now, found=found)
-        except Exception:
-            logger.warning("Speaker monitor check failed", exc_info=True)
-
-    def _on_monitor_buffer(self, now: float, seconds: float, speech_s: float) -> None:
-        """Pass a speaker-monitor buffer to the reply tracker."""
-        self._replies.monitored(now, seconds, speech_s)
-
-    def _judge_replies(self, audio: Any) -> None:
-        """Log the replies judged since the last tick; a rebuild verdict is carried out off the event loop."""
-        for verdict in self._replies.tick(self._now()):
-            if verdict.action == "unheard":
-                logger.info(
-                    "Reply not heard (%d in a row%s): %s",
-                    self._replies.unheard_in_a_row,
-                    ("" if self._replies.armed else "; not counted until a reply is heard"),
-                    verdict.cause,
-                )
-            elif verdict.action == "rebuild":
-                self._run_off_loop(
-                    playback_health.GOVERNOR.rebuild,
-                    audio,
-                    "unheard replies",
-                    verdict.cause,
-                )
-            elif verdict.action == "heard_after":
-                logger.info(
-                    "Reply heard after %s (first push to sound on the speaker's monitor)",
-                    verdict.cause,
-                )
-                self._mark_reply_heard()
-            elif verdict.action == "heard_late":
-                logger.warning("Reply heard late: %s (logged only, no rebuild)", verdict.cause)
-            else:
-                logger.debug("Reply %s: %s", verdict.action, verdict.cause)
-
-    def _mark_reply_heard(self) -> None:
-        """Tell the handler when the reply just judged was first heard, for the wire log."""
-        measured = self._replies.last_lag()
-        mark = getattr(self.handler, "mark_reply_heard", None)
-        if measured is None or not callable(mark):
-            return
-        push_to_sound_seconds, heard_at = measured
-        mark(heard_at - push_to_sound_seconds, heard_at)
-
     def _init_settings_ui_if_needed(self) -> None:
         """Mount the /rpc control surface on the settings app, once."""
         if self._settings_initialized:
@@ -1057,7 +505,12 @@ class LocalStream:
         # SDK isn't marked py.typed, so mypy sees rpc.method as untyped; safe here.
         @rpc.method("conversation.status")  # type: ignore[untyped-decorator]
         def _rpc_status(_params: dict[str, object]) -> dict[str, object]:
-            return {"capture": self._capture_on, **self._backend_connection_status()}
+            state = self._speech.state
+            return {
+                "capture": state.is_capture_on,
+                "backend_connected": state.is_connected,
+                "session_wanted": state.is_talk_wanted,
+            }
 
         @rpc.method("conversation.say")  # type: ignore[untyped-decorator]
         async def _rpc_say(params: dict[str, object]) -> dict[str, object]:
@@ -1067,11 +520,7 @@ class LocalStream:
             if not self.handler.is_connected():
                 raise JsonRpcError("no active session", reason="not_running")
 
-            async def _say() -> None:
-                self.clear_audio_queue()  # barge in if mid-utterance
-                await self.handler.say(text)
-
-            await self._on_handler_loop(_say())
+            await self._on_handler_loop(self._speech.say(text))
             return {"ok": True}
 
         @rpc.method("conversation.breathing")  # type: ignore[untyped-decorator]
@@ -1110,11 +559,7 @@ class LocalStream:
             if not self.handler.is_connected():
                 raise JsonRpcError("no active session", reason="not_running")
 
-            async def _type() -> None:
-                self.clear_audio_queue()  # as speaking over him would
-                await self.handler.type_text(text)
-
-            await self._on_handler_loop(_type())
+            await self._on_handler_loop(self._speech.type_text(text))
             return {"ok": True}
 
         @rpc.method("conversation.interrupt")  # type: ignore[untyped-decorator]
@@ -1122,13 +567,7 @@ class LocalStream:
             if not self.handler.is_connected():
                 raise JsonRpcError("no active session", reason="not_running")
 
-            async def _interrupt() -> None:
-                # No await between the flush and the cancel's mark: no delta of the
-                # live reply can reach the player in between.
-                self.clear_audio_queue()
-                await self.handler.cancel_response()
-
-            await self._on_handler_loop(_interrupt())
+            await self._on_handler_loop(self._speech.interrupt())
             self._last_turn_state = "listening"
             rpc.broadcast_threadsafe(
                 "conversation.turn", {"state": "listening", "reason": "interrupted"}
@@ -1138,18 +577,16 @@ class LocalStream:
         @rpc.method("conversation.mic")  # type: ignore[untyped-decorator]
         async def _rpc_mic(params: dict[str, object]) -> dict[str, object]:
             if "muted" in params:
-                was_muted = self._mic_muted
-                self._mic_muted = bool(params["muted"])
-                if self._mic_muted:
-                    # Nothing from before the mute may sit in the buffer and
-                    # later be flushed as if it were fresh -- record_loop
-                    # stops buffering while muted, but does not itself
-                    # discard whatever was already there.
-                    await self._call_on_handler_loop(self._clear_preroll)
-                logger.info("Microphone %s via /rpc", "muted" if self._mic_muted else "unmuted")
-                if self._mic_muted and not was_muted:
-                    await self._end_user_turn()
-            return {"muted": self._mic_muted}
+                microphone = self._speech.microphone
+                is_newly_muted = microphone.set_muted(muted=bool(params["muted"]))
+                if microphone.is_muted:
+                    await self._call_on_handler_loop(microphone.pre_roll.clear)
+                # Read again: another client can unmute him during the clear.
+                is_muted = microphone.is_muted
+                logger.info("Microphone %s via /rpc", "muted" if is_muted else "unmuted")
+                if is_newly_muted and is_muted:
+                    await self._on_handler_loop(self._speech.end_user_turn())
+            return {"muted": self._speech.state.is_muted}
 
         @rpc.method("conversation.audio_health")  # type: ignore[untyped-decorator]
         def _rpc_audio_health(_params: dict[str, object]) -> dict[str, object]:
@@ -1265,67 +702,31 @@ class LocalStream:
         async def _rpc_session(params: dict[str, object]) -> dict[str, object]:
             if "open" in params:
                 if bool(params["open"]):
-                    # On the handler's loop (L10): close's shutdown() writes the websocket, and
-                    # the gate's clear and shutdown's flag are then one step on the loop that
-                    # starts the next session.
-                    await self._on_handler_loop(
-                        self.open_session(
-                            preroll=bool(params.get("preroll", False)),
-                            anchor_ago=_anchor_ago(params.get("preroll_anchor_ago")),
-                            glance=params.get("glance") is True,
-                        )
+                    opening = TalkOpening(
+                        sends_pre_roll=bool(params.get("preroll", False)),
+                        anchor_seconds_ago=_anchor_ago(params.get("preroll_anchor_ago")),
+                        glances=params.get("glance") is True,
                     )
+                    await self._call_on_handler_loop(lambda: self._speech.talk_gate.open(opening))
                 else:
-                    await self._on_handler_loop(self.close_session())
-            return {
-                "wanted": self._session_wanted.is_set(),
-                "connected": self._backend_connected(),
-            }
+                    await self._on_handler_loop(self._speech.talk_gate.close())
+            state = self._speech.state
+            return {"wanted": state.is_talk_wanted, "connected": state.is_connected}
 
         @rpc.method("conversation.capture")  # type: ignore[untyped-decorator]
-        @playback_health.under_media_lock  # no speaker rebuild or reading mid-start or mid-stop
         def _rpc_capture(params: dict[str, object]) -> dict[str, object]:
-            """Stop or start audio capture outright, not merely the connection.
-
-            The SDK's GStreamerAudio holds ONE pipeline carrying both the record
-            and the playback chains: stop_recording() sets it to NULL and
-            start_playing() sets it to PLAYING. So capture and playback move
-            together whether we like it or not, and pretending otherwise would
-            let the robot speak while reporting a stopped microphone. Both are
-            moved here, deliberately.
-            """
             if "on" in params:
-                wanted = bool(params["on"])
-                if wanted != self._capture_on:
-                    media = self._robot.media
-                    if wanted:
-                        media.start_recording()
-                        media.start_playing()
-                        self._speaker_started_at = self._now()  # a new stream: no idle refresh due
-                    else:
-                        media.stop_recording()
-                        media.stop_playing()
-                        self._end_user_turn_soon()
-                        # No audio from before a capture-off may survive into
-                        # a later session. On the handler's loop, where record_loop
-                        # appends: this route is synchronous and holds the media lock.
-                        loop = self._asyncio_loop
-                        if loop is not None and loop.is_running():
-                            loop.call_soon_threadsafe(self._clear_preroll)
-                        else:
-                            self._clear_preroll()
-                    self._capture_on = wanted
-                    logger.info("Audio capture %s via /rpc", "started" if wanted else "stopped")
-            return {"on": self._capture_on}
+                self._speech.microphone.set_capture(on=bool(params["on"]))
+            return {"on": self._speech.state.is_capture_on}
 
         @rpc.method("conversation.pose")  # type: ignore[untyped-decorator]
         def _rpc_pose(params: dict[str, object]) -> dict[str, object]:
             """Hold the body in a target pose until released.
 
             Holding queues an infinite move as the movement manager's current
-            move, which blocks its own idle breathing: moves.py's
-            _manage_breathing only starts breathing when there is no current
-            move, and an infinite move never ends on its own.
+            move, which blocks its own idle breathing: the companion's move queue
+            only starts breathing when there is no current move, and an infinite
+            move never ends on its own.
             """
             manager = self._movement_manager()
             if manager is None:
@@ -1410,7 +811,7 @@ class LocalStream:
             """
             media = self._robot.media
             if params.get("stop"):  # off the loop: the stop waits for the playbin's NULL
-                await asyncio.to_thread(playback_health.stop_sound)
+                await asyncio.to_thread(sound_files.stop_sound)
                 return {"playing": False}
             path = params.get("file")
             if not isinstance(path, str) or not os.path.isfile(path):
@@ -1526,7 +927,7 @@ class LocalStream:
             Each move is a library dance move played for `beats` at `bpm`, its amplitudes
             scaled by `amplitude`, the antennas still, and wobbling off until the last move
             has played or was dropped. Queued moves set a hold aside, as a cue does; a later
-            hold, or {release: true}, ends the dance (moves.py's release_hold).
+            hold, or {release: true}, ends the dance (MovementManager.release_hold).
             """
             return await self._queue_dance(params)
 
@@ -1535,70 +936,11 @@ class LocalStream:
 
         self._settings_initialized = True
 
-    async def _settle_preroll_on_connect(self) -> None:
-        """Wait for the next connection, then flush or discard the pre-roll buffer.
-
-        Runs alongside one handler.start_up() attempt. Once a connection comes
-        up, the buffer is fed into the handler, in order, if open_session()
-        marked this connection for it; otherwise it is discarded unflushed.
-
-        Wrapped in one try/finally covering the whole method, so the buffer
-        and the flag are reset on every exit -- not just a successful flush
-        or discard, but also a stop, or this task being cancelled while still
-        waiting for a connection that never came (start_up() failed before
-        handler.connection was ever set). Without that, an attempt that never
-        connects would leave the flag armed for whichever later retry, or
-        handler rebuilt for an unrelated reason, happens to connect next --
-        authorising a flush that connection was never actually asked for.
-
-        Drains left-to-right until the buffer is genuinely empty, not just
-        however many frames were there when the connection came up: while a
-        flush is in flight, record_loop queues live frames behind it (see
-        record_loop) instead of sending them directly, so whatever arrives
-        during the drain is caught here too, in order, rather than racing the
-        drain's own handler.receive() calls to the handler. Each frame is
-        also checked against its own arrival time and dropped, unsent, if it
-        has sat in the buffer longer than PREROLL_SECONDS -- the duration
-        bound only limits how much audio accumulates, not how long any of it
-        has been waiting, so a long gap with nothing new to trim the buffer
-        (a mute, a stretch of silence) would otherwise let stale audio ride
-        along into a much later flush.
-        """
-        try:
-            while not self._backend_connected():
-                if self._stop_event.is_set():
-                    return
-                await asyncio.sleep(_PREROLL_POLL_INTERVAL_S)
-
-            if self._glance_on_connect:
-                # The cold-open brief (2026-10-17): the glance runs beside the pre-roll
-                # flush, not ahead of it, so the person's words reach the server about
-                # 1.1 s sooner. Its frame lands long before the first reply can be
-                # created; the handler logs the margin either way.
-                self._glance_on_connect = False
-                glance = asyncio.ensure_future(self._glance_at_open())
-                self._background.add(glance)
-                glance.add_done_callback(self._background.discard)
-
-            if not self._preroll_flush_pending:
-                return
-
-            now = self._preroll_clock()
-            anchor = self._preroll_anchor if self._preroll_anchor is not None else now
-            while self._preroll:
-                frame = self._preroll.popleft()
-                timestamp = self._preroll_times.popleft()
-                if anchor - timestamp > PREROLL_SECONDS or now - timestamp > PREROLL_BUFFER_SECONDS:
-                    continue
-                try:
-                    await self.handler.receive(frame)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.exception("Pre-roll flush aborted: handler.receive() failed")
-                    break
-        finally:
-            self._reset_preroll()
+    def _start_glance_at_open(self) -> None:
+        """Start the glance at a session's open, on the handler's loop."""
+        glance = asyncio.ensure_future(self._glance_at_open())
+        self._background.add(glance)
+        glance.add_done_callback(self._background.discard)
 
     async def _glance_at_open(self) -> None:
         """Glance at a wake's open, beside the pre-roll flush.
@@ -1616,61 +958,12 @@ class LocalStream:
         else:
             logger.warning("No glance at open: %s", result.get("reason"))
 
-    async def _run_handler_startup_loop(self) -> None:
-        """Start the realtime handler and keep settings UI alive after backend failures."""
-        while not self._stop_event.is_set():
-            await self._await_session_wanted()
-            if self._stop_event.is_set():
-                return
-            if not has_hf_realtime_target():
-                await self._sleep_until_gate_changes(0.5)
-                continue
-
-            preroll_watch = asyncio.ensure_future(self._settle_preroll_on_connect())
-            try:
-                await self.handler.start_up()
-            except asyncio.CancelledError:
-                raise
-            except Exception as e:
-                logger.warning(
-                    "Backend failed to start: %s. retrying in %.1f seconds.",
-                    e,
-                    self._backend_retry_delay,
-                    exc_info=logger.isEnabledFor(logging.DEBUG),
-                )
-            else:
-                if self._stop_event.is_set():
-                    return
-                logger.info(
-                    "Backend session ended. retrying in %.1f seconds.",
-                    self._backend_retry_delay,
-                )
-            finally:
-                preroll_watch.cancel()
-                with contextlib.suppress(asyncio.CancelledError):
-                    await preroll_watch
-                if not self._backend_connected():
-                    # Safety net alongside _settle_preroll_on_connect's own
-                    # try/finally: if start_up() fails (or is cancelled)
-                    # before ever yielding control -- a purely synchronous
-                    # failure -- preroll_watch can be cancelled before it has
-                    # run a single line of its own body, including its
-                    # finally, so it never gets the chance to consume the
-                    # flag itself. Idempotent with that reset when the
-                    # watcher did run (this attempt's flag is already False
-                    # by then); the fix only when it did not.
-                    self._preroll_flush_pending = False
-
-            await self._sleep_until_gate_changes(self._backend_retry_delay)
-
     def launch(self) -> None:
-        """Start the recorder/player and run the async processing loops.
+        """Run the conversation on the calling thread until close()."""
+        self._speech.launch(self._prepare)
 
-        Without a Hugging Face target in the environment (the instance .env included) it logs
-        the missing setting and returns.
-        """
-        self._stop_event.clear()
-
+    def _prepare(self) -> bool:
+        """Read the instance .env and mount /rpc; return whether there is a backend target."""
         # Try to load an existing instance .env first (covers subsequent runs)
         if self._instance_path:
             try:
@@ -1691,100 +984,19 @@ class LocalStream:
                 "%s not found. Set it in the app .env before starting the Hugging Face backend.",
                 HF_REALTIME_WS_URL_ENV,
             )
-            return
-
-        # Start media after key is set/available
-        self._start_media_if_wanted()
-
-        async def runner() -> None:
-            # Capture loop for cross-thread personality actions
-            loop = asyncio.get_running_loop()
-            self._asyncio_loop = loop  # type: ignore[assignment]
-            # Connect the backend first so it overlaps the warmup and audio config below.
-            handler_task = asyncio.create_task(
-                self._run_handler_startup_loop(), name="realtime-handler"
-            )
-            self._tasks = [handler_task]
-            await asyncio.gather(
-                asyncio.sleep(1),  # give the pipelines time to start
-                asyncio.to_thread(apply_audio_startup_config, self._robot, logger=logger),
-            )
-            self._tasks += [
-                asyncio.create_task(self.record_loop(), name="stream-record-loop"),
-                asyncio.create_task(self.play_loop(), name="stream-play-loop"),
-                asyncio.create_task(self.playback_watchdog_loop(), name="playback-watchdog"),
-                asyncio.create_task(self.playback_guard_loop(), name="playback-guard"),
-                asyncio.create_task(self.send_watch_loop(), name="send-watch"),
-            ]
-            try:
-                await asyncio.gather(*self._tasks)
-            except asyncio.CancelledError:
-                logger.info("Tasks cancelled during shutdown")
-            finally:
-                # Ensure handler connection is closed
-                await self.handler.shutdown()
-
-        asyncio.run(runner())
+            return False
+        return True
 
     def close(self) -> None:
-        """Stop the stream and underlying media pipelines.
-
-        This method:
-        - Stops audio recording and playback first
-        - Sets the stop event to signal async loops to terminate
-        - Cancels all pending async tasks (openai-handler, record-loop, play-loop)
-        """
+        """Stop the conversation, from any thread."""
         logger.info("Stopping LocalStream...")
-        try:
-            self._speaker_monitor.stop()
-        except Exception as e:
-            logger.debug(f"Error stopping the speaker monitor: {e}")
+        self._speech.stop()
 
-        # Stop media pipelines FIRST before cancelling async tasks
-        # This ensures clean shutdown before PortAudio cleanup
-        try:
-            self._robot.media.stop_recording()
-        except Exception as e:
-            logger.debug(f"Error stopping recording (may already be stopped): {e}")
-
-        try:
-            self._robot.media.stop_playing()
-        except Exception as e:
-            logger.debug(f"Error stopping playback (may already be stopped): {e}")
-
-        # close() runs on watcher threads, loop-owned state must change on the loop.
-        loop = self._asyncio_loop
-        if loop is None or not loop.is_running():
-            self._stop_event.set()
-            return
-        loop.call_soon_threadsafe(self._stop_event.set)
-        for task in self._tasks:
-            if not task.done():
-                loop.call_soon_threadsafe(task.cancel)
-
-    async def _end_user_turn(self) -> None:
-        """End a half-heard user turn when the microphone is muted or stopped (audit A4)."""
-        end = getattr(self.handler, "end_user_turn", None)
-        if end is None:
-            return
-        result = end()
-        if inspect.isawaitable(result):
-            try:
-                await self._on_handler_loop(result)
-            except Exception:
-                logger.debug("could not end the user turn", exc_info=True)
-
-    def _end_user_turn_soon(self) -> None:
-        """_end_user_turn from a synchronous route, on the handler's loop."""
-        loop = self._asyncio_loop
-        if loop is not None and loop.is_running():
-            asyncio.run_coroutine_threadsafe(self._end_user_turn(), loop)
-
-    def _note_frame(self, frame: Any) -> float | None:
+    def _note_frame(self, frame: Any) -> None:
         """Count a microphone frame and its level, for conversation.audio_health.
 
-        The frame is measured once. Returns its RMS as the level meter reads it (an int16 frame at
-        full scale 32768, a float32 one as it is), or None for any other dtype or a failed read.
+        The frame is measured once. The level meter's reading of it is kept too (an int16 frame at
+        full scale 32768, a float32 one as it is; None for any other dtype or a failed read).
         """
         now = time.monotonic()
         level = None
@@ -1796,11 +1008,10 @@ class LocalStream:
             level = raw / 32768.0 if kind == np.int16 else raw if kind == np.float32 else None
         except Exception:
             rms = 0.0
-        self._last_frame_at = now
         self._recent_frames.append((now, rms))
         while self._recent_frames and now - self._recent_frames[0][0] > _HEALTH_WINDOW_S:
             self._recent_frames.popleft()
-        return level
+        self._user_level = level
 
     def audio_health(self) -> dict[str, object]:
         """Report what the microphone actually delivers (the companion's audio audit, A2).
@@ -1830,160 +1041,19 @@ class LocalStream:
                         current = element.get_property("current-device")
             except Exception:
                 logger.debug("audio_health: could not read the capture element", exc_info=True)
+        state = self._speech.state
         return {
-            "capture": self._capture_on,
-            "muted": self._mic_muted,
+            "capture": state.is_capture_on,
+            "muted": state.is_muted,
             "requested_source": requested,
             "current_source": current,
-            "last_frame_age_s": (
-                None if self._last_frame_at is None else now - self._last_frame_at
-            ),
+            "last_frame_age_s": None if state.last_frame_at is None else now - state.last_frame_at,
             "frames_5s": len(recent),
             "rms_5s": float(np.mean(recent)) if recent else 0.0,
         }
 
-    def clear_audio_queue(self) -> tuple[float, float] | None:
-        """Flush queued playback audio immediately on user barge-in.
-
-        On the local GStreamer backend, flushes the playback appsrc alone, since
-        the SDK's ``clear_player()`` pauses the pipeline the microphone shares
-        (the companion's audio audit, A1). Any other backend gets its own
-        ``clear_player()`` (the WebRTC one also tells the daemon to drop audio
-        already queued for the speaker), and older SDKs ``clear_output_buffer()``.
-        """
-        logger.info("User intervention: flushing player queue")
-        cut = self._replies.flushed(
-            self._now()
-        )  # dropped audio is not unheard; (seconds, unplayed)
-        audio = getattr(self._robot.media, "audio", None)
-        if audio is not None:
-            appsrc = getattr(audio, "_appsrc", None)
-            if appsrc is not None and type(audio).__name__ == "GStreamerAudio":
-                # The local pipeline: the playback branch only, never the
-                # microphone (see _flush_appsrc). The WebRTC client keeps its own
-                # clear_player(), which also drops what the daemon has queued.
-                wobbler = getattr(audio, "_head_wobbler", None)
-                if wobbler is not None:
-                    wobbler.reset()
-                audio._appsrc_pts = -1  # the next reply starts a new run (DISCONT)
-                _flush_appsrc(appsrc)
-            elif hasattr(audio, "clear_player") and callable(audio.clear_player):
-                audio.clear_player()
-            elif hasattr(audio, "clear_output_buffer") and callable(audio.clear_output_buffer):
-                # Older SDK without clear_player(); best-effort.
-                audio.clear_output_buffer()
-        # Drain the handler's pending output in place — do NOT replace the
-        # queue object, since emit() may be awaiting it (wait_for_item).
-        self._drain_output_queue()
-        return cut
-
-    def _drain_output_queue(self) -> None:
-        """Empty the handler's output queue in place without replacing it."""
-        queue = getattr(self.handler, "output_queue", None)
-        if queue is None:
-            return
-        while not queue.empty():
-            try:
-                queue.get_nowait()
-            except asyncio.QueueEmpty:
-                break
-
-    def _append_preroll(self, frame: Any) -> None:
-        """Add one frame to the pre-roll buffer, trimming to PREROLL_SECONDS from the front.
-
-        The single path every buffered frame goes through -- captured while
-        disconnected or muted, or queued behind an in-flight flush -- so the
-        duration bound and each frame's arrival timestamp are always kept
-        consistent, regardless of which caller added it.
-        """
-        sample_rate, samples = frame
-        self._preroll.append(frame)
-        self._preroll_times.append(self._preroll_clock())
-        self._preroll_duration += len(samples) / sample_rate
-        while self._preroll and self._preroll_duration > PREROLL_BUFFER_SECONDS:
-            oldest_rate, oldest_samples = self._preroll.popleft()
-            self._preroll_times.popleft()
-            self._preroll_duration -= len(oldest_samples) / oldest_rate
-
-    def _clear_preroll(self) -> None:
-        """Discard the pre-roll buffer's contents, leaving any pending flush flag alone."""
-        self._preroll.clear()
-        self._preroll_times.clear()
-        self._preroll_duration = 0.0
-
-    def _reset_preroll(self) -> None:
-        """Discard the pre-roll buffer and cancel any pending flush."""
-        self._clear_preroll()
-        self._preroll_flush_pending = False
-        self._preroll_anchor = None
-        self._glance_on_connect = False
-
-    async def record_loop(self) -> None:
-        """Read mic frames from the recorder and forward them to the handler.
-
-        While capture is on, not muted, and no realtime connection is up,
-        recent frames are also kept in a short pre-roll buffer (see
-        PREROLL_SECONDS) instead of being lost, so a spoken name and the
-        command that follows it in the same breath are not lost during the
-        moment it takes a session to connect. While a pre-roll flush is in
-        flight, live frames are queued behind it rather than sent directly,
-        so they cannot overtake the frames the flush hasn't sent yet. While
-        muted, the buffer is actively cleared rather than merely not grown,
-        so audio from before the mute cannot sit there and outlast it.
-        """
-        input_sample_rate = self._robot.media.get_input_audio_samplerate()
-        logger.debug(f"Audio recording started at {input_sample_rate} Hz")
-
-        while not self._stop_event.is_set():
-            if not self._capture_on:
-                self._capture_watch.reset()  # time with capture off is no gap
-                # No audio from before a capture-off may survive into a later
-                # session.
-                self._clear_preroll()
-                # conversation.capture {"on": false} sets the pipeline to NULL, so
-                # get_audio_sample() would return None on every call from here on;
-                # polling it with only asyncio.sleep(0) to yield would busy-loop and
-                # pin a CPU core -- measured on the robot to drag the motor control
-                # loop from 49.5 Hz to 45.9 Hz. Back off instead of polling.
-                await asyncio.sleep(0.1)
-                continue
-            # Off the event loop (the companion's audio audit, A6): the pull blocks
-            # up to 20 ms, which stalled the websocket sends and the player.
-            audio_frame = await asyncio.to_thread(self._robot.media.get_audio_sample)
-            self._watch_capture(audio_frame is not None)
-            if self._mic_muted:
-                # No audio from while the mic is muted may sit in the buffer
-                # and grow stale -- duration is tracked in audio time, not
-                # wall time, so nothing would otherwise age it out for as
-                # long as the mute lasts.
-                self._clear_preroll()
-            elif audio_frame is not None:
-                level = self._note_frame(audio_frame)
-                frame = (input_sample_rate, audio_frame)
-                connected = self._backend_connected()
-                if connected and self._preroll_flush_pending:
-                    # A flush is in flight: queue behind whatever it hasn't
-                    # sent yet instead of sending this frame directly, so a
-                    # live frame can never overtake -- or land between --
-                    # the still-unflushed pre-roll frames ahead of it. Routed
-                    # through the same bounded, timestamped append as every
-                    # other path into the buffer.
-                    self._append_preroll(frame)
-                else:
-                    self._send_since = self._now()
-                    await self.handler.receive(frame)
-                    self._sent()
-                    if not connected:
-                        self._append_preroll(frame)
-                self._emit_level("user", audio_frame, level)
-            await asyncio.sleep(0)  # avoid busy loop
-
-    def _sent(self) -> None:
-        """A frame's send returned: one that stalled held every frame behind it, which is no capture gap."""
-        since, self._send_since = self._send_since, None
-        waited = 0.0 if since is None else self._now() - since
-        if waited > playback_health.SEND_STALL_S or self._send_stall_told:
-            self._capture_watch.reset()
+    def _tell_stall_over(self, waited: float) -> None:
+        """Tell the companion that a stalled send returned, if it was told of the stall."""
         if self._send_stall_told:
             self._send_stall_told = False
             logger.info(
@@ -1993,23 +1063,18 @@ class LocalStream:
             if self._rpc is not None:
                 self._rpc.broadcast_threadsafe("conversation.backend_send", {"stalled": False})
 
-    async def send_watch_loop(self, interval_s: float = 1.0) -> None:
+    async def send_watch_loop(self, stopping: asyncio.Event, interval_s: float = 1.0) -> None:
         """Each second, tell the companion while a frame's backend send has not returned.
 
         The record loop waits behind it, so no frames are read: without this the companion
         takes the silence for a deaf microphone (2026-11-05).
         """
-        while not self._stop_event.is_set():
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval_s)
-                return
-            except TimeoutError:
-                pass
-            since = self._send_since
+        while not await is_set_within(interval_s, stopping):
+            since = self._speech.state.sending_since
             if since is None:
                 continue
             waited = self._now() - since
-            if waited <= playback_health.SEND_STALL_S:
+            if waited <= SEND_STALL_S:
                 continue
             if not self._send_stall_told:
                 self._send_stall_told = True
@@ -2023,76 +1088,3 @@ class LocalStream:
                     "conversation.backend_send",
                     {"stalled": True, "for_s": round(waited, 1)},
                 )
-
-    def _watch_capture(self, got_frame: bool) -> None:
-        """Feed the capture-gap trigger one poll; a stall or a gap is acted on off the event loop."""
-        now = self._now()
-        watch = self._capture_watch
-        verdict = watch.frame(now) if got_frame else watch.idle(now)
-        if verdict.action == "ok":
-            return
-        audio = getattr(getattr(self._robot, "media", None), "audio", None)
-        self._run_off_loop(playback_health.act_on_capture, verdict, audio)
-
-    def _run_off_loop(self, func: Callable[..., Any], *args: Any) -> None:
-        """Run ``func`` in a worker thread without waiting for it; a failure is logged."""
-        future = asyncio.ensure_future(asyncio.to_thread(func, *args))
-        self._background.add(future)
-
-        def done(f: "asyncio.Future[Any]") -> None:
-            self._background.discard(f)
-            if not f.cancelled() and f.exception() is not None:
-                logger.warning("%s failed", getattr(func, "__name__", func), exc_info=f.exception())
-
-        future.add_done_callback(done)
-
-    async def play_loop(self) -> None:
-        """Fetch outputs from the handler: log text and play audio frames."""
-        while not self._stop_event.is_set():
-            handler = self.handler
-            try:
-                handler_output = await asyncio.wait_for(handler.emit(), timeout=0.5)
-            except TimeoutError:
-                continue
-
-            if isinstance(handler_output, AdditionalOutputs):
-                for msg in handler_output.args:
-                    content = msg.get("content", "")
-                    if isinstance(content, str):
-                        logger.info(
-                            "role=%s content=%s",
-                            msg.get("role"),
-                            content if len(content) < 500 else content[:500] + "…",
-                        )
-
-            elif isinstance(handler_output, tuple):
-                _, audio_data = handler_output
-
-                # Skip empty audio frames
-                if audio_data.size == 0:
-                    continue
-
-                # Reshape if needed
-                if audio_data.ndim == 2:
-                    # channels-last convention
-                    if audio_data.shape[1] > audio_data.shape[0]:
-                        audio_data = audio_data.T
-                    # Multiple channels -> Mono channel
-                    if audio_data.shape[1] > 1:
-                        audio_data = audio_data[:, 0]
-
-                # Cast if needed
-                audio_frame = audio_to_float32(audio_data)
-
-                seconds, speech = playback_health.loud_seconds(
-                    audio_frame, int(handler_output[0] or 0)
-                )
-                now = self._now()
-                self._robot.media.push_audio_sample(audio_frame)
-                self._replies.pushed(now, seconds, speech)
-                self._emit_level("assistant", audio_frame)
-
-            else:
-                logger.debug("Ignoring output type=%s", type(handler_output).__name__)
-
-            await asyncio.sleep(0)  # yield to event loop

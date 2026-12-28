@@ -2,12 +2,7 @@
 
 import reachy_companion.speech.audio_frames as audio_frames
 import reachy_companion.speech.audio_startup as audio_startup
-import reachy_companion.speech.capture_watch as capture_watch
 import reachy_companion.speech.model_image as model_image_here
-import reachy_companion.speech.reply_playback as reply_playback
-import reachy_companion.speech.sound_files as sound_files
-import reachy_companion.speech.speaker_monitor as speaker_monitor
-import reachy_companion.speech.speaker_rebuild as speaker_rebuild
 import reachy_companion.speech.speech_ports as speech_ports
 import reachy_companion.speech.tool as tool_here
 import reachy_companion.speech.tool_calls as tool_calls
@@ -15,7 +10,6 @@ import reachy_companion.speech.tool_calls as tool_calls
 from reachy_mini_conversation_app import (
     conversation_handler,
     model_image,
-    playback_health,
     streaming,
 )
 from reachy_mini_conversation_app.audio import startup_config
@@ -44,23 +38,6 @@ def test_the_frames_the_handler_and_the_picture_encoder_are_the_companions() -> 
     assert streaming.frame_rms is audio_frames.frame_rms
     assert conversation_handler.ConversationHandler is speech_ports.ConversationHandler
     assert model_image.MODEL_IMAGE is model_image_here.MODEL_IMAGE
-
-
-def test_the_checks_on_his_sound_are_the_companions() -> None:
-    """The console reads each check through the old path and the companion defines it."""
-    assert playback_health.GOVERNOR is speaker_rebuild.GOVERNOR
-    assert playback_health.MEDIA_LOCK is speaker_rebuild.MEDIA_LOCK
-    assert playback_health.under_media_lock is speaker_rebuild.under_media_lock
-    assert playback_health.idle_policies is speaker_rebuild.idle_policies
-    assert playback_health.CaptureWatch is capture_watch.CaptureWatch
-    assert playback_health.act_on_capture is capture_watch.act_on_capture
-    assert playback_health.ReplyTracker is reply_playback.ReplyTracker
-    assert playback_health.check_playback is reply_playback.check_playback
-    assert playback_health.SpeakerMonitor is speaker_monitor.SpeakerMonitor
-    assert playback_health.keep_monitor is speaker_monitor.keep_monitor
-    assert playback_health.SOUNDS is sound_files.SOUNDS
-    assert playback_health.install_sound_wrap is sound_files.install_sound_wrap
-    assert playback_health.stop_sound is sound_files.stop_sound
 
 
 def test_the_audio_startup_parameters_are_the_companions() -> None:
