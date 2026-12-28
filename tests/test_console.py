@@ -39,6 +39,13 @@ def _rpc_call(app: FastAPI, method: str, params: Any = None) -> dict[str, Any]:
         return ws.receive_json()
 
 
+def _mock_handler() -> MagicMock:
+    """Return a handler that takes any call, with no session."""
+    handler = MagicMock()
+    handler.is_connected.return_value = False
+    return handler
+
+
 async def _wait_until(predicate: Any, timeout: float = 1.0) -> None:
     """Wait until a test predicate becomes true."""
     deadline = asyncio.get_running_loop().time() + timeout
@@ -53,7 +60,7 @@ def test_mic_reports_and_toggles_mute_state_over_rpc() -> None:
     """The mic starts live; conversation.mic exposes and flips the pause state."""
     app = FastAPI()
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(MagicMock(), robot, settings_app=app)
+    stream = LocalStream(_mock_handler(), robot, settings_app=app)
     stream._init_settings_ui_if_needed()
 
     assert _rpc_call(app, "conversation.mic")["result"] == {"muted": False}
@@ -67,8 +74,7 @@ def test_conversation_session_opens_closes_and_reads_back() -> None:
     """conversation.session mirrors conversation.mic: optional param, state returned."""
     app = FastAPI()
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    handler = MagicMock()
-    handler.connection = None
+    handler = _mock_handler()
     handler.shutdown = AsyncMock()
     stream = LocalStream(handler, robot, settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -99,8 +105,7 @@ def test_status_over_rpc_carries_session_wanted() -> None:
     """
     app = FastAPI()
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    handler = MagicMock()
-    handler.connection = None
+    handler = _mock_handler()
     handler.shutdown = AsyncMock()
     stream = LocalStream(handler, robot, settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -127,7 +132,7 @@ def test_capture_verb_stops_and_starts_both_pipelines() -> None:
         stop_playing=MagicMock(),
         start_playing=MagicMock(),
     )
-    stream = LocalStream(MagicMock(), robot, settings_app=app)
+    stream = LocalStream(_mock_handler(), robot, settings_app=app)
     stream._init_settings_ui_if_needed()
 
     assert _rpc_call(app, "conversation.capture", {"on": False})["result"] == {"on": False}
@@ -143,7 +148,7 @@ def test_capture_verb_without_a_parameter_only_reports() -> None:
     """Reading conversation.capture back must not itself change the state."""
     app = FastAPI()
     robot = _audio_robot(start_recording=MagicMock())
-    stream = LocalStream(MagicMock(), robot, settings_app=app)
+    stream = LocalStream(_mock_handler(), robot, settings_app=app)
     stream._init_settings_ui_if_needed()
     stream._speech.microphone.is_capture_on = False
 
@@ -160,7 +165,7 @@ def test_capture_state_appears_in_status() -> None:
         stop_playing=MagicMock(),
         start_playing=MagicMock(),
     )
-    stream = LocalStream(MagicMock(), robot, settings_app=app)
+    stream = LocalStream(_mock_handler(), robot, settings_app=app)
     stream._init_settings_ui_if_needed()
 
     _rpc_call(app, "conversation.capture", {"on": False})
@@ -172,7 +177,7 @@ def _pose_stream() -> tuple[LocalStream, MovementManager, FastAPI]:
     app = FastAPI()
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
     manager = MovementManager(MagicMock())
-    handler = MagicMock()
+    handler = _mock_handler()
     handler.deps = SimpleNamespace(movement_manager=manager)
     stream = LocalStream(handler, robot, settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -357,7 +362,7 @@ def test_pose_without_a_movement_manager_reports_not_running() -> None:
     """A handler with no wired movement manager fails predictably, not silently."""
     app = FastAPI()
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    handler = MagicMock()
+    handler = _mock_handler()
     handler.deps = SimpleNamespace(movement_manager=None)
     stream = LocalStream(handler, robot, settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -371,7 +376,7 @@ def test_rest_api_is_removed_in_favor_of_rpc() -> None:
     """The /api/v1 REST + SSE surface is gone; control is JSON-RPC over /rpc."""
     app = FastAPI()
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(MagicMock(), robot, settings_app=app)
+    stream = LocalStream(_mock_handler(), robot, settings_app=app)
     stream._init_settings_ui_if_needed()
     client = TestClient(app)
 
@@ -400,8 +405,7 @@ def test_backend_startup_failure_does_not_stop_localstream(
     monkeypatch.setattr(config, "HF_REALTIME_WS_URL", "ws://127.0.0.1:8765/v1/realtime")
 
     app = FastAPI()
-    handler = MagicMock()
-    handler.connection = None
+    handler = _mock_handler()
     handler.shutdown = AsyncMock()
     media = SimpleNamespace(
         audio=None,
@@ -443,7 +447,9 @@ def test_local_stream_launch_returns_without_starting_media_when_the_hf_target_i
 
     media = SimpleNamespace(audio=None, start_recording=MagicMock(), start_playing=MagicMock())
     robot = SimpleNamespace(media=media)
-    stream = LocalStream(MagicMock(), robot, settings_app=FastAPI(), instance_path=str(tmp_path))
+    stream = LocalStream(
+        _mock_handler(), robot, settings_app=FastAPI(), instance_path=str(tmp_path)
+    )
 
     init_settings_ui = MagicMock()
     monkeypatch.setattr(stream, "_init_settings_ui_if_needed", init_settings_ui)
@@ -476,6 +482,9 @@ class _FakeSessionHandler:
         self.received: list[tuple[int, Any]] = []
         self.started = asyncio.Event()
         self.stopped = asyncio.Event()
+
+    def is_connected(self) -> bool:
+        return self.connection is not None
 
     def drop_waiting_replies(self) -> int:
         return 0
@@ -516,7 +525,7 @@ async def _stop_fake_session_loop(
 
 
 def _rpc_robot() -> SimpleNamespace:
-    """Return a robot mock whose audio pipeline supports clear_audio_queue()."""
+    """Return a robot mock whose audio pipeline can be cleared."""
     audio = SimpleNamespace(clear_player=MagicMock(), clear_output_buffer=MagicMock())
     return SimpleNamespace(media=SimpleNamespace(audio=audio))
 
@@ -524,7 +533,7 @@ def _rpc_robot() -> SimpleNamespace:
 def test_rpc_status_and_mic_over_websocket() -> None:
     """conversation.status/mic are reachable over the /rpc JSON-RPC WebSocket."""
     app = FastAPI()
-    stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app)
+    stream = LocalStream(_mock_handler(), _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
     client = TestClient(app)
     with client.websocket_connect("/rpc") as ws:
@@ -543,7 +552,7 @@ def test_rpc_status_and_mic_over_websocket() -> None:
 
 def test_rpc_interrupt_broadcasts_turn_listening() -> None:
     """conversation.interrupt clears playback and pushes a turn:listening event."""
-    handler = MagicMock()
+    handler = _mock_handler()
     handler.output_queue = asyncio.Queue()
     handler.is_connected.return_value = True
     handler.cancel_response = AsyncMock()
@@ -562,8 +571,7 @@ def test_rpc_interrupt_broadcasts_turn_listening() -> None:
 
 def test_rpc_say_requires_active_session() -> None:
     """conversation.say fails with not_running when no session is connected."""
-    handler = MagicMock()
-    handler.is_connected.return_value = False
+    handler = _mock_handler()
     app = FastAPI()
     stream = LocalStream(handler, _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -578,7 +586,7 @@ def test_rpc_say_requires_active_session() -> None:
 def test_rpc_transcript_notification_broadcast() -> None:
     """The handler's transcript observer pushes conversation.transcript events."""
     app = FastAPI()
-    stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app)
+    stream = LocalStream(_mock_handler(), _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
     with TestClient(app).websocket_connect("/rpc") as ws:
         stream._dispatch_transcript("assistant", "hello there", True)
@@ -590,7 +598,7 @@ def test_rpc_transcript_notification_broadcast() -> None:
 def test_rpc_transcript_of_a_cut_reply_carries_its_artifact_mark() -> None:
     """The output gate's verdict travels with the reply: the supervisor never re-judges it."""
     app = FastAPI()
-    stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app)
+    stream = LocalStream(_mock_handler(), _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
     with TestClient(app).websocket_connect("/rpc") as ws:
         stream._dispatch_transcript("assistant", "stay_quiet", True, "leaked tool call")
@@ -606,7 +614,7 @@ def test_rpc_transcript_of_a_cut_reply_carries_its_artifact_mark() -> None:
 def test_rpc_tool_call_notification_broadcast() -> None:
     """The handler's tool-call observer pushes conversation.tool events, and reports delivery."""
     app = FastAPI()
-    stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app)
+    stream = LocalStream(_mock_handler(), _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
     payload = {
         "name": "camera",
@@ -627,7 +635,7 @@ def test_rpc_tool_call_notification_broadcast() -> None:
 def test_rpc_tool_call_notification_not_delivered_without_a_peer() -> None:
     """With no /rpc client attached, the tool-call dispatch reports it could not be delivered."""
     app = FastAPI()
-    stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app)
+    stream = LocalStream(_mock_handler(), _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
 
     delivered = stream._dispatch_tool_call({"name": "camera"})
@@ -637,7 +645,7 @@ def test_rpc_tool_call_notification_not_delivered_without_a_peer() -> None:
 
 def test_tool_call_observer_is_wired_to_handler_on_attach() -> None:
     """console.py wires the handler's set_tool_call_observer the same way as the others."""
-    handler = MagicMock()
+    handler = _mock_handler()
     LocalStream(handler, _rpc_robot())
     handler.set_tool_call_observer.assert_called_once()
 
@@ -645,7 +653,7 @@ def test_tool_call_observer_is_wired_to_handler_on_attach() -> None:
 def test_the_removed_settings_methods_are_not_on_rpc() -> None:
     """The voice, personality and backend-config settings are not reachable over /rpc."""
     app = FastAPI()
-    stream = LocalStream(MagicMock(), _rpc_robot(), settings_app=app)
+    stream = LocalStream(_mock_handler(), _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
     with TestClient(app).websocket_connect("/rpc") as ws:
         for number, method in enumerate(("voices.list", "personalities.list", "backend.config")):
@@ -657,7 +665,7 @@ def test_a_parked_start_has_no_session_wanted(monkeypatch: pytest.MonkeyPatch) -
     """R-36: started by the supervisor, the app opens nothing until asked."""
     monkeypatch.setenv("REACHY_MINI_SESSION_ON_START", "closed")
     app = FastAPI()
-    stream = LocalStream(MagicMock(), _audio_robot(), settings_app=app)
+    stream = LocalStream(_mock_handler(), _audio_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
     assert not stream._speech.talk_gate._wanted.is_set()
     assert _rpc_call(app, "conversation.session")["result"]["wanted"] is False
@@ -670,7 +678,7 @@ def test_a_deaf_start_captures_only_once_capture_is_asked_for(
     monkeypatch.setenv("REACHY_MINI_CAPTURE_ON_START", "off")
     app = FastAPI()
     robot = _audio_robot(start_recording=MagicMock(), start_playing=MagicMock())
-    stream = LocalStream(MagicMock(), robot, settings_app=app)
+    stream = LocalStream(_mock_handler(), robot, settings_app=app)
     stream._init_settings_ui_if_needed()
 
     assert not robot.media.start_recording.called and not robot.media.start_playing.called
@@ -1277,8 +1285,7 @@ def test_typed_text_over_the_rpc_is_heard_as_the_persons_words() -> None:
 
 def test_typed_text_needs_a_session() -> None:
     """Refuse typed text with no session, as say does."""
-    handler = MagicMock()
-    handler.is_connected.return_value = False
+    handler = _mock_handler()
     app = FastAPI()
     stream = LocalStream(handler, _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -1449,8 +1456,7 @@ def test_a_note_needs_text() -> None:
 
 def test_a_note_needs_a_session() -> None:
     """Refuse a note with no session, as a result rather than a JsonRpcError."""
-    handler = MagicMock()
-    handler.is_connected.return_value = False
+    handler = _mock_handler()
     app = FastAPI()
     stream = LocalStream(handler, _rpc_robot(), settings_app=app)
     stream._init_settings_ui_if_needed()
@@ -1485,24 +1491,73 @@ def test_a_note_whose_session_closes_mid_hop_is_a_graceful_result() -> None:
 
 
 def test_muting_ends_a_half_heard_user_turn() -> None:
-    """A4: a mute mid-utterance left _user_speaking and the listening pose stuck."""
-    app = FastAPI()
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    handler = MagicMock()
-    handler.end_user_turn = AsyncMock()
-    stream = LocalStream(handler, robot, settings_app=app)
-    stream._init_settings_ui_if_needed()
-    _rpc_call(app, "conversation.mic", {"muted": True})
-    handler.end_user_turn.assert_awaited_once()
-    _rpc_call(app, "conversation.mic", {"muted": False})
-    handler.end_user_turn.assert_awaited_once()  # unmuting ends nothing
+    """Without it the listening pose stays; a mute of a muted microphone has no turn to end."""
+    stream, _manager, app = _pose_stream()
+    seen: list[asyncio.AbstractEventLoop] = []
+
+    async def end_user_turn() -> None:
+        seen.append(asyncio.get_running_loop())
+
+    stream.handler.end_user_turn = end_user_turn
+    loop, thread = _loop_in_a_thread()
+    stream._speech.loop = loop
+    try:
+        for is_muted in (True, True, False):
+            _rpc_call(app, "conversation.mic", {"muted": is_muted})
+    finally:
+        _stop_loop(loop, thread)
+    assert seen == [loop]
+
+
+def test_an_unmute_during_a_mutes_clear_leaves_the_turn_alone(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    """A second client may unmute him while the first one's mute waits for the clear."""
+    stream, _manager, app = _pose_stream()
+    stream.handler.end_user_turn = AsyncMock()
+    microphone = stream._speech.microphone
+    microphone.pre_roll.clear = lambda: microphone.set_muted(muted=False)
+    with caplog.at_level(logging.INFO):
+        response = _rpc_call(app, "conversation.mic", {"muted": True})
+    assert response["result"] == {"muted": False}
+    stream.handler.end_user_turn.assert_not_awaited()
+    assert "Microphone unmuted via /rpc" in caplog.messages
+
+
+def test_an_interrupt_over_the_rpc_runs_on_the_handlers_loop() -> None:
+    """The clear and the cancel both: a send from the server's loop corrupts the connection."""
+    stream, _manager, app = _pose_stream()
+    seen: list[tuple[str, asyncio.AbstractEventLoop | None]] = []
+
+    async def cancel_response() -> None:
+        seen.append(("cancel", _loop_of_this_call()))
+
+    stream.handler.cancel_response = cancel_response
+    stream.handler.is_connected = lambda: True
+    stream._speech.speaker.clear = lambda: seen.append(("clear", _loop_of_this_call()))
+    loop, thread = _loop_in_a_thread()
+    stream._speech.loop = loop
+    try:
+        response = _rpc_call(app, "conversation.interrupt")
+    finally:
+        _stop_loop(loop, thread)
+    assert response.get("result") == {"ok": True}
+    assert seen == [("clear", loop), ("cancel", loop)]
+
+
+def test_closing_the_stream_stops_speech(monkeypatch: pytest.MonkeyPatch) -> None:
+    stream = LocalStream(_mock_handler(), _audio_robot())
+    stop = MagicMock()
+    monkeypatch.setattr(stream._speech, "stop", stop)
+    stream.close()
+    stop.assert_called_once_with()
 
 
 def test_audio_health_reports_frames_and_level() -> None:
     """A2: health, not intent: frames seen, how loud, and from which device."""
     app = FastAPI()
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(MagicMock(), robot, settings_app=app)
+    stream = LocalStream(_mock_handler(), robot, settings_app=app)
     stream._init_settings_ui_if_needed()
     health = _rpc_call(app, "conversation.audio_health")["result"]
     assert health["last_frame_age_s"] is None and health["frames_5s"] == 0
@@ -1551,7 +1606,7 @@ def _sound_stream() -> tuple[LocalStream, MagicMock, FastAPI]:
     audio = MagicMock()
     media = SimpleNamespace(audio=audio, backend=None, play_sound=MagicMock())
     robot = SimpleNamespace(media=media)
-    stream = LocalStream(MagicMock(), robot, settings_app=app)
+    stream = LocalStream(_mock_handler(), robot, settings_app=app)
     stream._init_settings_ui_if_needed()
     return stream, media, app
 
@@ -1609,7 +1664,7 @@ def test_a_sound_over_rpc_is_watched_once_through_the_play_sound_wrap(
     audio.play_sound = lambda path: setattr(audio, "_playbin", playbin)
     media = SimpleNamespace(audio=audio, backend=None, logger=logging.getLogger("sdk"))
     media.play_sound = lambda path: MediaManager.play_sound(media, path)  # type: ignore[arg-type]
-    stream = LocalStream(MagicMock(), SimpleNamespace(media=media), settings_app=app)
+    stream = LocalStream(_mock_handler(), SimpleNamespace(media=media), settings_app=app)
     stream._init_settings_ui_if_needed()
     wav = tmp_path / "ring.wav"
     wav.write_bytes(b"RIFF")
@@ -1818,7 +1873,7 @@ async def test_the_send_watch_tells_the_companion_while_a_send_is_stalled() -> N
     """Past SEND_STALL_S each tick says stalled (one WARNING); the send's return says it is over."""
     clock = [10.0]
     robot = _audio_robot()
-    stream = LocalStream(MagicMock(), robot)
+    stream = LocalStream(_mock_handler(), robot)
     stream._now = lambda: clock[0]  # type: ignore[method-assign]
     rpc = MagicMock()
     stream._rpc = rpc
@@ -1847,7 +1902,7 @@ async def test_the_send_watch_tells_the_companion_while_a_send_is_stalled() -> N
 @pytest.mark.asyncio
 async def test_the_send_watch_is_quiet_for_a_prompt_send() -> None:
     clock = [10.0]
-    stream = LocalStream(MagicMock(), _audio_robot())
+    stream = LocalStream(_mock_handler(), _audio_robot())
     stream._now = lambda: clock[0]  # type: ignore[method-assign]
     stream._rpc = MagicMock()
     stream._speech.microphone.sending_since = 9.5
@@ -1918,7 +1973,7 @@ def test_a_thought_with_nothing_in_it_or_no_session_is_not_queued() -> None:
 def test_a_thoughts_done_turns_ready() -> None:
     """A written reply has no transcript.done: its own reason maps the turn to ready."""
     sent: list[tuple[str, Any]] = []
-    stream = LocalStream(MagicMock(), _rpc_robot())
+    stream = LocalStream(_mock_handler(), _rpc_robot())
     stream._rpc = SimpleNamespace(
         _clients=set(), broadcast_threadsafe=lambda m, p: sent.append((m, p))
     )

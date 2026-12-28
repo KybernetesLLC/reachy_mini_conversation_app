@@ -18,7 +18,7 @@ from reachy_companion.body.movement.dances import start_dance
 from reachy_companion.base.loops import is_set_within
 from reachy_companion.speech import sound_files
 from reachy_companion.speech.capture_watch import SEND_STALL_S
-from reachy_companion.speech.pre_roll import BUFFER_SECONDS
+from reachy_companion.speech.pre_roll import KEPT_SECONDS
 from reachy_companion.speech.speech import Speech, SpeechLinks
 from reachy_companion.speech.talk_gate import TalkOpening
 from reachy_mini import ReachyMini
@@ -108,7 +108,7 @@ def _anchor_ago(value: object) -> float | None:
     unusable means no anchor.
     """
     ago = finite_number(value)
-    return ago if ago is not None and 0.0 <= ago <= BUFFER_SECONDS else None
+    return ago if ago is not None and 0.0 <= ago <= KEPT_SECONDS else None
 
 
 _HEALTH_WINDOW_S = 5.0
@@ -592,13 +592,14 @@ class LocalStream:
         @rpc.method("conversation.mic")  # type: ignore[untyped-decorator]
         async def _rpc_mic(params: dict[str, object]) -> dict[str, object]:
             if "muted" in params:
-                is_muted = bool(params["muted"])
                 microphone = self._speech.microphone
-                is_newly_muted = microphone.set_muted(muted=is_muted)
-                if is_muted:
+                is_newly_muted = microphone.set_muted(muted=bool(params["muted"]))
+                if microphone.is_muted:
                     await self._call_on_handler_loop(microphone.pre_roll.clear)
+                # Read again: another client can unmute him during the clear.
+                is_muted = microphone.is_muted
                 logger.info("Microphone %s via /rpc", "muted" if is_muted else "unmuted")
-                if is_newly_muted:
+                if is_newly_muted and is_muted:
                     await self._on_handler_loop(self._speech.end_user_turn())
             return {"muted": self._speech.state.is_muted}
 
