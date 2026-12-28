@@ -7,6 +7,7 @@ from unittest.mock import MagicMock
 
 from reachy_companion.speech.tool_calls import ToolNotification, ToolState
 
+from reachy_mini_conversation_app.console import LocalStream
 from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
 from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
 from speech_support import speech_ports
@@ -110,3 +111,12 @@ def test_the_writer_has_the_parts_the_console_holds() -> None:
     handler._service.talk.writer.parts_changed = changed = MagicMock()
     handler.parts_changed(SimpleNamespace(held={"s": part}))
     changed.assert_called_once_with({"s": part})
+
+
+def test_the_console_hears_of_each_sight_and_each_reply_to_a_thought() -> None:
+    """Without them no sight note is written, and a message's answer never reaches its sender."""
+    handler = _plain_handler()
+    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
+    stream = LocalStream(handler, robot)
+    assert handler.observers.sight == stream._dispatch_sight
+    assert handler.observers.thought_reply == stream._dispatch_thought_reply
