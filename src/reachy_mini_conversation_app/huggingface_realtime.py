@@ -1021,7 +1021,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         # Its own instructions, never the session's: their block has words that stay in the room.
         # Read here, not off the loop: no await between the in-flight check and the entry.
         instructions = get_thought_instructions()
-        create = out_of_band_request(tag, ["text"], instructions, content)
+        create = out_of_band_request(tag, ["text"], instructions, content=content)
         create["response"]["tools"] = []  # a call here is dropped and leaves no text (11-13)
         pictures = len(content) - (3 if turns else 2)
         self._thoughts[thought_id] = _Thought(sender, text, pictures, create)

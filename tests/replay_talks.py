@@ -6,6 +6,8 @@ Each talk is made for one order of events that decides whether he speaks, stays 
 
 from __future__ import annotations
 
+import asyncio
+
 from reachy_companion.base.told_part import Part
 
 from reply_replay import Fields, ServiceEvent, Talk, finished_response
@@ -53,6 +55,20 @@ async def cut_in(talk: Talk) -> None:
     await talk.hear("conversation.item.input_audio_transcription.failed", item_id="u4")
     await talk.person_starts("u5")
     await talk.handler.end_user_turn()
+
+
+async def cut_in_and_a_second_empty_end(talk: Talk) -> None:
+    """A person's words cut his reply, then the same turn ends again, empty: one reply is due."""
+    await talk.person_says("u1", "Tell me a story.")
+    await talk.reply_starts("r1")
+    await talk.reply_sounds("r1", 1)
+    talk.unplayed = (6.0, 4.0)
+    await talk.person_starts("u2")
+    await talk.reply_ends("r1", status="cancelled", reason="turn_detected")
+    await talk.person_said("u2", "A shorter one.")
+    await talk.person_said("u2", "")
+    await talk.reply("r2", "There was a boat.")
+    await talk.wait(1)
 
 
 async def refused_reply(talk: Talk) -> None:
@@ -104,6 +120,18 @@ async def leaked_call(talk: Talk) -> None:
     await talk.wait(1)
 
 
+async def gesture_in_a_cut_reply(talk: Talk) -> None:
+    """A reply is cut, so nobody hears it: the gesture it called for gets a reply after all."""
+    await talk.person_says("u1", "Are you happy?")
+    await talk.reply_starts("r1")
+    await talk.reply_words("r1", "(smiles)")
+    await talk.reply_transcript("r1", "(smiles)")
+    await talk.tool_call("r1", "express", "c1")
+    await talk.reply_ends("r1")
+    await talk.wait(1)
+    await talk.reply("r2", "Yes, I am.")
+
+
 async def missed_call(talk: Talk) -> None:
     """He promises to find something out and calls nothing: one nudge a turn, held for a turn."""
     await talk.person_says("u1", "Who won the race?")
@@ -117,6 +145,23 @@ async def missed_call(talk: Talk) -> None:
     await talk.reply_transcript("r3", PROMISE)
     await talk.handler.cancel_response()
     await talk.reply_ends("r3", status="cancelled")
+    await talk.wait(1)
+
+
+async def missed_calls_in_two_turns(talk: Talk) -> None:
+    """A missed call, a promise that is kept, and another missed call: each turn has its nudge."""
+    await talk.person_says("u1", "Who won the race?")
+    await talk.reply("r1", PROMISE)
+    await talk.reply("r2", "It was a draw.", metadata=NUDGE)
+    await talk.person_says("u2", "And the one before?")
+    await talk.reply_starts("r3")
+    await talk.reply_transcript("r3", PROMISE)
+    await talk.tool_call("r3", "web_search", "c1", '{"query": "race"}')
+    await talk.reply_ends("r3")
+    await talk.wait(4)
+    await talk.reply("r4", "Blue won.")
+    await talk.person_says("u3", "And the first?")
+    await talk.reply("r5", PROMISE)
     await talk.wait(1)
 
 
@@ -198,6 +243,30 @@ async def follow_up_and_a_turn_without_end(talk: Talk) -> None:
     """The newer turn's end never comes, so the follow-up goes at its limit."""
     await _follow_up_due_in_a_newer_turn(talk)
     await talk.wait(35)
+    await talk.reply("r2", "It is calm.")
+    await talk.wait(1)
+
+
+async def follow_up_and_a_failed_turn(talk: Talk) -> None:
+    """The newer turn's transcription fails, so the follow-up goes at once."""
+    await _follow_up_due_in_a_newer_turn(talk)
+    await talk.hear("conversation.item.input_audio_transcription.failed", item_id="u2")
+    await talk.wait(1)
+    await talk.reply("r2", "It is calm.")
+    await talk.wait(1)
+
+
+async def follow_up_due_as_a_turn_begins(talk: Talk) -> None:
+    """A tool's answer comes while the new turn's tail is being sent: the follow-up is held."""
+    await talk.person_says("u1", "Is it windy?")
+    await talk.reply_starts("r1")
+    await talk.tool_call("r1", "tide_times", "c1")
+    await talk.reply_ends("r1")
+    talk.connection.send_seconds = 0.3
+    await talk.wait(0.4)
+    await talk.person_starts("u2")
+    await talk.wait(3)
+    await talk.person_said("u2", "I mean, right now.")
     await talk.reply("r2", "It is calm.")
     await talk.wait(1)
 
@@ -292,6 +361,20 @@ async def interrupted(talk: Talk) -> None:
     await talk.reply("r2", "High tide is at noon.")
 
 
+async def announcement_as_a_reply_ends(talk: Talk) -> None:
+    """His reply ends while an announcement's cancel is being sent: the cancel still goes first."""
+    await talk.person_says("u1", "Hello.")
+    await talk.reply_starts("r1")
+    await talk.reply_sounds("r1", 1)
+    talk.connection.send_seconds = 0.5
+    announcing = asyncio.create_task(talk.handler.say("The bread is ready."))
+    await talk.wait(0.1)
+    await talk.reply_ends("r1")
+    await announcing
+    await talk.wait(3)
+    await talk.reply("r2", "The bread is ready.")
+
+
 async def lost_session(talk: Talk) -> None:
     """The connection drops in a reply, with a tool out and requests waiting; twice he is back."""
     await talk.person_says("u1", "Is it windy?")
@@ -354,20 +437,26 @@ TALKS = {
     for script in (
         plain_turns,
         cut_in,
+        cut_in_and_a_second_empty_end,
         refused_reply,
         leaked_call,
+        gesture_in_a_cut_reply,
         missed_call,
+        missed_calls_in_two_turns,
         slow_search,
         tool_batches,
         follow_up_and_a_turn_that_is_answered,
         follow_up_and_an_empty_turn,
         follow_up_and_a_turn_without_end,
+        follow_up_and_a_failed_turn,
+        follow_up_due_as_a_turn_begins,
         nudge_and_a_turn_that_is_answered,
         nudge_and_an_empty_turn,
         nudge_and_a_turn_without_end,
         lost_ends,
         follow_up_whose_end_is_lost,
         interrupted,
+        announcement_as_a_reply_ends,
         lost_session,
         written_reply,
         notes_and_requests,
