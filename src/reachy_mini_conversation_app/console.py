@@ -370,8 +370,7 @@ class LocalStream:
         observers = getattr(self.handler, "observers", None)
         if observers is not None:
             observers.sight = self._dispatch_sight
-        if hasattr(self.handler, "on_thought_reply"):
-            self.handler.on_thought_reply = self._dispatch_thought_reply
+            observers.thought_reply = self._dispatch_thought_reply
         if hasattr(self.handler, "parts_source"):  # the companion's parts, for the writer
             self.handler.parts_source = lambda: self._parts
 
@@ -842,8 +841,8 @@ class LocalStream:
         deps = getattr(self.handler, "deps", None)
         if deps is not None and not getattr(deps, "camera_enabled", True):
             return {"glanced": False, "reason": "camera disabled"}
-        add_image = getattr(self.handler, "add_image", None)
-        if add_image is None:
+        add_glance = getattr(self.handler, "add_glance", None)
+        if add_glance is None:
             return {"glanced": False, "reason": "the handler takes no images"}
         # The capture takes about 1 s: a session closed and reopened meanwhile does not
         # get this one's frame (the review, 2026-10-17).
@@ -857,24 +856,9 @@ class LocalStream:
             logger.warning("camera: no frame for glance/%s", reason)
             return {"glanced": False, "reason": reason}
         b64 = base64.b64encode(jpeg).decode("ascii")
-        handler = self.handler
-
-        async def send() -> bool:
-            if getattr(handler, "connection", None) is not session:
-                return False
-            await add_image(b64)
-            logger.info("Glance: a frame added to the session (luma %s)", luma)
-            if at_open and callable(getattr(handler, "open_glance_in", None)):
-                handler.open_glance_in()
-            observers = getattr(handler, "observers", None)
-            if observers is not None:
-                # The inner monologue (2026-10-07): a note to itself of the same frame,
-                # written by the companion since 2026-10-17.
-                observers.hand_over_sight(b64, "glance")
-            return True
-
+        send = add_glance(b64, session=session, luma=luma, is_at_open=at_open)
         # The sends go on the handler's loop: this runs on the RPC server's.
-        if not await self._on_handler_loop(send()):
+        if not await self._on_handler_loop(send):
             return {"glanced": False, "reason": "the session changed"}
         return {"glanced": True}
 

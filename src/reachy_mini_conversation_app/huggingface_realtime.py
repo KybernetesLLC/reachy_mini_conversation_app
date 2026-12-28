@@ -2,14 +2,12 @@ import asyncio
 import base64
 import json
 import logging
-import mimetypes
 import random
 import time
 import uuid
 from collections import deque
 from collections.abc import Callable
-from pathlib import Path
-from typing import TYPE_CHECKING, Any, Final, Literal, NamedTuple
+from typing import TYPE_CHECKING, Any, Final, Literal
 
 import httpx
 import numpy as np
@@ -30,18 +28,16 @@ from reachy_companion.base.told_part import CHARS_PER_TOKEN
 from reachy_companion.speech.context_use import ContextUse
 from reachy_companion.speech.leaked_markup import LeakedMarkup, leakable_names
 from reachy_companion.speech.missed_call import MissedCallGuard
+from reachy_companion.speech.notes import Notes, Thought
 from reachy_companion.speech.reply_gate import ReplyGate
 from reachy_companion.speech.reply_queue import ReplyQueue
 from reachy_companion.speech.response_requests import (
-    ANNOUNCEMENT,
     FILLER_TAG,
     NUDGE_TAG,
     THOUGHT_TAG,
     is_in_band,
-    out_of_band_request,
     response_id,
     response_tag,
-    tagged,
 )
 from reachy_companion.speech.response_tracker import ResponseTracker
 from reachy_companion.speech.speech_ports import SpeechPorts
@@ -66,11 +62,7 @@ from reachy_mini_conversation_app.conversation_handler import (
     HandlerOutput,
 )
 from reachy_mini_conversation_app.output_gate import (
-    CUT,
-    CUT_AND_EXECUTE,
-    judge,
     without_calls,
-    without_ssml,
 )
 from reachy_mini_conversation_app.prompts import (
     get_profile_instructions,
@@ -140,66 +132,9 @@ def _build_openai_compatible_client_from_realtime_url(
     return client, parsed.connect_query
 
 
-# The inner monologue: since 2026-10-17 the supervisor writes sight notes with Claude
-# Haiku. The app hands it each frame it adds (`on_sight`) and asks the voice service for
-# nothing more: before, every glance cost a second upload and a vision pass there,
-# serialised against the household's turn (the cold-open brief).
-
-# A glance's frame is context, not a question (the companion, 2026-10-08): after a
-# song, with nothing left to say, the model described the frame taken as the
-# conversation opened.
-GLANCE_CONTEXT_NOTE = (
-    "(A frame from your camera, for context only. Do not describe it or mention it "
-    "unless the person asks what you see, or it bears on what they asked.)"
-)
-
 # Largest message the client accepts from the server (websockets' max_size); the
 # default, 1 MiB, closed the session with 1009 on an echoed image (2026-10-16).
 REALTIME_MAX_MESSAGE_BYTES = 16 * 2**20
-
-
-# A companion note waits for a quiet moment: nobody speaking for NOTE_QUIET_SECONDS and
-# no response active, so it never sits between a person's last word and the reply (the
-# backend takes one response at a time).
-NOTE_QUIET_SECONDS = 2.0
-_NOTE_POLL_SECONDS = 0.25
-
-# A companion note (person recognition, task 11: who has joined, who is no longer
-# in view) is dropped after this long without a quiet moment.
-COMPANION_NOTE_WAIT_S = 30.0
-
-NOTE_TEXT = "[Companion note, not spoken: {text}]"
-
-
-def note_item_text(text: str) -> str:
-    """Return the note as sent, with brackets in the text turned to parentheses so it cannot close the wrapper."""
-    return NOTE_TEXT.format(text=text.replace("[", "(").replace("]", ")"))
-
-
-# A thought (the companion, 11-12): a household member's message from afar, answered in
-# writing only. Its reply is an out-of-band response tagged {"companion": "thought",
-# "thought": <id>}. An out-of-band response does not see the conversation, so the room's
-# recent turns go into its input as text.
-# 11-13, the first live thought came back empty: the profile led him to a gesture call
-# (express) first, which tool_choice "none" drops, leaving no text in about half of the
-# replies. Saying his body and tools are not part of it, and offering none: 12 of 12 wrote.
-THOUGHT_FRAME = (
-    "(The room's recent talk, then a thought sent to you from afar. Think back in writing, "
-    "or write nothing. Your body and your tools are not part of a written reply: only your "
-    "words reach them.)"
-)
-
-
-def thought_line(sender: str, text: str) -> str:
-    """Return a thought as he is given it, labelled with its sender."""
-    return f"(a thought from {sender}) {text}".strip()
-
-
-class _Thought(NamedTuple):
-    sender: str
-    text: str
-    images: int
-    create: dict[str, Any]
 
 
 def session_size(session: Any) -> str:
@@ -271,7 +206,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._tracker,
             self._writer,
             connection=lambda: self.connection,
-            give_up_thought=self._give_up_thought,
+            give_up_thought=lambda thought_id: self._notes.give_up_thought(thought_id),
         )
         self._turn_marks = TurnMarks()
         self._context = ContextUse(
@@ -306,19 +241,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             show=lambda line: self.output_queue.put_nowait(line),
             report=self._report_tool_call,
         )
-        # Thoughts in flight this session, by id; a response's text output (a thought's
-        # reply); and where a thought's reply goes, (id, text, why). Set by the console.
-        self._thoughts: dict[str, _Thought] = {}
-        self._out_text = ""
-        self.on_thought_reply: Callable[[str, str | None, str | None], None] | None = None
-        # The glance at open against the first reply to a person's turn (monotonic).
-        self._open_glance_at: float | None = None
-        self._first_reply_at: float | None = None
-        self._user_speaking = False
-        self._last_speech_at = 0.0  # monotonic; the session's open counts as speech
-        self._note_tasks: set[asyncio.Task[Any]] = set()
-        # Why the last note was dropped, for the RPC to report (a now note's answer).
-        self.note_drop_reason: str | None = None
         # The tool-call-log brief: a capped, in-memory backlog of conversation.tool
         # reports, drained through console.py's /rpc dispatch (see set_tool_call_observer).
         self._tool_report_queue: deque[dict[str, Any]] = deque(maxlen=TOOL_REPORT_QUEUE_MAX)
@@ -329,13 +251,25 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             tools=ports.tools,
             connection=lambda: self.connection,
             report=self._report_tool_call,
-            add_note=self.add_note,
+            add_note=lambda text: self._notes.add(text),
         )
         self._gate = ReplyGate(
             self._leaks,
             play=lambda frame: self.output_queue.put_nowait(frame),
             flush=self._flush_player,
         )
+        self._notes = Notes(
+            self._reply_queue,
+            self._tracker,
+            gate=self._gate,
+            context=self._context,
+            observers=self.observers,
+            thought_instructions=lambda: get_thought_instructions(),
+            connection=lambda: self.connection,
+        )
+        # What the console calls that is a part's own method.
+        self.type_text = self._notes.type_text
+        self.add_glance = self._notes.add_glance
 
     def _resolve_backend_voice(
         self,
@@ -440,7 +374,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         while no response is active or queued and nobody has started speaking; otherwise the
         moment has passed and nothing is asked. True when it was asked.
         """
-        return self._reply_queue.ask_unless_busy(is_user_speaking=self._user_speaking)
+        return self._reply_queue.ask_unless_busy(is_user_speaking=self._notes.is_person_speaking)
 
     def drop_waiting_replies(self) -> int:
         """Drop the replies asked for and not yet sent; return how many there were."""
@@ -497,28 +431,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             self._tool_report_queue.popleft()
 
     async def say(self, text: str) -> None:
-        """Have the model voice ``text`` as its own reply.
-
-        Queues the text with its ``response.create`` through the serial sender, which
-        adds it as a user message item just before that create: at once with nothing
-        else queued, after a running tool's follow-up reply otherwise. Not verbatim
-        TTS (speech-to-speech may rephrase). Raises if the session is closed.
-        """
-        text = (text or "").strip()
-        if not text:
-            raise ValueError("say: empty text")
-        if not self.connection:
-            raise RuntimeError("say: no active session")
-        if not self._tracker.is_idle and not self._reply_queue.is_follow_up_live:
-            # The companion's audio audit, A5: a live response would otherwise keep
-            # streaming ahead of this say (an announcement behind an old reply).
-            # A tool's follow-up is not cancelled: it carries the tool's answer.
-            try:
-                await self.connection.response.cancel()
-            except Exception as e:
-                logger.debug("say: could not cancel the live response (%s)", e)
-        self.observers.mark_activity("say")
-        self._reply_queue.ask({ANNOUNCEMENT: text})
+        """Have him say this in his own words (`Notes.say`)."""
+        await self._notes.say(text)
 
     async def end_user_turn(self) -> None:
         """End a half-heard user turn: the microphone was muted or stopped mid-utterance.
@@ -526,7 +440,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         No speech_stopped or transcript will come for the open item, so the turn ends here as
         at an empty end, and the listening pose is released.
         """
-        self._user_speaking = False
+        self._notes.speech_lost()
         item = self._reply_queue.open_turn
         if await self._writer.at_empty_end(item, "the microphone stopped"):
             self._reply_queue.end_turn(item)
@@ -559,51 +473,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             await self.connection.response.cancel()
         except Exception as e:
             logger.debug("interrupt: could not cancel the live response (%s)", e)
-
-    async def type_text(self, text: str) -> None:
-        """Add ``text`` as the person's own words and answer it as speech would be.
-
-        Type to Reachy (the companion, 2026-10-08): tools included, and reported to
-        the transcript observer as a user turn so the companion's memory keeps it.
-        """
-        text = (text or "").strip()
-        if not text:
-            raise ValueError("type_text: empty text")
-        if not self.connection:
-            raise RuntimeError("type_text: no active session")
-        await self.connection.conversation.item.create(
-            item={
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": text}],
-            },
-        )
-        self.observers.mark_activity("typed")
-        self.observers.emit_transcript("user", text)
-        self._reply_queue.ask()
-
-    async def add_image(self, b64_jpeg: str) -> None:
-        """Add a camera frame to the conversation with no response of its own.
-
-        The companion's glance (2026-10-06): the hosted backend keeps an image item
-        until the next response, which sees it, and strips it after that response.
-        """
-        if not self.connection:
-            raise RuntimeError("add_image: no active session")
-        self._context.count_image(b64_jpeg)
-        await self.connection.conversation.item.create(
-            item={
-                "type": "message",
-                "role": "user",
-                "content": [
-                    {"type": "input_text", "text": GLANCE_CONTEXT_NOTE},
-                    {
-                        "type": "input_image",
-                        "image_url": f"data:image/jpeg;base64,{b64_jpeg}",
-                    },
-                ],
-            },
-        )
 
     def _held_parts(self) -> dict[str, Any]:
         """Return the companion's parts as the console holds them (parts.py), or none."""
@@ -639,105 +508,16 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             push_to_sound_seconds=round(heard_at - first_push_at, 3),
         )
 
-    def open_glance_in(self) -> None:
-        """Mark the glance at a session's open as in, and judge it against the first reply."""
-        now = time.monotonic()
-        self._open_glance_at = now
-        if self._first_reply_at is not None:
-            logger.warning(
-                "First reply created %.1f s before the glance",
-                now - self._first_reply_at,
-            )
-
-    def _first_reply_created(self) -> None:
-        now = time.monotonic()
-        self._first_reply_at = now
-        if self._open_glance_at is not None:
-            logger.info("Glance in %.1f s before the first reply", now - self._open_glance_at)
-
     def add_note(
         self, text: str, now: bool = False, item_id: str | None = None
-    ) -> "asyncio.Task[Any]":
-        """Add a companion note at the next quiet moment, with no response of its own.
+    ) -> "asyncio.Task[bool]":
+        """Start to add a companion note (`Notes.add`)."""
+        return self._notes.add(text, item_id, now=now)
 
-        Who has joined, who is no longer in view. A user-role item: system items
-        were unreliable on the hosted backend (2026-10-09). Never reaches the
-        transcript observer.
-
-        With now=True the note is sent at once, even while the person is speaking. It is
-        still refused while a response is active or queued, and then dropped, never held.
-        The task's result is then True once the note was sent and False if it was dropped
-        (the reason is in note_drop_reason).
-        """
-        if not self.connection:
-            raise RuntimeError("add_note: no active session")
-        # A note belongs to the session it was asked for (fix round 1, the review):
-        # recorded here, and checked again after the quiet wait.
-        session = self.connection
-        if now:
-            coro = self._note_text_now(text, session, item_id)
-        else:
-            coro = self._note_text_when_quiet(text, session, item_id)
-        task = asyncio.create_task(coro, name="companion-note")
-        self._note_tasks.add(task)
-        task.add_done_callback(self._note_tasks.discard)
-        return task
-
-    async def _note_text_now(
-        self, text: str, session: "AsyncRealtimeConnection", item_id: str | None = None
-    ) -> bool:
-        """Send a note now, even mid-speech; drop it if a response is in the way.
-
-        True if the note was sent, False if it was dropped.
-        """
-        # Not airtight: the tracker is idle until response.created, so between a
-        # response.create being sent and response.created arriving this check still passes.
-        if not self._tracker.is_idle or not self._reply_queue.is_empty:
-            return self._note_dropped("response active")
-        return await self._send_note(text, session, item_id)
-
-    def _note_dropped(self, reason: str) -> bool:
-        self.note_drop_reason = reason
-        logger.info("Companion note dropped: %s", reason)
-        return False
-
-    async def _note_text_when_quiet(
-        self, text: str, session: "AsyncRealtimeConnection", item_id: str | None = None
-    ) -> None:
-        started = time.monotonic()
-        while True:
-            now = time.monotonic()
-            quiet = not self._user_speaking and now - self._last_speech_at >= NOTE_QUIET_SECONDS
-            if quiet and self._tracker.is_idle:
-                break
-            if now - started >= COMPANION_NOTE_WAIT_S:
-                logger.info(
-                    "Companion note dropped: no quiet moment in %.0f s",
-                    COMPANION_NOTE_WAIT_S,
-                )
-                return
-            await asyncio.sleep(_NOTE_POLL_SECONDS)
-        await self._send_note(text, session, item_id)
-
-    async def _send_note(
-        self, text: str, session: "AsyncRealtimeConnection", item_id: str | None = None
-    ) -> bool:
-        if not self.connection:
-            return self._note_dropped("session closed")
-        if self.connection is not session:
-            return self._note_dropped("session changed")
-        try:
-            item: dict[str, Any] = {
-                "type": "message",
-                "role": "user",
-                "content": [{"type": "input_text", "text": note_item_text(text)}],
-            }
-            if item_id:  # the companion's note id (W4, 11-14): the wire log joins on it
-                item["id"] = item_id
-            await self.connection.conversation.item.create(item=item)
-        except Exception as exc:
-            return self._note_dropped(str(exc))
-        return True
+    @property
+    def note_drop_reason(self) -> str | None:
+        """Why the last note was dropped, for the RPC's answer to a note that goes at once."""
+        return self._notes.drop_reason
 
     async def answer_thought(
         self,
@@ -747,104 +527,8 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
         images: list[str],
         turns: list[tuple[str, str]],
     ) -> None:
-        """Ask, out of band, for a written reply to a thought; one already in flight is not asked again."""
-        # Input: the frame, the room's recent turns (who: text), the labelled thought, its images.
-        if not self.connection:
-            raise RuntimeError("answer_thought: no active session")
-        if thought_id in self._thoughts:
-            logger.info("thought %s already in flight", thought_id)
-            return
-        content: list[dict[str, Any]] = [{"type": "input_text", "text": THOUGHT_FRAME}]
-        if turns:
-            room = "\n".join(f"{who}: {said}" for who, said in turns)
-            content.append({"type": "input_text", "text": room})
-        content.append({"type": "input_text", "text": thought_line(sender, text)})
-        for path in images:
-            try:
-                data = Path(path).read_bytes()
-            except OSError as exc:
-                logger.warning(
-                    "thought %s: an image was skipped (%s)", thought_id, type(exc).__name__
-                )
-                continue
-            mime = mimetypes.guess_type(path)[0] or "image/jpeg"
-            url = f"data:{mime};base64,{base64.b64encode(data).decode('ascii')}"
-            content.append({"type": "input_image", "image_url": url})
-        tag = {**tagged(THOUGHT_TAG), THOUGHT_TAG: thought_id}
-        # Its own instructions, never the session's: their block has words that stay in the room.
-        # Read here, not off the loop: no await between the in-flight check and the entry.
-        instructions = get_thought_instructions()
-        create = out_of_band_request(tag, ["text"], instructions, content=content)
-        create["response"]["tools"] = []  # a call here is dropped and leaves no text (11-13)
-        pictures = len(content) - (3 if turns else 2)
-        self._thoughts[thought_id] = _Thought(sender, text, pictures, create)
-        logger.info("thought %s queued: %d room turns, %d images", thought_id, len(turns), pictures)
-        self._reply_queue.ask(create)
-
-    async def _thought_done(self, event: Any) -> None:
-        """Report a thought's reply after the output gate, then note the thought and reply in the talk."""
-        # Room speech cuts it off: asked again (Thought.tla RequeueOnCancel). Only a completed
-        # reply is final; any other end reports nothing, and the companion gives it again.
-        response = getattr(event, "response", None)
-        thought_id = str((getattr(response, "metadata", None) or {}).get(THOUGHT_TAG) or "")
-        thought = self._thoughts.get(thought_id)
-        if thought is None:
-            logger.info("thought %s: a reply with nothing in flight, ignored", thought_id)
-            return
-        status = getattr(response, "status", None)
-        reason = getattr(getattr(response, "status_details", None), "reason", None)
-        if status == "cancelled" and reason == "turn_detected":
-            logger.info("thought %s: cut off by room speech, asked again", thought_id)
-            self._reply_queue.ask(thought.create)
-            return
-        del self._thoughts[thought_id]
-        if status != "completed":
-            logger.info("thought %s not answered: %s (%s)", thought_id, status, reason)
-            self.observers.mark_activity("thought_done")
-            return
-        # A backend that sends no text events has the text only in the done's output.
-        written = self._out_text or "".join(
-            getattr(part, "text", None) or ""
-            for item in (getattr(response, "output", None) or [])
-            if getattr(item, "type", None) == "message"
-            for part in (getattr(item, "content", None) or [])
-            if getattr(part, "type", None) == "output_text"
-        )
-        written = without_ssml(written)[0].strip()
-        reply: str | None = None
-        verdict = judge(written, self._gate.names, final=True)
-        if verdict.action in (CUT, CUT_AND_EXECUTE):
-            why: str | None = f"gate: {verdict.kind or 'leaked tool call'}"
-        else:
-            reply = without_calls(written, self._gate.names).strip() or None
-            why = None if reply else ("gate: leaked tool call" if written else "no text")
-        logger.info("thought %s answered: %s", thought_id, f"{len(reply)} chars" if reply else why)
-        if not written:
-            shape = [
-                (getattr(item, "type", None), getattr(item, "name", None))
-                for item in (getattr(response, "output", None) or [])
-            ]
-            logger.info("thought %s: its output held %s", thought_id, shape or "nothing")
-        if self.on_thought_reply is not None:
-            try:
-                self.on_thought_reply(thought_id, reply, why)
-            except Exception:
-                logger.exception("thought %s: the reply could not be reported", thought_id)
-        self.observers.mark_activity("thought_done")
-        line = thought_line(thought.sender, thought.text)
-        self.observers.emit_transcript("user", line, thought=thought_id)
-        if reply:
-            self.observers.emit_transcript("assistant", reply, thought=thought_id)
-        # He is told the thought and his reply by the companion's "messages" part (route all,
-        # Unit 6), built from the reply reported above; the app keeps no record of its own.
-
-    def _give_up_thought(self, thought_id: str) -> None:
-        """Forget a thought whose request was not answered.
-
-        The companion gives it again, and with nothing in flight it is answered then.
-        """
-        if self._thoughts.pop(thought_id, None):
-            logger.info("thought %s not answered: its create was not sent", thought_id)
+        """Ask for a written reply to a thought (`Notes.think`)."""
+        self._notes.think(Thought(thought_id, sender, text, images, turns))
 
     def _on_item_created(self, event: Any) -> None:
         """Record a conversation item the backend created: a tail to the writer, any other in the ledger.
@@ -863,8 +547,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
     async def _on_speech_started(self, event: Any) -> None:
         """Open the person's turn: stop his reply's playback, listen, and tell the writer."""
-        self._user_speaking = True
-        self._last_speech_at = time.monotonic()
+        self._notes.speech_started()
         self.observers.mark_activity("user_speech_started", getattr(event, "item_id", None))
         self._turn_marks.speech_started()
         self._gate.drop_held()
@@ -974,17 +657,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             dropped = self._reply_queue.session_opened()
             if dropped:
                 logger.info("Dropped %d queued response(s) from the last session.", dropped)
-            if self._thoughts:
-                logger.info("%d thought(s) of the last session not answered", len(self._thoughts))
-                self._thoughts.clear()
+            self._notes.session_opened()
             # Session-state hygiene: the last session's batch is over. Its cancelled tools'
             # results are dropped by the tool manager, never handled here.
             self._results.session_opened()
-            # The open counts as speech: the first note waits for a quiet moment.
-            self._user_speaking = False
-            self._last_speech_at = time.monotonic()
             self._context.session_opened()
-            self._open_glance_at = self._first_reply_at = None
             self._turn_marks.session_opened()
             self.observers.notify_session("started")  # the companion's turn pairing starts again
 
@@ -1015,8 +692,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         await self._on_speech_started(event)
 
                     if event.type == "input_audio_buffer.speech_stopped":
-                        self._user_speaking = False
-                        self._last_speech_at = time.monotonic()
+                        self._notes.speech_stopped()
                         self.observers.mark_activity("user_speech_stopped", getattr(event, "item_id", None))
                         self.deps.movement_manager.set_listening(False)
                         logger.debug("User speech stopped - server will auto-commit with VAD")
@@ -1026,12 +702,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
 
                     if event.type == "response.output_text.delta":
                         self._missed_calls.spoke()
-                        self._out_text += getattr(event, "delta", "") or ""
+                        self._notes.add_written(getattr(event, "delta", "") or "")
                         logger.debug("response text delta")
 
                     if event.type == "response.output_text.done":
-                        self._out_text = getattr(event, "text", None) or self._out_text
-                        logger.debug("response text done: %s", self._out_text)
+                        self._notes.take_written(getattr(event, "text", None) or "")
 
                     if event.type == "response.created":
                         self._tracker.created(
@@ -1048,12 +723,11 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                         )
                         self._missed_calls.response_created()
                         self._gate.response_created()
-                        self._out_text = ""
+                        self._notes.response_created()
                         thought = response_tag(event) == THOUGHT_TAG
                         self.observers.mark_activity("response_created")
                         if not thought and self._turn_marks.response_created():
-                            if self._first_reply_at is None:
-                                self._first_reply_created()
+                            self._notes.person_answered()
                         logger.info("Response created (active)")
 
                     if event.type == "response.done":
@@ -1062,7 +736,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                             await self._leaks.scrub(event)  # before a sender can wake
                         thought = response_tag(event) == THOUGHT_TAG
                         if thought:  # its note, too, goes before a sender can wake
-                            await self._thought_done(event)
+                            self._notes.thought_done(getattr(event, "response", None))
                         # Doesn't mean the audio is done playing
                         await self._tracker.done(response_id(event), in_band=is_in_band(event))
                         if is_in_band(event):

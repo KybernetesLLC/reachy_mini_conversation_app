@@ -41,6 +41,7 @@
 [1.701, "grabs cancelled", "the companion interrupted the reply"]
 [1.701, "sent", "input_audio_buffer.append", {"audio": "AQACAAMA"}]
 [1.701, "sent", "conversation.item.create", {"item": {"type": "message", "role": "user", "content": [{"type": "input_text", "text": "(A frame from your camera, for context only. Do not describe it or mention it unless the person asks what you see, or it bears on what they asked.)"}, {"type": "input_image", "image_url": "data:image/jpeg;base64,cGljdHVyZQ=="}]}}]
+[1.701, "log", "INFO", "Glance: a frame added to the session (luma 120.0)", null]
 [1.701, "sight", "cGljdHVyZQ==", "glance"]
 [1.701, "glanced", true]
 [2.701, "log", "INFO", "Session to the voice service: 1 images, 0 KB, 1 response.create", null]

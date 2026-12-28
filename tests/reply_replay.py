@@ -107,14 +107,15 @@ class Recording:
 
 
 class _LogRecorder(logging.Handler):
-    """Puts every log line in the recording: its level and text, not the logger's name."""
+    """Puts the log lines in the recording: each one's level and text, not the logger's name."""
 
     def __init__(self, recording: Recording) -> None:
         super().__init__(logging.DEBUG)
         self._recording = recording
 
     def emit(self, record: logging.LogRecord) -> None:
-        if record.name == "asyncio":
+        # A "Where ..." line only says where an error came from, which the line before it named.
+        if record.name == "asyncio" or record.getMessage().startswith("Where the "):
             return
         error = record.exc_info[0] if record.exc_info else None
         raised = error.__name__ if error is not None else None
@@ -606,13 +607,7 @@ def _new_talk(recording: Recording, registry: ToolRegistry) -> Talk:
 
 async def send_glance(handler: Any, session: object, *, at_open: bool) -> bool:
     """Add a glance's picture if its session is still open; return whether it was added."""
-    if handler.connection is not session:
-        return False
-    await handler.add_image(PICTURE)
-    if at_open:
-        handler.open_glance_in()
-    handler.observers.hand_over_sight(PICTURE, "glance")
-    return True
+    return await handler.add_glance(PICTURE, session=session, luma=120.0, is_at_open=at_open)
 
 
 def _join(talk: Talk, build_client: Callable[..., Awaitable[Fields]]) -> None:
@@ -659,4 +654,4 @@ def _record_the_output(talk: Talk) -> None:
 def _observe_the_companions(handler: Any, **observers: Callable[..., None]) -> None:
     """Attach who hears of a picture added to the talk, and of a thought's reply."""
     handler.observers.sight = observers["sight"]
-    handler.on_thought_reply = observers["thought_reply"]
+    handler.observers.thought_reply = observers["thought_reply"]
