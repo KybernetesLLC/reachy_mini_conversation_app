@@ -94,3 +94,4 @@
 [5.617, "log", "INFO", "tool follow-up dropped: the newer turn's reply carried the tool's answer", null]
 [6.618, "log", "INFO", "Session to the voice service: 0 images, 0 KB, 0 response.create", null]
 [6.618, "log", "INFO", "BackgroundToolManager shut down", null]
+[6.618, "connection left"]

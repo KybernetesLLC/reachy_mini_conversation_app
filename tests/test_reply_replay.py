@@ -11,15 +11,17 @@ from pathlib import Path
 import pytest
 
 from random_talks import random_talk
+from replay_session_talks import SESSION_TALKS
 from replay_talks import TALKS
 from reply_replay import play
 
+ALL_TALKS = {**TALKS, **SESSION_TALKS}
 RECORDINGS = Path(__file__).parent / "data" / "reply_replay"
 
 
-@pytest.mark.parametrize("name", TALKS)
+@pytest.mark.parametrize("name", ALL_TALKS)
 def test_a_talk_goes_as_it_was_recorded(name: str) -> None:
-    lines = play(TALKS[name]).lines
+    lines = play(ALL_TALKS[name]).lines
     path = RECORDINGS / f"{name}.jsonl"
     if os.environ.get("REPLY_REPLAY_WRITE"):
         path.parent.mkdir(parents=True, exist_ok=True)

@@ -82,3 +82,4 @@
 [38.213, "log", "INFO", "Context: 2000 input tokens, 20 output; 0 images (0 KiB) in this session", null]
 [38.214, "log", "INFO", "Session to the voice service: 0 images, 0 KB, 1 response.create", null]
 [38.214, "log", "INFO", "BackgroundToolManager shut down", null]
+[38.214, "connection left"]
