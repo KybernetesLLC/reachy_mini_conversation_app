@@ -4,6 +4,7 @@ import asyncio
 import base64
 import logging
 import threading
+import time
 from collections.abc import Callable
 from pathlib import Path
 from types import SimpleNamespace
@@ -63,12 +64,9 @@ def test_mic_reports_and_toggles_mute_state_over_rpc() -> None:
 
     assert _rpc_call(app, "conversation.mic")["result"] == {"muted": False}
     assert _rpc_call(app, "conversation.mic", {"muted": True})["result"] == {"muted": True}
-    assert stream._mic_muted is True
+    assert stream._microphone.is_muted is True
     assert _rpc_call(app, "conversation.mic", {"muted": False})["result"] == {"muted": False}
-    assert stream._mic_muted is False
-
-    # headless streams keep the mic live
-    assert LocalStream(MagicMock(), robot)._mic_muted is False
+    assert stream._microphone.is_muted is False
 
 
 def _gate_stream() -> LocalStream:
@@ -244,7 +242,7 @@ def test_capture_verb_without_a_parameter_only_reports() -> None:
     robot = _audio_robot(start_recording=MagicMock())
     stream = LocalStream(MagicMock(), robot, settings_app=app)
     stream._init_settings_ui_if_needed()
-    stream._capture_on = False
+    stream._microphone.is_capture_on = False
 
     assert _rpc_call(app, "conversation.capture", {})["result"] == {"on": False}
     assert not robot.media.start_recording.called
@@ -647,7 +645,7 @@ def test_backend_startup_failure_does_not_stop_localstream(
     robot = SimpleNamespace(media=media)
     stream = LocalStream(handler, robot, settings_app=app, instance_path=str(tmp_path))
     stream._backend_retry_delay = 0
-    stream.record_loop = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    stream._microphone.listen = AsyncMock(return_value=None)  # type: ignore[method-assign]
     stream.play_loop = AsyncMock(return_value=None)  # type: ignore[method-assign]
     monkeypatch.setattr(
         "reachy_mini_conversation_app.console.apply_audio_startup_config", MagicMock()
@@ -682,7 +680,7 @@ def test_media_warmup_overlaps_audio_startup_config(monkeypatch: pytest.MonkeyPa
         start_playing=MagicMock(),
     )
     stream = LocalStream(handler, SimpleNamespace(media=media))
-    stream.record_loop = AsyncMock(return_value=None)  # type: ignore[method-assign]
+    stream._microphone.listen = AsyncMock(return_value=None)  # type: ignore[method-assign]
     stream.play_loop = AsyncMock(return_value=None)  # type: ignore[method-assign]
 
     startup_barrier = threading.Barrier(2)
@@ -743,113 +741,6 @@ def _audio_robot(**media_attrs: Any) -> SimpleNamespace:
     return SimpleNamespace(media=SimpleNamespace(audio=None, backend=None, **media_attrs))
 
 
-def _stop_after(stream: LocalStream, value: Any) -> Callable[[], Any]:
-    """Return a side effect that stops the stream after one iteration, yielding `value`."""
-
-    def _side_effect() -> Any:
-        stream._stop_event.set()
-        return value
-
-    return _side_effect
-
-
-@pytest.mark.asyncio
-async def test_record_loop_forwards_unmuted_frames() -> None:
-    """A recorded frame is forwarded to the handler with the input sample rate."""
-    frame = np.zeros(4, dtype=np.int16)
-    robot = _audio_robot(
-        get_input_audio_samplerate=MagicMock(return_value=16000), get_audio_sample=MagicMock()
-    )
-    handler = MagicMock()
-    handler.receive = AsyncMock()
-    stream = LocalStream(handler, robot)
-    robot.media.get_audio_sample.side_effect = _stop_after(stream, frame)
-
-    await stream.record_loop()
-
-    handler.receive.assert_awaited_once_with((16000, frame))
-
-
-@pytest.mark.asyncio
-async def test_record_loop_skips_frames_while_muted() -> None:
-    """No frames are forwarded while the mic is muted."""
-    robot = _audio_robot(
-        get_input_audio_samplerate=MagicMock(return_value=16000), get_audio_sample=MagicMock()
-    )
-    handler = MagicMock()
-    handler.receive = AsyncMock()
-    stream = LocalStream(handler, robot)
-    stream._mic_muted = True
-    robot.media.get_audio_sample.side_effect = _stop_after(stream, np.zeros(4, dtype=np.int16))
-
-    await stream.record_loop()
-
-    handler.receive.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_record_loop_skips_missing_frames() -> None:
-    """A None frame from the recorder is not forwarded."""
-    robot = _audio_robot(
-        get_input_audio_samplerate=MagicMock(return_value=16000), get_audio_sample=MagicMock()
-    )
-    handler = MagicMock()
-    handler.receive = AsyncMock()
-    stream = LocalStream(handler, robot)
-    robot.media.get_audio_sample.side_effect = _stop_after(stream, None)
-
-    await stream.record_loop()
-
-    handler.receive.assert_not_awaited()
-
-
-@pytest.mark.asyncio
-async def test_record_loop_backs_off_instead_of_polling_while_capture_is_off(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """While capture is off, record_loop must not poll get_audio_sample() or spin.
-
-    A None frame from a NULL pipeline plus asyncio.sleep(0) to yield is a busy
-    loop: measured on the robot, it dragged the motor control loop from 49.5 Hz
-    to 45.9 Hz.
-    """
-
-    class _RecordingAsyncio:
-        """Proxies the real asyncio module but records record_loop's sleep calls."""
-
-        def __init__(self, real: Any) -> None:
-            self._real = real
-            self.sleep_delays: list[float] = []
-
-        def __getattr__(self, name: str) -> Any:
-            return getattr(self._real, name)
-
-        async def sleep(self, delay: float) -> None:
-            self.sleep_delays.append(delay)
-            await self._real.sleep(delay)
-
-    robot = _audio_robot(
-        get_input_audio_samplerate=MagicMock(return_value=16000), get_audio_sample=MagicMock()
-    )
-    handler = MagicMock()
-    handler.receive = AsyncMock()
-    stream = LocalStream(handler, robot)
-    stream._capture_on = False
-
-    fake_asyncio = _RecordingAsyncio(asyncio)
-    monkeypatch.setattr(console_mod, "asyncio", fake_asyncio)
-
-    task = asyncio.ensure_future(stream.record_loop())
-    await asyncio.sleep(0.35)
-    stream._stop_event.set()
-    await asyncio.wait_for(task, timeout=1.0)
-
-    robot.media.get_audio_sample.assert_not_called()
-    handler.receive.assert_not_awaited()
-    assert 1 <= len(fake_asyncio.sleep_delays) <= 20
-    assert all(delay == 0.1 for delay in fake_asyncio.sleep_delays)
-
-
 class _FakeSessionHandler:
     """A minimal handler standing in for ConversationHandler in pre-roll tests.
 
@@ -906,68 +797,6 @@ async def _stop_fake_session_loop(
 
 
 @pytest.mark.asyncio
-async def test_the_preroll_buffer_holds_at_most_its_bound() -> None:
-    """Feed 5 s of audio through record_loop.
-
-    At most PREROLL_SECONDS ends up buffered, and what remains is the most
-    recent slice -- not whatever happened to arrive first.
-    """
-    sample_rate = 16000
-    frame_seconds = 0.1
-    frame_len = int(sample_rate * frame_seconds)
-    total_frames = 150  # 15.0 s at 0.1 s/frame, over the buffer's bound
-
-    robot = _audio_robot(
-        get_input_audio_samplerate=MagicMock(return_value=sample_rate), get_audio_sample=MagicMock()
-    )
-    handler = MagicMock()
-    handler.connection = None  # no realtime connection up -- the buffering path
-    handler.receive = AsyncMock()
-    stream = LocalStream(handler, robot)
-
-    remaining = [np.full(frame_len, i, dtype=np.int16) for i in range(total_frames)]
-
-    def _next_frame() -> np.ndarray:
-        frame = remaining.pop(0)
-        if not remaining:
-            stream._stop_event.set()
-        return frame
-
-    robot.media.get_audio_sample.side_effect = _next_frame
-
-    await stream.record_loop()
-
-    total_duration = sum(len(samples) / rate for rate, samples in stream._preroll)
-    assert total_duration <= console_mod.PREROLL_BUFFER_SECONDS + 1e-9
-    assert total_duration > console_mod.PREROLL_BUFFER_SECONDS - (2 * frame_seconds)
-
-    kept_indices = [int(samples[0]) for _, samples in stream._preroll]
-    assert kept_indices == list(range(total_frames - len(kept_indices), total_frames))
-
-
-def test_append_preroll_bounds_stereo_channels_last_frames_by_sample_count() -> None:
-    """The recorder's real frames are (num_samples, 2) -- channels-last.
-
-    The duration bound must be measured in samples (axis 0, ``len()``), not
-    miscounted from the 2-channel axis, or a stereo frame's duration would
-    read as a fixed 2 samples regardless of how long it actually is.
-    """
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    handler = MagicMock()
-    stream = LocalStream(handler, robot)
-    sample_rate = 16000
-
-    frame = (sample_rate, np.zeros((1600, 2), dtype=np.float32))  # 0.1 s of stereo audio
-    bound = round(console_mod.PREROLL_BUFFER_SECONDS * 10)  # frames of 0.1 s in the bound
-    for _ in range(bound + 5):  # well over the bound
-        stream._append_preroll(frame)
-
-    total_duration = sum(len(samples) / rate for rate, samples in stream._preroll)
-    assert total_duration <= console_mod.PREROLL_BUFFER_SECONDS + 1e-9
-    assert bound - 1 <= len(stream._preroll) <= bound  # float-rounding tolerant
-
-
-@pytest.mark.asyncio
 async def test_open_with_preroll_flushes_the_buffer_in_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
@@ -985,8 +814,8 @@ async def test_open_with_preroll_flushes_the_buffer_in_order(
 
     frame_a = (16000, np.full(4, 1, dtype=np.int16))
     frame_b = (16000, np.full(4, 2, dtype=np.int16))
-    stream._append_preroll(frame_a)
-    stream._append_preroll(frame_b)
+    stream._microphone.pre_roll.append(frame_a)
+    stream._microphone.pre_roll.append(frame_b)
 
     loop_task = asyncio.create_task(stream._run_handler_startup_loop())
     try:
@@ -998,118 +827,10 @@ async def test_open_with_preroll_flushes_the_buffer_in_order(
             frame_a[1].tolist(),
             frame_b[1].tolist(),
         ]
-        assert len(stream._preroll) == 0
-        assert stream._preroll_flush_pending is False
+        assert len(stream._microphone.pre_roll._frames) == 0
+        assert stream._microphone.pre_roll.is_armed is False
     finally:
         await _stop_fake_session_loop(stream, handler, loop_task)
-
-
-@pytest.mark.asyncio
-async def test_record_loop_holds_live_frames_behind_an_armed_flush() -> None:
-    """Expect a live frame not to reach the handler directly while a flush is armed.
-
-    A real handler.receive() is a network send that can yield mid-call; if a
-    live frame went straight through, it could overtake -- or land between --
-    the pre-roll frames the flush hasn't sent yet, scrambling the utterance.
-    """
-    frame = np.full(4, 9, dtype=np.int16)
-    robot = _audio_robot(
-        get_input_audio_samplerate=MagicMock(return_value=16000), get_audio_sample=MagicMock()
-    )
-    handler = MagicMock()
-    handler.connection = object()  # a connection is already up
-    handler.receive = AsyncMock()
-    stream = LocalStream(handler, robot)
-    stream._preroll_flush_pending = True
-    stream._append_preroll((16000, np.full(4, 1, dtype=np.int16)))  # already queued for the flush
-    robot.media.get_audio_sample.side_effect = _stop_after(stream, frame)
-
-    await stream.record_loop()
-
-    handler.receive.assert_not_awaited()  # not sent directly
-    queued = [samples.tolist() for _, samples in stream._preroll]
-    assert queued == [[1, 1, 1, 1], [9, 9, 9, 9]]  # queued behind the existing frame, in order
-
-
-@pytest.mark.asyncio
-async def test_frames_queued_behind_a_flush_stay_within_the_bound() -> None:
-    """Route frames queued behind an in-flight flush through the same bounded append.
-
-    If the drain does not keep up (here it never runs at all -- the worst
-    case), the frames record_loop queues behind it must still be trimmed the
-    same way everything else in the buffer is, so the bound holds
-    regardless of which path added a frame.
-    """
-    sample_rate = 16000
-    frame_seconds = 0.1
-    frame_len = int(sample_rate * frame_seconds)
-    total_frames = 150  # 15.0 s worth, well over the buffer's bound
-
-    robot = _audio_robot(
-        get_input_audio_samplerate=MagicMock(return_value=sample_rate), get_audio_sample=MagicMock()
-    )
-    handler = MagicMock()
-    handler.connection = object()  # already connected
-    handler.receive = AsyncMock()
-    stream = LocalStream(handler, robot)
-    stream._preroll_flush_pending = True  # a flush is (nominally) in flight; nothing drains it here
-
-    remaining = [np.full(frame_len, i, dtype=np.int16) for i in range(total_frames)]
-
-    def _next_frame() -> np.ndarray:
-        frame = remaining.pop(0)
-        if not remaining:
-            stream._stop_event.set()
-        return frame
-
-    robot.media.get_audio_sample.side_effect = _next_frame
-
-    await stream.record_loop()
-
-    handler.receive.assert_not_awaited()  # nothing sent directly while the flush is pending
-    total_duration = sum(len(samples) / rate for rate, samples in stream._preroll)
-    assert total_duration <= console_mod.PREROLL_BUFFER_SECONDS + 1e-9
-
-
-@pytest.mark.asyncio
-async def test_the_flush_drains_frames_queued_during_the_drain_in_order() -> None:
-    """Expect a frame queued mid-drain to arrive too, after what was ahead of it.
-
-    The drain does not stop until the buffer it is reading from is genuinely
-    empty.
-    """
-    received: list[tuple[int, Any]] = []
-    appended = False
-
-    class _DrainProbeHandler:
-        def __init__(self) -> None:
-            self.connection = (
-                object()
-            )  # instance attribute: _backend_connected() reads vars(handler)
-
-        async def receive(self_inner, frame: tuple[int, Any]) -> None:
-            nonlocal appended
-            received.append(frame)
-            if not appended:
-                appended = True
-                # Stand in for record_loop queuing a live frame mid-drain --
-                # via the same helper record_loop itself now uses, so the
-                # timestamp bookkeeping stays consistent.
-                stream._append_preroll((16000, np.full(4, 3, dtype=np.int16)))
-
-    handler = _DrainProbeHandler()
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(handler, robot)
-    stream._preroll_flush_pending = True
-    stream._append_preroll((16000, np.full(4, 1, dtype=np.int16)))
-    stream._append_preroll((16000, np.full(4, 2, dtype=np.int16)))
-
-    await stream._settle_preroll_on_connect()
-
-    tags = [int(samples[0]) for _, samples in received]
-    assert tags == [1, 2, 3]
-    assert len(stream._preroll) == 0
-    assert stream._preroll_flush_pending is False
 
 
 @pytest.mark.asyncio
@@ -1152,7 +873,7 @@ async def test_preroll_frames_and_live_frames_arrive_in_one_unbroken_order(
     robot.media.get_audio_sample.side_effect = _next_frame
 
     loop_task = asyncio.create_task(stream._run_handler_startup_loop())
-    record_task = asyncio.create_task(stream.record_loop())
+    record_task = asyncio.create_task(stream._microphone.listen())
     try:
         await _wait_until(lambda: produced["n"] >= 2)  # the pre-roll frames buffered
         await stream.open_session(preroll=True)
@@ -1184,13 +905,13 @@ async def test_open_without_preroll_discards_the_buffer(monkeypatch: pytest.Monk
     stream = LocalStream(handler, robot)
     stream._session_wanted.clear()
     stream._backend_retry_delay = 0.01
-    stream._append_preroll((16000, np.full(4, 9, dtype=np.int16)))
+    stream._microphone.pre_roll.append((16000, np.full(4, 9, dtype=np.int16)))
 
     loop_task = asyncio.create_task(stream._run_handler_startup_loop())
     try:
         await stream.open_session()  # preroll defaults to False
         await _wait_until(lambda: handler.started.is_set())
-        await _wait_until(lambda: len(stream._preroll) == 0)
+        await _wait_until(lambda: len(stream._microphone.pre_roll._frames) == 0)
 
         assert handler.received == []
     finally:
@@ -1211,13 +932,13 @@ async def test_the_apps_own_reconnect_does_not_flush(monkeypatch: pytest.MonkeyP
     stream = LocalStream(handler, robot)
     stream._session_wanted.clear()
     stream._backend_retry_delay = 0.01
-    stream._append_preroll((16000, np.full(4, 1, dtype=np.int16)))
+    stream._microphone.pre_roll.append((16000, np.full(4, 1, dtype=np.int16)))
 
     loop_task = asyncio.create_task(stream._run_handler_startup_loop())
     try:
         await stream.open_session(preroll=True)
         await _wait_until(lambda: len(handler.received) >= 1)
-        assert stream._preroll_flush_pending is False  # consumed by the first connect
+        assert stream._microphone.pre_roll.is_armed is False  # consumed by the first connect
 
         # The realtime side ends the session on its own -- not a
         # close_session() call, so the gate (_session_wanted) is never
@@ -1228,9 +949,9 @@ async def test_the_apps_own_reconnect_does_not_flush(monkeypatch: pytest.MonkeyP
         handler.stopped.clear()
         assert stream._session_wanted.is_set() is True  # gate untouched
 
-        stream._append_preroll((16000, np.full(4, 2, dtype=np.int16)))
+        stream._microphone.pre_roll.append((16000, np.full(4, 2, dtype=np.int16)))
         await _wait_until(lambda: handler.started.is_set())
-        await _wait_until(lambda: len(stream._preroll) == 0)
+        await _wait_until(lambda: len(stream._microphone.pre_roll._frames) == 0)
 
         assert len(handler.received) == 1  # the second frame was never flushed
     finally:
@@ -1259,9 +980,9 @@ async def test_preroll_on_an_already_open_session_arms_nothing(
         await _wait_until(lambda: handler.started.is_set())
 
         await stream.open_session(preroll=True)  # already open: must not arm anything
-        assert stream._preroll_flush_pending is False
+        assert stream._microphone.pre_roll.is_armed is False
 
-        stream._append_preroll((16000, np.full(4, 7, dtype=np.int16)))
+        stream._microphone.pre_roll.append((16000, np.full(4, 7, dtype=np.int16)))
 
         # The session ends on its own and the app reconnects.
         handler.started.clear()
@@ -1270,7 +991,7 @@ async def test_preroll_on_an_already_open_session_arms_nothing(
         handler.stopped.clear()
 
         await _wait_until(lambda: handler.started.is_set())
-        await _wait_until(lambda: len(stream._preroll) == 0)
+        await _wait_until(lambda: len(stream._microphone.pre_roll._frames) == 0)
 
         assert handler.received == []  # nothing was ever flushed
     finally:
@@ -1307,153 +1028,25 @@ async def test_a_failed_connect_does_not_leave_the_flush_flag_armed_for_the_retr
     stream = LocalStream(handler, robot)
     stream._session_wanted.clear()
     stream._backend_retry_delay = 0.01
-    stream._append_preroll((16000, np.full(4, 4, dtype=np.int16)))
+    stream._microphone.pre_roll.append((16000, np.full(4, 4, dtype=np.int16)))
 
     loop_task = asyncio.create_task(stream._run_handler_startup_loop())
     try:
         await stream.open_session(preroll=True)
         await _wait_until(lambda: handler.attempts >= 1)
         await _wait_until(
-            lambda: stream._preroll_flush_pending is False
+            lambda: stream._microphone.pre_roll.is_armed is False
         )  # cleared despite the failure
 
         await _wait_until(lambda: handler.started.is_set())  # the retry connects
-        await _wait_until(lambda: len(stream._preroll) == 0)  # discarded, not flushed
+        await _wait_until(
+            lambda: len(stream._microphone.pre_roll._frames) == 0
+        )  # discarded, not flushed
 
         assert handler.received == []
         assert handler.attempts >= 2
     finally:
         await _stop_fake_session_loop(stream, handler, loop_task)
-
-
-@pytest.mark.asyncio
-async def test_a_hard_age_limit_drops_stale_buffered_frames_at_flush_time(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """Expect a frame older than PREROLL_SECONDS by flush time to be dropped, not sent.
-
-    The duration bound only limits how much audio accumulates; it does not
-    expire with wall-clock time on its own. With no new frames arriving to
-    trim it, a buffered frame can sit well past PREROLL_SECONDS in real time
-    while still reading as "within budget" by duration alone -- the flush
-    must catch this with each frame's own arrival timestamp instead.
-    """
-    monkeypatch.setattr(console_mod, "has_hf_realtime_target", lambda: True)
-    fake_now = [0.0]
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    handler = _FakeSessionHandler()
-    stream = LocalStream(handler, robot, preroll_clock=lambda: fake_now[0])
-    stream._session_wanted.clear()
-    stream._backend_retry_delay = 0.01
-    stream._append_preroll((16000, np.full(4, 1, dtype=np.int16)))
-
-    fake_now[0] += console_mod.PREROLL_SECONDS + 1.0  # 3.0 s later, nothing new arrived
-
-    loop_task = asyncio.create_task(stream._run_handler_startup_loop())
-    try:
-        await stream.open_session(preroll=True)
-        await _wait_until(lambda: handler.started.is_set())
-        await _wait_until(lambda: stream._preroll_flush_pending is False)
-
-        assert handler.received == []  # too old by the time it would have flushed
-    finally:
-        await _stop_fake_session_loop(stream, handler, loop_task)
-
-
-def test_capture_off_clears_the_preroll_buffer_immediately() -> None:
-    """No audio from before a capture-off may survive into a later session."""
-    app = FastAPI()
-    robot = _audio_robot(
-        stop_recording=MagicMock(),
-        start_recording=MagicMock(),
-        stop_playing=MagicMock(),
-        start_playing=MagicMock(),
-    )
-    stream = LocalStream(MagicMock(), robot, settings_app=app)
-    stream._init_settings_ui_if_needed()
-    stream._preroll.append((16000, np.zeros(4, dtype=np.int16)))
-    stream._preroll_duration = 4 / 16000
-
-    assert _rpc_call(app, "conversation.capture", {"on": False})["result"] == {"on": False}
-
-    assert len(stream._preroll) == 0
-    assert stream._preroll_duration == 0.0
-
-
-@pytest.mark.asyncio
-async def test_the_preroll_buffer_stays_empty_while_capture_is_off() -> None:
-    """Drive record_loop with capture off, a pre-existing buffer, and frames available.
-
-    Confirms record_loop's own off-branch actively empties the buffer (and
-    keeps it empty), not just that the capture-off RPC clears whatever was
-    there at the moment it was called.
-    """
-    robot = _audio_robot(
-        get_input_audio_samplerate=MagicMock(return_value=16000),
-        get_audio_sample=MagicMock(return_value=np.zeros(4, dtype=np.int16)),
-    )
-    handler = MagicMock()
-    handler.connection = None
-    handler.receive = AsyncMock()
-    stream = LocalStream(handler, robot)
-    stream._capture_on = False
-    stream._preroll.append(
-        (16000, np.full(4, 5, dtype=np.int16))
-    )  # left over from before capture went off
-    stream._preroll_duration = 4 / 16000
-
-    task = asyncio.ensure_future(stream.record_loop())
-    await asyncio.sleep(0.05)
-    stream._stop_event.set()
-    await asyncio.wait_for(task, timeout=1.0)
-
-    robot.media.get_audio_sample.assert_not_called()  # off means off -- no polling either
-    assert len(stream._preroll) == 0
-    assert stream._preroll_duration == 0.0
-
-
-def test_muting_clears_the_preroll_buffer_immediately() -> None:
-    """No audio from before a mute may sit in the buffer and later flush as if it were fresh."""
-    app = FastAPI()
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    stream = LocalStream(MagicMock(), robot, settings_app=app)
-    stream._init_settings_ui_if_needed()
-    stream._append_preroll((16000, np.zeros(4, dtype=np.int16)))
-
-    assert _rpc_call(app, "conversation.mic", {"muted": True})["result"] == {"muted": True}
-
-    assert len(stream._preroll) == 0
-    assert stream._preroll_duration == 0.0
-
-
-@pytest.mark.asyncio
-async def test_the_preroll_buffer_stays_empty_while_muted() -> None:
-    """Drive record_loop muted, with a pre-existing buffer and frames available.
-
-    Confirms record_loop's own mute branch actively empties the buffer (and
-    keeps it empty), mirroring the capture-off branch above -- duration is
-    tracked in audio time, not wall time, so nothing would otherwise age a
-    frozen buffer out on its own for as long as the mute lasts.
-    """
-    robot = _audio_robot(
-        get_input_audio_samplerate=MagicMock(return_value=16000),
-        get_audio_sample=MagicMock(return_value=np.zeros(4, dtype=np.int16)),
-    )
-    handler = MagicMock()
-    handler.connection = None
-    handler.receive = AsyncMock()
-    stream = LocalStream(handler, robot)
-    stream._mic_muted = True
-    stream._append_preroll((16000, np.full(4, 5, dtype=np.int16)))  # left over from before the mute
-
-    task = asyncio.ensure_future(stream.record_loop())
-    await asyncio.sleep(0.05)
-    stream._stop_event.set()
-    await asyncio.wait_for(task, timeout=1.0)
-
-    handler.receive.assert_not_awaited()
-    assert len(stream._preroll) == 0
-    assert stream._preroll_duration == 0.0
 
 
 @pytest.mark.asyncio
@@ -1477,21 +1070,21 @@ async def test_mute_then_reopen_with_preroll_flushes_only_post_unmute_audio(
 
     # Pre-mute audio buffers while disconnected (AMBIENT); then the mic is
     # muted over the real /rpc verb, which clears it.
-    stream._append_preroll((sample_rate, np.full(4, 1, dtype=np.int16)))
+    stream._microphone.pre_roll.append((sample_rate, np.full(4, 1, dtype=np.int16)))
     assert _rpc_call(app, "conversation.mic", {"muted": True})["result"] == {"muted": True}
 
     loop_task = asyncio.create_task(stream._run_handler_startup_loop())
     try:
         await stream.open_session(preroll=True)  # the wake word, still muted
         await _wait_until(lambda: handler.started.is_set())
-        await _wait_until(lambda: stream._preroll_flush_pending is False)
+        await _wait_until(lambda: stream._microphone.pre_roll.is_armed is False)
         assert handler.received == []  # nothing pre-mute was ever flushed
 
         # Back to AMBIENT, unmute over the real /rpc verb, fresh audio
         # buffers, wake word again.
         assert await stream.close_session() is True
         assert _rpc_call(app, "conversation.mic", {"muted": False})["result"] == {"muted": False}
-        stream._append_preroll((sample_rate, np.full(4, 2, dtype=np.int16)))
+        stream._microphone.pre_roll.append((sample_rate, np.full(4, 2, dtype=np.int16)))
         handler.stopped.clear()
         await stream.open_session(preroll=True)
         await _wait_until(lambda: len(handler.received) >= 1)
@@ -1508,15 +1101,13 @@ async def test_closing_the_session_clears_the_preroll_buffer() -> None:
     stream = _gate_stream()
     stream.handler.shutdown = AsyncMock()
     stream._session_parked.set()
-    stream._preroll.append((16000, np.zeros(4, dtype=np.int16)))
-    stream._preroll_duration = 4 / 16000
-    stream._preroll_flush_pending = True
+    stream._microphone.pre_roll.append((16000, np.zeros(4, dtype=np.int16)))
+    stream._microphone.pre_roll.is_armed = True
 
     await stream.close_session()
 
-    assert len(stream._preroll) == 0
-    assert stream._preroll_duration == 0.0
-    assert stream._preroll_flush_pending is False
+    assert len(stream._microphone.pre_roll._frames) == 0
+    assert stream._microphone.pre_roll.is_armed is False
 
 
 def test_conversation_session_open_without_preroll_is_unchanged() -> None:
@@ -1537,7 +1128,7 @@ def test_conversation_session_open_without_preroll_is_unchanged() -> None:
     result = _rpc_call(app, "conversation.session", {"open": True})["result"]
 
     assert result == {"wanted": True, "connected": False}
-    assert stream._preroll_flush_pending is False
+    assert stream._microphone.pre_roll.is_armed is False
 
 
 def test_close_without_running_loop_stops_media() -> None:
@@ -1576,7 +1167,7 @@ def test_rpc_status_and_mic_over_websocket() -> None:
         )
         resp = ws.receive_json()
         assert resp["result"] == {"muted": True}
-    assert stream._mic_muted is True
+    assert stream._microphone.is_muted is True
 
 
 def test_rpc_interrupt_broadcasts_turn_listening() -> None:
@@ -1866,62 +1457,6 @@ def test_a_bad_dance_is_refused_and_moves_nothing(params: dict[str, Any], reason
     stream._robot.disable_wobbling.assert_not_called()
 
 
-def test_the_preroll_keeps_four_seconds() -> None:
-    """The companion's audit, D27: 2 s counted back from connect left about 0.7 s of
-    margin, and decision 030's camera check after a quiet name spends most of it."""
-    assert console_mod.PREROLL_SECONDS == 4.0
-
-
-async def _name_last_flush(monkeypatch: pytest.MonkeyPatch, anchor_ago: float | None) -> list[int]:
-    """A 3 s utterance ending in the name (frames 0-29, 0.1 s each, the name's
-    peak at 2.8 s); the open lands at 3.5 s after the companion's look; frames
-    keep arriving until the session connects 1.5 s later, at 5.0 s. Returns the
-    first-input frames' markers, in order."""
-    monkeypatch.setattr(console_mod, "has_hf_realtime_target", lambda: True)
-    fake_now = [0.0]
-    robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    handler = _FakeSessionHandler()
-    stream = LocalStream(handler, robot, preroll_clock=lambda: fake_now[0])
-    stream._session_wanted.clear()
-    stream._backend_retry_delay = 0.01
-
-    def frame(i: int) -> None:
-        fake_now[0] = i / 10
-        stream._append_preroll((16000, np.full(1600, i, dtype=np.int16)))
-
-    for i in range(35):
-        frame(i)
-    await stream.open_session(preroll=True, anchor_ago=anchor_ago)
-    for i in range(35, 50):
-        frame(i)
-    fake_now[0] = 5.0
-    loop_task = asyncio.create_task(stream._run_handler_startup_loop())
-    try:
-        await _wait_until(lambda: handler.started.is_set())
-        await _wait_until(lambda: stream._preroll_flush_pending is False)
-        return [int(samples[0]) for _rate, samples in handler.received]
-    finally:
-        await _stop_fake_session_loop(stream, handler, loop_task)
-
-
-@pytest.mark.asyncio
-async def test_a_request_said_before_the_name_arrives_whole(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """ "Set a timer for 30 seconds, Reachy": the pre-roll counts back from the name's
-    peak, not from the connect, so the words before the name are all there."""
-    markers = await _name_last_flush(monkeypatch, anchor_ago=0.7)  # the peak, 0.7 s before the open
-    assert markers == list(range(50))
-
-
-@pytest.mark.asyncio
-async def test_without_an_anchor_the_preroll_counts_back_from_the_connect(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    markers = await _name_last_flush(monkeypatch, anchor_ago=None)
-    assert markers[0] == 10  # 4 s before the 5.0 s connect: the first second is lost
-
-
 def test_the_session_verb_passes_the_anchor() -> None:
     _stream, _manager, app = _pose_stream()
     stream = _stream
@@ -2003,7 +1538,7 @@ async def test_the_preroll_goes_in_before_the_glance_at_open(
     stream = LocalStream(handler, robot)
     stream._session_wanted.clear()
     stream._backend_retry_delay = 0.01
-    stream._append_preroll((16000, np.zeros(1600, dtype=np.int16)))
+    stream._microphone.pre_roll.append((16000, np.zeros(1600, dtype=np.int16)))
 
     loop_task = asyncio.create_task(stream._run_handler_startup_loop())
     try:
@@ -2356,22 +1891,22 @@ def test_a_close_before_the_handlers_loop_is_known_does_not_break_later_closes()
 
 
 def test_the_mute_and_capture_clears_run_on_the_handlers_loop() -> None:
-    """L11: the pre-roll clears of a mute and a capture-off run on the handler's loop.
+    """A mute and a capture-off clear the pre-roll on the handler's loop, where frames join it.
 
-    They ran on the RPC thread while record_loop appended to the deques on the handler's loop.
+    The mute's flag is set first: cleared before it, the pre-roll could take one more frame.
     """
     stream, _manager, app = _pose_stream()
     stream._robot.media.stop_recording = MagicMock()
     stream._robot.media.stop_playing = MagicMock()
-    stream._capture_on = True
-    seen: list[asyncio.AbstractEventLoop | None] = []
+    stream._microphone.is_capture_on = True
+    seen: list[tuple[asyncio.AbstractEventLoop | None, bool]] = []
     cleared = threading.Event()
 
     def clear() -> None:
-        seen.append(_loop_of_this_call())
+        seen.append((_loop_of_this_call(), stream._microphone.is_muted))
         cleared.set()
 
-    stream._clear_preroll = clear
+    stream._microphone.pre_roll.clear = clear
     loop, thread = _loop_in_a_thread()
     stream._asyncio_loop = loop
     try:
@@ -2382,7 +1917,7 @@ def test_the_mute_and_capture_clears_run_on_the_handlers_loop() -> None:
         assert cleared.wait(2.0)
     finally:
         _stop_loop(loop, thread)
-    assert seen == [loop, loop]
+    assert seen == [(loop, True), (loop, True)]
 
 
 def test_typed_text_over_the_rpc_is_heard_as_the_persons_words() -> None:
@@ -2657,37 +2192,13 @@ def test_audio_health_reports_frames_and_level() -> None:
     stream._init_settings_ui_if_needed()
     health = _rpc_call(app, "conversation.audio_health")["result"]
     assert health["last_frame_age_s"] is None and health["frames_5s"] == 0
+    stream._microphone.last_frame_at = time.monotonic()
     stream._note_frame(np.full(320, 0.25, dtype=np.float32))
     stream._note_frame(np.zeros(320, dtype=np.float32))
     health = _rpc_call(app, "conversation.audio_health")["result"]
     assert health["frames_5s"] == 2 and health["last_frame_age_s"] < 1.0
     assert 0.1 < health["rms_5s"] < 0.25
     assert "current_source" in health and "capture" in health and "muted" in health
-
-
-@pytest.mark.asyncio
-async def test_the_record_loop_reads_the_microphone_off_the_event_loop(monkeypatch) -> None:
-    """The companion's audio audit, A6: get_audio_sample() blocks up to 20 ms per call,
-    which stalled the websocket sends and the player on the same loop."""
-    import threading as _threading
-
-    main = _threading.get_ident()
-    seen: list[int] = []
-    robot = SimpleNamespace(
-        media=SimpleNamespace(
-            audio=None,
-            backend=None,
-            get_input_audio_samplerate=lambda: 16000,
-            get_audio_sample=lambda: seen.append(_threading.get_ident()) or None,
-        )
-    )
-    stream = LocalStream(MagicMock(), robot)
-    stream._capture_on = True
-    task = asyncio.create_task(stream.record_loop())
-    await _wait_until(lambda: len(seen) >= 2)
-    stream._stop_event.set()
-    await asyncio.wait_for(task, 1.0)
-    assert all(t != main for t in seen)
 
 
 def test_a_micro_move_over_rpc_queues_one_sequence() -> None:
@@ -2820,116 +2331,6 @@ def test_a_sound_over_rpc_plays_off_the_event_loop(tmp_path: Path) -> None:
     wav.write_bytes(b"RIFF")
     assert _rpc_call(app, "conversation.sound", {"file": str(wav)})["result"] == {"playing": True}
     assert played == [False]
-
-
-def test_capture_off_and_on_hold_the_media_lock_against_a_rebuild() -> None:
-    """A rebuild trigger cannot race a capture change: the route holds playback_health.MEDIA_LOCK."""
-    from reachy_mini_conversation_app import playback_health
-
-    held: list[bool] = []
-
-    def record() -> None:
-        got = threading.Event()
-
-        def take() -> None:
-            if playback_health.MEDIA_LOCK.acquire(timeout=0.05):
-                got.set()
-                playback_health.MEDIA_LOCK.release()
-
-        t = threading.Thread(target=take)
-        t.start()
-        t.join()
-        held.append(not got.is_set())
-
-    robot = SimpleNamespace(
-        media=SimpleNamespace(
-            audio=SimpleNamespace(_pipeline=None),
-            backend=None,
-            start_recording=record,
-            start_playing=record,
-            stop_recording=record,
-            stop_playing=record,
-        )
-    )
-    app = FastAPI()
-    stream = LocalStream(MagicMock(), robot, settings_app=app)
-    stream._init_settings_ui_if_needed()
-    stream._capture_on = True
-    _rpc_call(app, "conversation.capture", {"on": False})
-    _rpc_call(app, "conversation.capture", {"on": True})
-    assert held == [True, True, True, True]
-
-
-@pytest.mark.asyncio
-async def test_record_loop_reports_a_stall_then_rebuilds_the_speaker_after_a_capture_gap(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """No frames for 3 s: reported once; frames back after more than 5 s: one rebuild, off the event loop."""
-    from reachy_mini_conversation_app import playback_health
-
-    frame = np.zeros(4, dtype=np.int16)
-    # (now, frame or None) per poll: frames, a 7.2 s stall, frames again
-    polls = iter([(0.0, frame), (1.0, None), (3.5, None), (5.0, None), (7.2, frame), (7.21, frame)])
-    robot = _audio_robot(
-        get_input_audio_samplerate=MagicMock(return_value=16000), get_audio_sample=MagicMock()
-    )
-    robot.media.audio = SimpleNamespace(_pipeline=None)
-    handler = MagicMock()
-    handler.receive = AsyncMock()
-    stream = LocalStream(handler, robot)
-    current: list[float] = [0.0]
-    stream._now = lambda: current[0]
-
-    def sample() -> Any:
-        try:
-            current[0], value = next(polls)
-        except StopIteration:
-            stream._stop_event.set()
-            return None
-        return value
-
-    robot.media.get_audio_sample.side_effect = sample
-    acted: list[tuple[str, Any, bool]] = []
-    monkeypatch.setattr(
-        playback_health,
-        "act_on_capture",
-        lambda verdict, audio: acted.append(
-            (verdict.action, audio, threading.current_thread() is threading.main_thread())
-        ),
-    )
-    await stream.record_loop()
-    await asyncio.gather(*stream._background)
-    assert acted == [("stalled", robot.media.audio, False), ("rebuild", robot.media.audio, False)]
-
-
-@pytest.mark.asyncio
-async def test_record_loop_counts_frames_while_muted_so_a_mute_is_no_gap(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    """A muted microphone still delivers frames; ten seconds of mute is not a capture gap."""
-    from reachy_mini_conversation_app import playback_health
-
-    frame = np.zeros(4, dtype=np.int16)
-    robot = _audio_robot(
-        get_input_audio_samplerate=MagicMock(return_value=16000), get_audio_sample=MagicMock()
-    )
-    handler = MagicMock()
-    handler.receive = AsyncMock()
-    stream = LocalStream(handler, robot)
-    stream._mic_muted = True
-    times = iter([0.0, 2.0, 4.0, 6.0, 8.0, 10.0])
-    stream._now = lambda: next(times)
-    count = [0]
-
-    def sample() -> Any:
-        count[0] += 1
-        if count[0] == 6:
-            stream._stop_event.set()
-        return frame
-
-    robot.media.get_audio_sample.side_effect = sample
-    monkeypatch.setattr(playback_health, "act_on_capture", lambda v, a: pytest.fail(f"acted: {v}"))
-    await stream.record_loop()
 
 
 def test_breathing_rpc_clamps_and_returns_the_applied_values() -> None:
@@ -3116,40 +2517,6 @@ async def test_an_open_on_a_live_connection_sends_the_instructions_again() -> No
 
 
 @pytest.mark.asyncio
-async def test_a_stalled_backend_send_is_no_capture_gap() -> None:
-    """Frames held behind a send that waited 140 s (an outage, 2026-11-05) rebuild nothing."""
-    frame = np.zeros(4, dtype=np.int16)
-    clock = [100.0]
-    robot = _audio_robot(
-        get_input_audio_samplerate=MagicMock(return_value=16000),
-        get_audio_sample=MagicMock(),
-    )
-    handler = MagicMock()
-
-    async def stalled_send(_frame: Any) -> None:
-        clock[0] += 140.9
-
-    handler.receive = AsyncMock(side_effect=stalled_send)
-    stream = LocalStream(handler, robot)
-    stream._now = lambda: clock[0]  # type: ignore[method-assign]
-    stream._run_off_loop = MagicMock()  # type: ignore[method-assign]
-    calls = [0]
-
-    def sample() -> Any:
-        calls[0] += 1
-        if calls[0] == 2:
-            stream._stop_event.set()
-        return frame
-
-    robot.media.get_audio_sample.side_effect = sample
-
-    await stream.record_loop()
-
-    assert calls[0] == 2
-    stream._run_off_loop.assert_not_called()
-
-
-@pytest.mark.asyncio
 async def test_the_send_watch_tells_the_companion_while_a_send_is_stalled() -> None:
     """Past SEND_STALL_S each tick says stalled (one WARNING); the send's return says it is over."""
     clock = [10.0]
@@ -3158,7 +2525,7 @@ async def test_the_send_watch_tells_the_companion_while_a_send_is_stalled() -> N
     stream._now = lambda: clock[0]  # type: ignore[method-assign]
     rpc = MagicMock()
     stream._rpc = rpc
-    stream._send_since = 10.0
+    stream._microphone.sending_since = 10.0
     clock[0] = 13.0
     task = asyncio.ensure_future(stream.send_watch_loop(interval_s=0.01))
     await asyncio.sleep(0.05)
@@ -3170,13 +2537,13 @@ async def test_the_send_watch_tells_the_companion_while_a_send_is_stalled() -> N
     assert all(m == "conversation.backend_send" and p["stalled"] is True for m, p in sent)
     assert stream._send_stall_told
 
-    stream._sent()
+    stream._tell_stall_over(3.0)
 
     assert rpc.broadcast_threadsafe.call_args.args == (
         "conversation.backend_send",
         {"stalled": False},
     )
-    assert stream._send_since is None and not stream._send_stall_told
+    assert not stream._send_stall_told
 
 
 @pytest.mark.asyncio
@@ -3185,7 +2552,7 @@ async def test_the_send_watch_is_quiet_for_a_prompt_send() -> None:
     stream = LocalStream(MagicMock(), _audio_robot())
     stream._now = lambda: clock[0]  # type: ignore[method-assign]
     stream._rpc = MagicMock()
-    stream._send_since = 9.5
+    stream._microphone.sending_since = 9.5
     task = asyncio.ensure_future(stream.send_watch_loop(interval_s=0.01))
     await asyncio.sleep(0.03)
     stream._stop_event.set()

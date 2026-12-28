@@ -17,7 +17,9 @@ from typing import Any
 import gi
 import numpy as np
 from reachy_companion.body.movement.dances import start_dance
-from reachy_companion.base.loops import WorkerCalls
+from reachy_companion.base.loops import stops_within
+from reachy_companion.speech.microphone import Microphone, MicrophoneLinks
+from reachy_companion.speech.pre_roll import BUFFER_SECONDS
 from reachy_companion.speech.speaker import Speaker, SpeakerLinks
 from reachy_mini import ReachyMini
 from reachy_mini.apps.jsonrpc_server import JsonRpcServer
@@ -100,19 +102,6 @@ def _held_body_yaw(value: object) -> float:
 
 
 BACKEND_RETRY_DELAY_SECONDS = 5.0
-# At most this many seconds of recent mic frames are kept while no realtime
-# connection is up, so a wake word and the command spoken in the same breath
-# are not lost during the moment it takes a session to connect. See
-# LocalStream's pre-roll buffer, below. 4 s (the companion's audit D27): 2 s
-# counted back from connect left about 0.7 s, and a wake decided with the
-# camera (its decision 030) spends most of that before the session opens.
-PREROLL_SECONDS = 4.0
-# How much the buffer holds: the pre-roll counted back from the wake word's
-# peak (the companion passes how long ago it was), plus the time from the name
-# to the session connecting, about 1.3 s, and the companion's camera check
-# after a quiet name. "Set a timer for 30 seconds, Reachy" needs the words
-# before the name (the owner, 2026-10-06).
-PREROLL_BUFFER_SECONDS = 10.0
 _PREROLL_POLL_INTERVAL_S = 0.01
 
 
@@ -123,7 +112,7 @@ def _anchor_ago(value: object) -> float | None:
     unusable means no anchor.
     """
     ago = finite_number(value)
-    return ago if ago is not None and 0.0 <= ago <= PREROLL_BUFFER_SECONDS else None
+    return ago if ago is not None and 0.0 <= ago <= BUFFER_SECONDS else None
 
 
 _HEALTH_WINDOW_S = 5.0
@@ -139,14 +128,11 @@ class LocalStream:
         *,
         settings_app: FastAPI | None = None,
         instance_path: str | None = None,
-        preroll_clock: Callable[[], float] = time.monotonic,
     ):
         """Initialize the stream with a realtime handler and pipelines.
 
         - ``settings_app``: the Reachy Mini Apps FastAPI to attach settings endpoints.
         - ``instance_path``: directory where per-instance ``.env`` should be stored.
-        - ``preroll_clock``: monotonic clock used to timestamp the pre-roll buffer's frames
-          (see ``_append_preroll``); injectable so tests can advance time without a real sleep.
         """
         self._robot = robot
         self._stop_event = asyncio.Event()
@@ -166,52 +152,38 @@ class LocalStream:
         # close_session waits for it, because clearing the gate alone does not
         # close a session that is still being established.
         self._session_parked = asyncio.Event()
-        # Capture control. The session gate above closes the connection; this
-        # stops the microphone itself, for callers that need the mic provably
-        # off rather than merely disconnected. Starts True because launch()
-        # starts the pipelines -- unless the app was started deaf (R-36).
-        self._capture_on = startup.capture_on_start()
-        # Pre-roll buffer. record_loop keeps the most recent PREROLL_SECONDS of
-        # mic frames here while no realtime connection is up (or muted, or
-        # queued behind an in-flight flush), and never writes them to disk.
-        # The buffer is flushed into the handler only when the connection it
-        # is waiting for was explicitly marked for it (see open_session);
-        # every other new connection -- and a mute, a capture-off, and a
-        # close -- discards it instead. _preroll_times mirrors _preroll's
-        # length exactly, one arrival timestamp per frame, so a flush can
-        # drop anything that aged past PREROLL_SECONDS while sitting there
-        # (see _settle_preroll_on_connect) -- duration alone only bounds how
-        # much audio is buffered, not how long it has been waiting.
-        self._preroll: deque[tuple[int, Any]] = deque()
-        self._preroll_times: deque[float] = deque()
-        self._preroll_duration = 0.0
-        self._preroll_flush_pending = False
-        # conversation.audio_health (the companion's audio audit, A2).
-        self._last_frame_at: float | None = None
+        # conversation.audio_health: each frame's time and level, over the last few seconds.
         self._recent_frames: deque[tuple[float, float]] = deque()
-        # The capture-gap trigger: every frame the pipeline delivers, muted or not.
-        self._capture_watch = playback_health.CaptureWatch()
-        # When the frame now being sent to the backend was handed over (None: no send in
-        # flight), and whether its stall was reported (playback_health.SEND_STALL_S).
-        self._send_since: float | None = None
+        self._user_level: float | None = None  # the last frame's, for the level meter
+        # Whether the stall of the frame now being sent was reported.
         self._send_stall_told = False
         self._now: Callable[[], float] = time.monotonic
-        self._worker_calls = WorkerCalls()
         self._background: set[asyncio.Future[Any]] = set()
         self._speaker = Speaker(
             robot,
             handler,
             SpeakerLinks(
-                is_capture_on=lambda: self._capture_on,
+                is_capture_on=lambda: self._microphone.is_capture_on,
                 is_talk_open=lambda: self._session_wanted.is_set() or self._backend_connected(),
                 on_played=lambda voice: self._emit_level("assistant", voice),
             ),
             stopping=self._stop_event,
         )
-        self._preroll_clock = preroll_clock
-        # Where the pre-roll counts back from, on _preroll_clock: the wake word's
-        # peak when the opener said when it was, else None (the connect).
-        self._preroll_anchor: float | None = None
+        self._microphone = Microphone(
+            robot,
+            handler,
+            MicrophoneLinks(
+                is_connected=self._backend_connected,
+                run_on_loop=self._run_on_handler_loop_soon,
+                on_capture_on=self._speaker.note_new_stream,
+                on_capture_off=self._end_user_turn_soon,
+                on_frame=self._note_frame,
+                on_frame_done=lambda frame: self._emit_level("user", frame, self._user_level),
+                on_stall_over=self._tell_stall_over,
+            ),
+            stopping=self._stop_event,
+            is_capture_on=startup.capture_on_start(),
+        )
         # The companion's glance at a session's open: one fresh frame added at
         # connect, beside the pre-roll flush, so the first response sees the room.
         self._glance_on_connect = False
@@ -225,7 +197,6 @@ class LocalStream:
         self._instance_path: str | None = instance_path
         self._settings_initialized = False
         self._asyncio_loop = None
-        self._mic_muted = False  # mic starts live; the UI toggles it via the settings API
         self._backend_retry_delay = BACKEND_RETRY_DELAY_SECONDS
         # JSON-RPC control surface (mounted at /rpc in _init_settings_ui_if_needed).
         # Notifications (conversation.turn/phase/transcript/activity) are pushed
@@ -578,12 +549,7 @@ class LocalStream:
             return
         self._glance_on_connect = glance
         if preroll:
-            self._preroll_flush_pending = True
-            if anchor_ago is not None:
-                # ``anchor_ago``: how many seconds before this call the wake word
-                # peaked. The flush then keeps PREROLL_SECONDS before that moment
-                # and everything after it, wherever the connect lands.
-                self._preroll_anchor = self._preroll_clock() - anchor_ago
+            self._microphone.pre_roll.arm(anchor_ago)
         logger.info("Realtime session open requested.")
         self._speaker.refresh_if_idle()
         self._session_wanted.set()
@@ -735,7 +701,7 @@ class LocalStream:
         The companion (R-36): then conversation.capture starts them when the
         supervisor asks.
         """
-        if not self._capture_on:
+        if not self._microphone.is_capture_on:
             logger.info("Starting with capture off; conversation.capture turns it on")
             return
         self._robot.media.start_recording()
@@ -758,7 +724,7 @@ class LocalStream:
         # SDK isn't marked py.typed, so mypy sees rpc.method as untyped; safe here.
         @rpc.method("conversation.status")  # type: ignore[untyped-decorator]
         def _rpc_status(_params: dict[str, object]) -> dict[str, object]:
-            return {"capture": self._capture_on, **self._backend_connection_status()}
+            return {"capture": self._microphone.is_capture_on, **self._backend_connection_status()}
 
         @rpc.method("conversation.say")  # type: ignore[untyped-decorator]
         async def _rpc_say(params: dict[str, object]) -> dict[str, object]:
@@ -839,18 +805,14 @@ class LocalStream:
         @rpc.method("conversation.mic")  # type: ignore[untyped-decorator]
         async def _rpc_mic(params: dict[str, object]) -> dict[str, object]:
             if "muted" in params:
-                was_muted = self._mic_muted
-                self._mic_muted = bool(params["muted"])
-                if self._mic_muted:
-                    # Nothing from before the mute may sit in the buffer and
-                    # later be flushed as if it were fresh -- record_loop
-                    # stops buffering while muted, but does not itself
-                    # discard whatever was already there.
-                    await self._call_on_handler_loop(self._clear_preroll)
-                logger.info("Microphone %s via /rpc", "muted" if self._mic_muted else "unmuted")
-                if self._mic_muted and not was_muted:
+                is_newly_muted = self._microphone.set_muted(muted=bool(params["muted"]))
+                is_muted = self._microphone.is_muted
+                if is_muted:
+                    await self._call_on_handler_loop(self._microphone.pre_roll.clear)
+                logger.info("Microphone %s via /rpc", "muted" if is_muted else "unmuted")
+                if is_newly_muted:
                     await self._end_user_turn()
-            return {"muted": self._mic_muted}
+            return {"muted": self._microphone.is_muted}
 
         @rpc.method("conversation.audio_health")  # type: ignore[untyped-decorator]
         def _rpc_audio_health(_params: dict[str, object]) -> dict[str, object]:
@@ -984,40 +946,10 @@ class LocalStream:
             }
 
         @rpc.method("conversation.capture")  # type: ignore[untyped-decorator]
-        @playback_health.under_media_lock  # no speaker rebuild or reading mid-start or mid-stop
         def _rpc_capture(params: dict[str, object]) -> dict[str, object]:
-            """Stop or start audio capture outright, not merely the connection.
-
-            The SDK's GStreamerAudio holds ONE pipeline carrying both the record
-            and the playback chains: stop_recording() sets it to NULL and
-            start_playing() sets it to PLAYING. So capture and playback move
-            together whether we like it or not, and pretending otherwise would
-            let the robot speak while reporting a stopped microphone. Both are
-            moved here, deliberately.
-            """
             if "on" in params:
-                wanted = bool(params["on"])
-                if wanted != self._capture_on:
-                    media = self._robot.media
-                    if wanted:
-                        media.start_recording()
-                        media.start_playing()
-                        self._speaker.note_new_stream()
-                    else:
-                        media.stop_recording()
-                        media.stop_playing()
-                        self._end_user_turn_soon()
-                        # No audio from before a capture-off may survive into
-                        # a later session. On the handler's loop, where record_loop
-                        # appends: this route is synchronous and holds the media lock.
-                        loop = self._asyncio_loop
-                        if loop is not None and loop.is_running():
-                            loop.call_soon_threadsafe(self._clear_preroll)
-                        else:
-                            self._clear_preroll()
-                    self._capture_on = wanted
-                    logger.info("Audio capture %s via /rpc", "started" if wanted else "stopped")
-            return {"on": self._capture_on}
+                self._microphone.set_capture(on=bool(params["on"]))
+            return {"on": self._microphone.is_capture_on}
 
         @rpc.method("conversation.pose")  # type: ignore[untyped-decorator]
         def _rpc_pose(params: dict[str, object]) -> dict[str, object]:
@@ -1281,23 +1213,8 @@ class LocalStream:
                 self._background.add(glance)
                 glance.add_done_callback(self._background.discard)
 
-            if not self._preroll_flush_pending:
-                return
-
-            now = self._preroll_clock()
-            anchor = self._preroll_anchor if self._preroll_anchor is not None else now
-            while self._preroll:
-                frame = self._preroll.popleft()
-                timestamp = self._preroll_times.popleft()
-                if anchor - timestamp > PREROLL_SECONDS or now - timestamp > PREROLL_BUFFER_SECONDS:
-                    continue
-                try:
-                    await self.handler.receive(frame)
-                except asyncio.CancelledError:
-                    raise
-                except Exception:
-                    logger.exception("Pre-roll flush aborted: handler.receive() failed")
-                    break
+            if self._microphone.pre_roll.is_armed:
+                await self._microphone.send_pre_roll()
         finally:
             self._reset_preroll()
 
@@ -1360,7 +1277,7 @@ class LocalStream:
                     # flag itself. Idempotent with that reset when the
                     # watcher did run (this attempt's flag is already False
                     # by then); the fix only when it did not.
-                    self._preroll_flush_pending = False
+                    self._microphone.pre_roll.disarm()
 
             await self._sleep_until_gate_changes(self._backend_retry_delay)
 
@@ -1411,7 +1328,7 @@ class LocalStream:
                 asyncio.to_thread(apply_audio_startup_config, self._robot, logger=logger),
             )
             self._tasks += [
-                asyncio.create_task(self.record_loop(), name="stream-record-loop"),
+                asyncio.create_task(self._microphone.listen(), name="stream-record-loop"),
                 asyncio.create_task(self._speaker.play(), name="stream-play-loop"),
                 asyncio.create_task(self._speaker.watch_playback(), name="playback-watchdog"),
                 asyncio.create_task(self._speaker.judge_replies(), name="playback-guard"),
@@ -1478,11 +1395,19 @@ class LocalStream:
         if loop is not None and loop.is_running():
             asyncio.run_coroutine_threadsafe(self._end_user_turn(), loop)
 
-    def _note_frame(self, frame: Any) -> float | None:
+    def _run_on_handler_loop_soon(self, call: Callable[[], None]) -> None:
+        """Run ``call`` on the handler's loop soon, from any thread; here when it is not running."""
+        loop = self._asyncio_loop
+        if loop is not None and loop.is_running():
+            loop.call_soon_threadsafe(call)
+        else:
+            call()
+
+    def _note_frame(self, frame: Any) -> None:
         """Count a microphone frame and its level, for conversation.audio_health.
 
-        The frame is measured once. Returns its RMS as the level meter reads it (an int16 frame at
-        full scale 32768, a float32 one as it is), or None for any other dtype or a failed read.
+        The frame is measured once. The level meter's reading of it is kept too (an int16 frame at
+        full scale 32768, a float32 one as it is; None for any other dtype or a failed read).
         """
         now = time.monotonic()
         level = None
@@ -1494,11 +1419,10 @@ class LocalStream:
             level = raw / 32768.0 if kind == np.int16 else raw if kind == np.float32 else None
         except Exception:
             rms = 0.0
-        self._last_frame_at = now
         self._recent_frames.append((now, rms))
         while self._recent_frames and now - self._recent_frames[0][0] > _HEALTH_WINDOW_S:
             self._recent_frames.popleft()
-        return level
+        self._user_level = level
 
     def audio_health(self) -> dict[str, object]:
         """Report what the microphone actually delivers (the companion's audio audit, A2).
@@ -1529,113 +1453,26 @@ class LocalStream:
             except Exception:
                 logger.debug("audio_health: could not read the capture element", exc_info=True)
         return {
-            "capture": self._capture_on,
-            "muted": self._mic_muted,
+            "capture": self._microphone.is_capture_on,
+            "muted": self._microphone.is_muted,
             "requested_source": requested,
             "current_source": current,
             "last_frame_age_s": (
-                None if self._last_frame_at is None else now - self._last_frame_at
+                None
+                if self._microphone.last_frame_at is None
+                else now - self._microphone.last_frame_at
             ),
             "frames_5s": len(recent),
             "rms_5s": float(np.mean(recent)) if recent else 0.0,
         }
 
-    def _append_preroll(self, frame: Any) -> None:
-        """Add one frame to the pre-roll buffer, trimming to PREROLL_SECONDS from the front.
-
-        The single path every buffered frame goes through -- captured while
-        disconnected or muted, or queued behind an in-flight flush -- so the
-        duration bound and each frame's arrival timestamp are always kept
-        consistent, regardless of which caller added it.
-        """
-        sample_rate, samples = frame
-        self._preroll.append(frame)
-        self._preroll_times.append(self._preroll_clock())
-        self._preroll_duration += len(samples) / sample_rate
-        while self._preroll and self._preroll_duration > PREROLL_BUFFER_SECONDS:
-            oldest_rate, oldest_samples = self._preroll.popleft()
-            self._preroll_times.popleft()
-            self._preroll_duration -= len(oldest_samples) / oldest_rate
-
-    def _clear_preroll(self) -> None:
-        """Discard the pre-roll buffer's contents, leaving any pending flush flag alone."""
-        self._preroll.clear()
-        self._preroll_times.clear()
-        self._preroll_duration = 0.0
-
     def _reset_preroll(self) -> None:
         """Discard the pre-roll buffer and cancel any pending flush."""
-        self._clear_preroll()
-        self._preroll_flush_pending = False
-        self._preroll_anchor = None
+        self._microphone.pre_roll.reset()
         self._glance_on_connect = False
 
-    async def record_loop(self) -> None:
-        """Read mic frames from the recorder and forward them to the handler.
-
-        While capture is on, not muted, and no realtime connection is up,
-        recent frames are also kept in a short pre-roll buffer (see
-        PREROLL_SECONDS) instead of being lost, so a spoken name and the
-        command that follows it in the same breath are not lost during the
-        moment it takes a session to connect. While a pre-roll flush is in
-        flight, live frames are queued behind it rather than sent directly,
-        so they cannot overtake the frames the flush hasn't sent yet. While
-        muted, the buffer is actively cleared rather than merely not grown,
-        so audio from before the mute cannot sit there and outlast it.
-        """
-        input_sample_rate = self._robot.media.get_input_audio_samplerate()
-        logger.debug(f"Audio recording started at {input_sample_rate} Hz")
-
-        while not self._stop_event.is_set():
-            if not self._capture_on:
-                self._capture_watch.reset()  # time with capture off is no gap
-                # No audio from before a capture-off may survive into a later
-                # session.
-                self._clear_preroll()
-                # conversation.capture {"on": false} sets the pipeline to NULL, so
-                # get_audio_sample() would return None on every call from here on;
-                # polling it with only asyncio.sleep(0) to yield would busy-loop and
-                # pin a CPU core -- measured on the robot to drag the motor control
-                # loop from 49.5 Hz to 45.9 Hz. Back off instead of polling.
-                await asyncio.sleep(0.1)
-                continue
-            # Off the event loop (the companion's audio audit, A6): the pull blocks
-            # up to 20 ms, which stalled the websocket sends and the player.
-            audio_frame = await asyncio.to_thread(self._robot.media.get_audio_sample)
-            self._watch_capture(audio_frame is not None)
-            if self._mic_muted:
-                # No audio from while the mic is muted may sit in the buffer
-                # and grow stale -- duration is tracked in audio time, not
-                # wall time, so nothing would otherwise age it out for as
-                # long as the mute lasts.
-                self._clear_preroll()
-            elif audio_frame is not None:
-                level = self._note_frame(audio_frame)
-                frame = (input_sample_rate, audio_frame)
-                connected = self._backend_connected()
-                if connected and self._preroll_flush_pending:
-                    # A flush is in flight: queue behind whatever it hasn't
-                    # sent yet instead of sending this frame directly, so a
-                    # live frame can never overtake -- or land between --
-                    # the still-unflushed pre-roll frames ahead of it. Routed
-                    # through the same bounded, timestamped append as every
-                    # other path into the buffer.
-                    self._append_preroll(frame)
-                else:
-                    self._send_since = self._now()
-                    await self.handler.receive(frame)
-                    self._sent()
-                    if not connected:
-                        self._append_preroll(frame)
-                self._emit_level("user", audio_frame, level)
-            await asyncio.sleep(0)  # avoid busy loop
-
-    def _sent(self) -> None:
-        """A frame's send returned: one that stalled held every frame behind it, which is no capture gap."""
-        since, self._send_since = self._send_since, None
-        waited = 0.0 if since is None else self._now() - since
-        if waited > playback_health.SEND_STALL_S or self._send_stall_told:
-            self._capture_watch.reset()
+    def _tell_stall_over(self, waited: float) -> None:
+        """Tell the companion that a stalled send returned, if it was told of the stall."""
         if self._send_stall_told:
             self._send_stall_told = False
             logger.info(
@@ -1651,13 +1488,8 @@ class LocalStream:
         The record loop waits behind it, so no frames are read: without this the companion
         takes the silence for a deaf microphone (2026-11-05).
         """
-        while not self._stop_event.is_set():
-            try:
-                await asyncio.wait_for(self._stop_event.wait(), timeout=interval_s)
-                return
-            except TimeoutError:
-                pass
-            since = self._send_since
+        while not await stops_within(interval_s, self._stop_event):
+            since = self._microphone.sending_since
             if since is None:
                 continue
             waited = self._now() - since
@@ -1675,13 +1507,3 @@ class LocalStream:
                     "conversation.backend_send",
                     {"stalled": True, "for_s": round(waited, 1)},
                 )
-
-    def _watch_capture(self, got_frame: bool) -> None:
-        """Feed the capture-gap trigger one poll; a stall or a gap is acted on off the event loop."""
-        now = self._now()
-        watch = self._capture_watch
-        verdict = watch.frame(now) if got_frame else watch.idle(now)
-        if verdict.action == "ok":
-            return
-        audio = getattr(getattr(self._robot, "media", None), "audio", None)
-        self._worker_calls.start(playback_health.act_on_capture, verdict, audio)
