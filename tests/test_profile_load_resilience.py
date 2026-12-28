@@ -1,128 +1,112 @@
-"""A broken selected profile must not stop the app from starting.
-
-`core_tools.initialize_tools` still raises, so library callers keep a catchable
-failure (see test_external_loading.py). The recovery policy lives in the app
-layer, which migrates legacy profiles and degrades to the packaged default
-instead of exiting.
-"""
+"""Whatever is wrong with his profile, the app starts, and he has the companion's baseline."""
 
 import importlib
 import logging
 import sys
 from pathlib import Path
+from types import ModuleType
 
 import pytest
+from reachy_companion.speech.profile import (
+    BASELINE_DIRECTORY,
+    BASELINE_PROFILE_NAME,
+    read_profile_from_directory,
+)
 
 import reachy_mini_conversation_app.config as config_mod
 from profile_files import write_profile
-from reachy_mini_conversation_app import app_lifecycle
+from reachy_mini_conversation_app import profile_store, prompts
+
+BASELINE = read_profile_from_directory(BASELINE_PROFILE_NAME, BASELINE_DIRECTORY)
+BROKEN = {
+    "missing": None,
+    "empty": "",
+    "no instructions": "+++\nschema_version = 1\ndefault_tools = []\n+++\n",
+    "damaged": "no front matter here",
+}
 
 
-def _reset_core_tools() -> None:
-    """Drop the cached tool registry so each case reloads from its profile."""
+def _forget_core_tools() -> None:
     for module_name in list(sys.modules):
-        if module_name.startswith(
-            ("reachy_mini_conversation_app.tools.", "reachy_mini_conversation_app._external_tools.")
-        ):
+        if module_name.startswith("reachy_mini_conversation_app.tools."):
             sys.modules.pop(module_name, None)
-    sys.modules.pop("reachy_mini_conversation_app.tools.core_tools", None)
-    importlib.reload(app_lifecycle)
 
 
-def _use_profile(monkeypatch: pytest.MonkeyPatch, profiles_root: Path, profile: str) -> None:
-    monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", profile)
-    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", profiles_root)
+@pytest.fixture
+def core_tools(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> ModuleType:
+    """The tools of an app that has just started, with the profile "his" selected."""
+    monkeypatch.setenv("REACHY_MINI_CUSTOM_PROFILE", "his")
+    monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "his")
+    monkeypatch.setattr(config_mod.config, "PROFILES_DIRECTORY", tmp_path)
     monkeypatch.setattr(config_mod.config, "TOOLS_DIRECTORY", None)
     monkeypatch.setattr(config_mod.config, "AUTOLOAD_EXTERNAL_TOOLS", False)
+    monkeypatch.setattr(profile_store.reader, "_logged_fault", None)
+    _forget_core_tools()
+    yield importlib.import_module("reachy_mini_conversation_app.tools.core_tools")
+    _forget_core_tools()
 
 
-@pytest.fixture(autouse=True)
-def _isolate_tool_registry() -> None:
-    _reset_core_tools()
-    yield
-    _reset_core_tools()
+def _write_broken(tmp_path: Path, document: str | None) -> None:
+    folder = tmp_path / "his"
+    folder.mkdir(exist_ok=True)
+    (folder / "profile.md").unlink(missing_ok=True)
+    if document is not None:
+        (folder / "profile.md").write_text(document, encoding="utf-8")
 
 
-def test_malformed_profile_document_falls_back_to_default(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def _told_tools(core_tools: ModuleType) -> list[str]:
+    return [spec["name"] for spec in core_tools.get_tool_specs()]
+
+
+def _errors(caplog: pytest.LogCaptureFixture) -> list[str]:
+    return [r.getMessage() for r in caplog.records if r.levelno >= logging.ERROR]
+
+
+@pytest.mark.parametrize("document", BROKEN.values(), ids=BROKEN)
+def test_a_broken_profile_at_the_start_gives_the_baseline_at_every_talk(
+    tmp_path: Path, core_tools: ModuleType, caplog: pytest.LogCaptureFixture, document: str | None
 ) -> None:
-    """A profile.md that fails to parse must not be fatal."""
-    profiles_root = tmp_path / "profiles"
-    broken_profile = profiles_root / "broken_profile"
-    broken_profile.mkdir(parents=True)
-    (broken_profile / "profile.md").write_text("no front matter here", encoding="utf-8")
-
-    _use_profile(monkeypatch, profiles_root, "broken_profile")
-
-    abandoned = app_lifecycle.initialize_tools_with_default_fallback(
-        None, logging.getLogger(__name__)
-    )
-
-    assert abandoned == "broken_profile"
-    from reachy_mini_conversation_app.tools import core_tools
-
-    assert core_tools.get_tools()
+    """A second read of the environment selects the same name, and the tools stay the baseline's."""
+    _write_broken(tmp_path, document)
+    core_tools.initialize_tools(None)
+    for _talk in range(2):
+        assert _told_tools(core_tools) == list(BASELINE.default_tools)
+        assert prompts.get_profile_instructions() == BASELINE.instructions
+        assert prompts.get_session_voice() == "Aiden"
+        config_mod.refresh_runtime_config_from_env()
+    assert config_mod.config.REACHY_MINI_CUSTOM_PROFILE == "his"
+    (error,) = _errors(caplog)
+    assert str(tmp_path / "his" / "profile.md") in error
 
 
-def test_readable_profile_is_left_alone(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_a_repaired_profile_gives_its_words_at_the_next_talk_and_its_tools_after_a_restart(
+    tmp_path: Path, core_tools: ModuleType
 ) -> None:
-    """The fallback must not disturb a profile that reads correctly."""
-    profiles_root = tmp_path / "profiles"
-    good_profile = profiles_root / "good_profile"
-    write_profile("good_profile", good_profile, "sois utile", ["move_head"])
-
-    _use_profile(monkeypatch, profiles_root, "good_profile")
-
-    abandoned = app_lifecycle.initialize_tools_with_default_fallback(
-        None, logging.getLogger(__name__)
-    )
-
-    assert abandoned is None
-    assert config_mod.config.REACHY_MINI_CUSTOM_PROFILE == "good_profile"
-    from reachy_mini_conversation_app.tools import core_tools
-
-    assert "move_head" in core_tools.get_tools()
+    _write_broken(tmp_path, "")
+    core_tools.initialize_tools(None)
+    write_profile("his", tmp_path / "his", "Repaired.", ["move_head"])
+    assert prompts.get_profile_instructions() == "Repaired."
+    assert _told_tools(core_tools) == list(BASELINE.default_tools)
+    core_tools.initialize_tools(None, force=True)
+    assert _told_tools(core_tools) == ["move_head"]
 
 
-def test_failure_propagates_when_the_fallback_also_fails(
-    tmp_path: Path,
-    monkeypatch: pytest.MonkeyPatch,
+def test_a_profile_that_breaks_between_two_talks_leaves_his_tools_and_gives_the_baselines_words(
+    tmp_path: Path, core_tools: ModuleType, caplog: pytest.LogCaptureFixture
 ) -> None:
-    """If the default profile cannot load either, the caller gets the error."""
-    profiles_root = tmp_path / "profiles"
-    broken_profile = profiles_root / "broken_profile"
-    broken_profile.mkdir(parents=True)
-    (broken_profile / "profile.md").write_text("no front matter here", encoding="utf-8")
-
-    _use_profile(monkeypatch, profiles_root, "broken_profile")
-
-    def _always_fails(*_args: object, **_kwargs: object) -> None:
-        raise RuntimeError("tool registry is unusable")
-
-    monkeypatch.setattr(app_lifecycle, "initialize_tools", _always_fails)
-
-    with pytest.raises(RuntimeError, match="tool registry is unusable"):
-        app_lifecycle.initialize_tools_with_default_fallback(None, logging.getLogger(__name__))
+    write_profile("his", tmp_path / "his", "His own.", ["move_head"])
+    core_tools.initialize_tools(None)
+    assert prompts.get_profile_instructions() == "His own."
+    _write_broken(tmp_path, "")
+    assert prompts.get_profile_instructions() == BASELINE.instructions
+    assert _told_tools(core_tools) == ["move_head"]
+    assert len(_errors(caplog)) == 1
 
 
-def test_default_profile_selection_is_not_retried(
-    monkeypatch: pytest.MonkeyPatch,
+def test_a_baseline_that_cannot_be_loaded_stops_the_start(
+    tmp_path: Path, core_tools: ModuleType, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """Already on the default profile, a failure propagates without a retry."""
-    monkeypatch.setattr(config_mod.config, "REACHY_MINI_CUSTOM_PROFILE", "default")
-
-    calls: list[object] = []
-
-    def _always_fails(*_args: object, **_kwargs: object) -> None:
-        calls.append(object())
-        raise RuntimeError("tool registry is unusable")
-
-    monkeypatch.setattr(app_lifecycle, "initialize_tools", _always_fails)
-
-    with pytest.raises(RuntimeError, match="tool registry is unusable"):
-        app_lifecycle.initialize_tools_with_default_fallback(None, logging.getLogger(__name__))
-
-    assert len(calls) == 1, "the default profile should not be retried against itself"
+    _write_broken(tmp_path, None)
+    monkeypatch.setattr(profile_store.reader, "_baseline_directory", tmp_path / "nowhere")
+    with pytest.raises(RuntimeError, match="Failed to read tools for profile 'his'"):
+        core_tools.initialize_tools(None)

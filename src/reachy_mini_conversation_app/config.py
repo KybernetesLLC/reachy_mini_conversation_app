@@ -28,7 +28,6 @@ from reachy_companion.speech.service_settings import (
 )
 
 __all__ = [
-    "DEFAULT_PROFILES_DIRECTORY",
     "HF_AVAILABLE_VOICES",
     "HF_DEFAULTS",
     "HF_DEPLOYED_CONNECTION_MODE",
@@ -51,11 +50,7 @@ __all__ = [
     "list_tool_module_names",
     "parse_hf_realtime_url",
     "refresh_runtime_config_from_env",
-    "set_custom_profile",
 ]
-
-PROJECT_ROOT = Path(__file__).parents[2].resolve()
-DEFAULT_PROFILES_DIRECTORY = PROJECT_ROOT / "profiles"
 
 logger = logging.getLogger(__name__)
 
@@ -89,17 +84,6 @@ def _env_flag(name: str, default: bool = False) -> bool:
     return default
 
 
-def _collect_profile_names(profiles_root: Path) -> set[str]:
-    """Return declarative profile names from a profiles root directory."""
-    if not profiles_root.exists() or not profiles_root.is_dir():
-        return set()
-    return {
-        path.name
-        for path in profiles_root.iterdir()
-        if path.is_dir() and (path / "profile.md").is_file()
-    }
-
-
 def list_tool_module_names(tools_root: Path | None) -> list[str]:
     """Return valid importable tool module names from a directory."""
     if tools_root is None or not tools_root.is_dir():
@@ -124,24 +108,19 @@ def list_tool_module_names(tools_root: Path | None) -> list[str]:
     return sorted(tool_names)
 
 
-def _raise_on_name_collisions(
-    *,
-    label: str,
-    external_root: Path,
-    internal_root: Path,
-    external_names: set[str],
-    internal_names: set[str],
-) -> None:
-    """Raise with a clear message when external/internal names collide."""
-    collisions = sorted(external_names & internal_names)
+def _raise_on_tool_name_collisions(external_root: Path, internal_root: Path) -> None:
+    """Raise RuntimeError when a tool's name is in both folders."""
+    collisions = sorted(
+        set(list_tool_module_names(external_root)) & set(list_tool_module_names(internal_root))
+    )
     if not collisions:
         return
 
     raise RuntimeError(
-        f"Config.__init__(): Ambiguous {label} names found in both external and built-in "
+        "Config.__init__(): Ambiguous tool names found in both external and built-in "
         f"libraries: {collisions}. "
-        f"External {label} root: {external_root}. Built-in {label} root: {internal_root}. "
-        f"Please rename the conflicting external {label}(s) to continue."
+        f"External tool root: {external_root}. Built-in tool root: {internal_root}. "
+        "Please rename the conflicting external tool(s) to continue."
     )
 
 
@@ -168,10 +147,9 @@ class Config(ServiceSettings):
         """Read the environment as it is now, and check the folders it names.
 
         Raises:
-            RuntimeError: The selected profile is not in the external folder, or a profile's or a
-                tool's name is in both the external and the built-in folder.
+            RuntimeError: A tool's name is in both the external and the built-in folder.
         """
-        super().__init__(DEFAULT_PROFILES_DIRECTORY)
+        super().__init__()
         external_tools_directory = os.getenv("REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY")
         self.TOOLS_DIRECTORY = Path(external_tools_directory) if external_tools_directory else None
         self.AUTOLOAD_EXTERNAL_TOOLS = _env_flag("AUTOLOAD_EXTERNAL_TOOLS", default=False)
@@ -179,66 +157,12 @@ class Config(ServiceSettings):
         logger.debug("Custom Profile: %s", self.REACHY_MINI_CUSTOM_PROFILE)
         self._check_folders()
 
-    def resolve_profile_dir(self, profile: str) -> Path:
-        """Return the directory a profile of this name is read from."""
-        return self.PROFILES_DIRECTORY / profile
-
     def _check_folders(self) -> None:
-        """Raise on a missing profile or a name in two folders, then log the folders in use."""
-        if (
-            self.REACHY_MINI_CUSTOM_PROFILE
-            and self.REACHY_MINI_CUSTOM_PROFILE != "default"
-            and self.PROFILES_DIRECTORY != DEFAULT_PROFILES_DIRECTORY
-        ):
-            selected_profile_path = self.PROFILES_DIRECTORY / self.REACHY_MINI_CUSTOM_PROFILE
-            if not (selected_profile_path / "profile.md").is_file():
-                available_profiles = sorted(_collect_profile_names(self.PROFILES_DIRECTORY))
-                raise RuntimeError(
-                    "Config.__init__(): Selected profile "
-                    f"'{self.REACHY_MINI_CUSTOM_PROFILE}' was not found in external profiles root "
-                    f"{self.PROFILES_DIRECTORY}. "
-                    f"Available external profiles: {available_profiles}. "
-                    "Either set 'REACHY_MINI_CUSTOM_PROFILE' to one of the available external "
-                    "profiles or unset 'REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY' to use built-in "
-                    "profiles."
-                )
-
-        if self.PROFILES_DIRECTORY != DEFAULT_PROFILES_DIRECTORY:
-            external_profiles = _collect_profile_names(self.PROFILES_DIRECTORY)
-            internal_profiles = _collect_profile_names(DEFAULT_PROFILES_DIRECTORY)
-            _raise_on_name_collisions(
-                label="profile",
-                external_root=self.PROFILES_DIRECTORY,
-                internal_root=DEFAULT_PROFILES_DIRECTORY,
-                external_names=external_profiles,
-                internal_names=internal_profiles,
-            )
-
+        """Raise on a tool name in two folders, then log the folders in use."""
         if self.TOOLS_DIRECTORY is not None:
-            builtin_tools_root = Path(__file__).parent / "tools"
-            external_tools = set(list_tool_module_names(self.TOOLS_DIRECTORY))
-            internal_tools = set(list_tool_module_names(builtin_tools_root))
-            _raise_on_name_collisions(
-                label="tool",
-                external_root=self.TOOLS_DIRECTORY,
-                internal_root=builtin_tools_root,
-                external_names=external_tools,
-                internal_names=internal_tools,
-            )
+            _raise_on_tool_name_collisions(self.TOOLS_DIRECTORY, Path(__file__).parent / "tools")
 
-        if self.PROFILES_DIRECTORY != DEFAULT_PROFILES_DIRECTORY:
-            logger.warning(
-                "Environment variable 'REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY' is set. "
-                "Profiles will be loaded from %s.",
-                self.PROFILES_DIRECTORY,
-            )
-        else:
-            logger.info(
-                "'REACHY_MINI_EXTERNAL_PROFILES_DIRECTORY' is not set. "
-                "Using built-in profiles from %s.",
-                DEFAULT_PROFILES_DIRECTORY,
-            )
-
+        logger.info("Profiles are read from %s.", self.PROFILES_DIRECTORY)
         if self.TOOLS_DIRECTORY is not None:
             logger.warning(
                 "Environment variable 'REACHY_MINI_EXTERNAL_TOOLS_DIRECTORY' is set. "
@@ -255,7 +179,6 @@ class Config(ServiceSettings):
 config = Config()
 
 refresh_runtime_config_from_env = config.reread_environment
-set_custom_profile = config.select_profile
 get_hf_session_url = config.session_url
 get_hf_direct_ws_url = config.direct_ws_url
 get_hf_connection_selection = config.connection_selection

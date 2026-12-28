@@ -2,10 +2,8 @@ from __future__ import annotations
 
 import argparse
 import logging
-import math
 import os
 import warnings
-from collections.abc import Mapping
 
 from reachy_companion.base.numeric import b64_size, clamp, finite_number
 
@@ -13,7 +11,6 @@ __all__ = [
     "b64_size",
     "clamp",
     "env_flag",
-    "env_number",
     "finite_number",
     "log_connection_troubleshooting",
     "parse_args",
@@ -21,21 +18,6 @@ __all__ = [
 ]
 
 logger = logging.getLogger(__name__)
-
-
-def env_number(name: str, default: float, environ: Mapping[str, str] | None = None) -> float:
-    """Return a number >= 0 from the environment, or ``default`` when it is unset, blank or invalid (invalid warns)."""
-    raw = str((os.environ if environ is None else environ).get(name, "")).strip()
-    if not raw:
-        return default
-    try:
-        value = float(raw)
-    except ValueError:
-        value = -1.0
-    if not math.isfinite(value) or value < 0:
-        logger.warning("%s=%r is not a number >= 0; using %s", name, raw, default)
-        return default
-    return value
 
 
 def env_flag(name: str, off: str) -> bool:
@@ -100,7 +82,7 @@ def log_connection_troubleshooting(logger: logging.Logger, robot_name: str | Non
     logger.error("  1. Verify reachy-mini-daemon is running")
 
     if robot_name is not None:
-        logger.error(f"  2. Daemon must be started with: --robot-name '{robot_name}'")
+        logger.error("  2. Daemon must be started with: --robot-name '%s'", robot_name)
     else:
         logger.error(
             "  2. If daemon uses --robot-name, add the same flag here: --robot-name <name>"

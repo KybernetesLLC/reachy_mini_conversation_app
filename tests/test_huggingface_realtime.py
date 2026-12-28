@@ -2371,7 +2371,7 @@ async def test_a_barge_in_drops_held_audio(monkeypatch: Any) -> None:
 @pytest.mark.asyncio
 async def test_a_cut_reply_is_never_counted_unheard(monkeypatch: Any) -> None:
     """A cut reply is either never pushed or flushed like a barge-in: the unheard count stands."""
-    from reachy_mini_conversation_app import playback_health as ph
+    from reachy_companion.speech import reply_playback as ph
 
     monkeypatch.setattr(reply_gate, "HOLD_SECONDS", 0.05)
     tracker = ph.ReplyTracker(rebuilt_at=lambda: None)

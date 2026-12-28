@@ -165,7 +165,6 @@ uv run ruff check . --fix && uv run ruff format . && uv run mypy --pretty --show
 
 - **Bug fixes** - especially in conversation loop, vision, or motion;
 - **Features** - new tools, integrations, or capabilities;
-- **Profiles** - add personalities in `profiles/` directory;
 - **Documentation** - improve README, docstrings, or guides;
 - **Testing** - add tests or improve coverage.
 

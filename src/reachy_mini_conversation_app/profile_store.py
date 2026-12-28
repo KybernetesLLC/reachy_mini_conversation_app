@@ -1,7 +1,7 @@
 """His profile, under the app's names; reachy_companion.speech.profile has the code."""
 
 from reachy_companion.speech.profile import (
-    DEFAULT_PROFILE_NAME,
+    BASELINE_PROFILE_NAME,
     ProfileDefinition,
     ProfileFormatError,
     ProfileReader,
@@ -13,16 +13,16 @@ from reachy_companion.speech.profile import (
 from reachy_mini_conversation_app.config import config
 
 __all__ = [
-    "DEFAULT_PROFILE_NAME",
+    "BASELINE_PROFILE_NAME",
     "ProfileDefinition",
     "ProfileFormatError",
     "canonical_profile_name",
     "normalize_tool_names",
-    "read_packaged_default_profile",
     "read_profile",
     "read_profile_from_directory",
+    "reader",
 ]
 
-_reader = ProfileReader(config)
-read_profile = _reader.read
-read_packaged_default_profile = _reader.read_built_in_default
+# The app's only one: it logs a fault of his profile once, however many parts of the app read it.
+reader = ProfileReader(config)
+read_profile = reader.read

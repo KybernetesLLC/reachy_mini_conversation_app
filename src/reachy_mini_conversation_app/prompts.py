@@ -3,11 +3,10 @@
 from reachy_companion.speech.profile import (
     COMPANION_MEMORY_ENV,
     THOUGHT_MEMORY_ENV,
-    ProfileReader,
     read_session_block,
 )
 
-from reachy_mini_conversation_app.config import config
+from reachy_mini_conversation_app.profile_store import reader
 
 __all__ = [
     "COMPANION_MEMORY_ENV",
@@ -18,7 +17,6 @@ __all__ = [
     "read_session_block",
 ]
 
-_reader = ProfileReader(config)
-get_profile_instructions = _reader.instructions
-get_thought_instructions = _reader.thought_instructions
-get_session_voice = _reader.voice
+get_profile_instructions = reader.instructions
+get_thought_instructions = reader.thought_instructions
+get_session_voice = reader.voice
