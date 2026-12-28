@@ -1013,14 +1013,10 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             return
 
         try:
-            send_result_to_model = not completed_tool.is_idle_tool_call
-            if send_result_to_model:
-                self.observers.mark_activity("tool_result_ready")
+            self.observers.mark_activity("tool_result_ready")
             model_result_submitted = False
-            if send_result_to_model and isinstance(completed_tool.id, str):
+            if isinstance(completed_tool.id, str):
                 if not await self._tracker.wait_own_done(completed_tool.turn_id):
-                    send_result_to_model = False
-                if not send_result_to_model:
                     logger.warning(
                         "Dropping realtime model result for tool '%s' (id=%s) because response.done was not observed",
                         completed_tool.tool_name,
@@ -1544,7 +1540,6 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
                                 args_json_str=args_json_str,
                                 deps=self.deps,
                             ),
-                            is_idle_tool_call=False,
                             source=self._missed_calls.call_source,
                             turn_id=getattr(event, "response_id", None),
                         )

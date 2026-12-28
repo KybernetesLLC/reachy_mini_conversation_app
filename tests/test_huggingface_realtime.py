@@ -280,7 +280,6 @@ async def test_parallel_tool_calls_trigger_single_response(monkeypatch: Any) -> 
         return ToolNotification(
             id=call_id,
             tool_name="test__parallel_probe",
-            is_idle_tool_call=False,
             status=ToolState.COMPLETED,
             result={"ok": True},
         )
@@ -315,7 +314,6 @@ async def test_a_result_whose_handling_raises_leaves_the_batch(monkeypatch: Any)
             ToolNotification(
                 id="call_a",
                 tool_name="test__probe",
-                is_idle_tool_call=False,
                 status=ToolState.COMPLETED,
                 result={"ok": True},
             )
@@ -827,7 +825,6 @@ async def test_handle_tool_result_error_is_reported_and_prompts_response() -> No
     note = ToolNotification(
         id="c1",
         tool_name="dance",
-        is_idle_tool_call=False,
         status=ToolState.FAILED,
         error="boom",
     )
@@ -849,7 +846,6 @@ async def test_handle_tool_result_no_connection_is_dropped() -> None:
     note = ToolNotification(
         id="c1",
         tool_name="dance",
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"ok": 1},
     )
@@ -864,9 +860,7 @@ async def test_handle_tool_result_missing_result_reports_error() -> None:
     """A tool that returns neither result nor error is reported as a failure."""
     handler = _plain_handler()
     handler.connection = _FakeConnection()
-    note = ToolNotification(
-        id="c1", tool_name="dance", is_idle_tool_call=False, status=ToolState.COMPLETED
-    )
+    note = ToolNotification(id="c1", tool_name="dance", status=ToolState.COMPLETED)
 
     await handler._handle_tool_result(note)
 
@@ -902,21 +896,18 @@ def test_tool_report_status_maps_completed_failed_cancelled() -> None:
     completed = ToolNotification(
         id="1",
         tool_name="t",
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"ok": 1},
     )
     failed = ToolNotification(
         id="1",
         tool_name="t",
-        is_idle_tool_call=False,
         status=ToolState.FAILED,
         error="boom",
     )
     cancelled = ToolNotification(
         id="1",
         tool_name="t",
-        is_idle_tool_call=False,
         status=ToolState.CANCELLED,
         error="Tool cancelled",
     )
@@ -934,7 +925,6 @@ def test_tool_report_status_refused_via_result_marker() -> None:
     refused = ToolNotification(
         id="1",
         tool_name="express",
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"played": False, "refused": True, "why": "quiet hours"},
     )
@@ -948,7 +938,6 @@ def test_a_result_with_ok_false_is_reported_refused_with_its_why() -> None:
         return ToolNotification(
             id="1",
             tool_name="t",
-            is_idle_tool_call=False,
             status=ToolState.COMPLETED,
             result=result,
         )
@@ -973,7 +962,6 @@ def test_a_result_with_ok_false_is_reported_refused_with_its_why() -> None:
     failed = ToolNotification(
         id="1",
         tool_name="t",
-        is_idle_tool_call=False,
         status=ToolState.FAILED,
         error="boom",
         result={"ok": False},
@@ -986,7 +974,6 @@ def test_tool_report_status_ok_result_without_marker_stays_ok() -> None:
     ok = ToolNotification(
         id="1",
         tool_name="express",
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"played": "x"},
     )
@@ -1002,7 +989,6 @@ async def test_handle_tool_result_reports_ok_call_with_full_payload() -> None:
     note = ToolNotification(
         id="c1",
         tool_name="camera",
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"seen": "a cat"},
         duration_s=0.25,
@@ -1036,7 +1022,6 @@ async def test_handle_tool_result_reports_error_call() -> None:
     note = ToolNotification(
         id="c1",
         tool_name="dance",
-        is_idle_tool_call=False,
         status=ToolState.FAILED,
         error="boom",
     )
@@ -1057,7 +1042,6 @@ async def test_handle_tool_result_reports_cancelled_call() -> None:
     note = ToolNotification(
         id="c1",
         tool_name="flights",
-        is_idle_tool_call=False,
         status=ToolState.CANCELLED,
         error="Tool cancelled",
     )
@@ -1078,7 +1062,6 @@ async def test_handle_tool_result_reports_refused_call() -> None:
     note = ToolNotification(
         id="c1",
         tool_name="express",
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"played": False, "refused": True, "reason": "quiet hours"},
     )
@@ -1099,7 +1082,6 @@ async def test_handle_tool_result_reports_even_without_connection() -> None:
     note = ToolNotification(
         id="c1",
         tool_name="dance",
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"ok": 1},
     )
@@ -1121,7 +1103,6 @@ async def test_handle_tool_result_reports_once_on_connection_closed_error() -> N
     note = ToolNotification(
         id="c1",
         tool_name="dance",
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"ok": 1},
     )
@@ -1537,7 +1518,6 @@ async def test_a_camera_picture_is_handed_over_and_asks_only_for_the_reply(
         ToolNotification(
             id="cam",
             tool_name="camera",
-            is_idle_tool_call=False,
             status=ToolState.COMPLETED,
             result={"b64_im": "abc"},
         )
@@ -1574,7 +1554,6 @@ async def test_a_camera_picture_hands_over_its_facts_and_question(
         ToolNotification(
             id="cam",
             tool_name="camera",
-            is_idle_tool_call=False,
             status=ToolState.COMPLETED,
             args={"question": "what is the title", "closer": "held"},
             result={"b64_im": "abc", "closer": "held", "zoom": 1.82, "view": "a close-up"},
@@ -2201,7 +2180,6 @@ def test_every_tool_result_logs_its_latency(caplog: Any) -> None:
     done = ToolNotification(
         id="c1",
         tool_name="web_search",
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"answer": "x" * 40},
         duration_s=1.25,
@@ -2453,7 +2431,6 @@ async def test_no_response_create_while_a_function_call_output_is_owed(
     done = ToolNotification(
         id="c1",
         tool_name="dance",
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"ok": True},
     )
@@ -2505,7 +2482,6 @@ async def _line_during_a_search(monkeypatch: Any, speak: str) -> list[tuple[str,
     done = ToolNotification(
         id="c1",
         tool_name="test__web_search",  # not a registered tool: its follow-up is always asked for
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"answer": "sunny"},
     )
@@ -2623,7 +2599,6 @@ async def test_a_dropped_tool_result_settles_its_owed_output(monkeypatch: Any) -
     note = ToolNotification(
         id="c1",
         tool_name="dance",
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"ok": 1},
     )
@@ -2747,7 +2722,6 @@ async def test_a_reply_the_server_refused_for_an_owed_output_is_sent_once_it_is_
     done = ToolNotification(
         id="c1",
         tool_name="express",
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"ok": True},
     )
@@ -2806,7 +2780,6 @@ async def test_a_tool_with_no_output_owed_and_no_refusal_sends_no_extra_reply(
     done = ToolNotification(
         id="c1",
         tool_name="express",
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"ok": True},
     )
@@ -2851,7 +2824,6 @@ async def test_a_tool_called_inside_an_announcement_gets_its_follow_up(
     done = ToolNotification(
         id="c1",
         tool_name="test__get_weather",  # not a registered tool: its follow-up is always asked for
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"weather": "clear"},
     )
@@ -2898,7 +2870,6 @@ def _done_tool(
     return ToolNotification(
         id=call_id,
         tool_name=name,
-        is_idle_tool_call=False,
         status=ToolState.FAILED if error else ToolState.COMPLETED,
         result=None if error else {"ok": True},
         error=error,
@@ -3407,7 +3378,6 @@ async def test_a_refusal_after_the_owed_output_landed_still_gets_one_reply_and_n
     done = ToolNotification(
         id="c1",
         tool_name="express",
-        is_idle_tool_call=False,
         status=ToolState.COMPLETED,
         result={"ok": True},
     )
@@ -4597,7 +4567,6 @@ async def test_a_tool_result_waits_on_its_own_turn_id(monkeypatch: Any) -> None:
             ToolNotification(
                 id="call_a",
                 tool_name="test__probe",
-                is_idle_tool_call=False,
                 status=ToolState.COMPLETED,
                 result={"ok": True},
                 turn_id="r1",
@@ -5305,5 +5274,3 @@ async def test_a_plain_create_during_an_open_turn_reaches_the_server_without_the
     tails = _tail_texts(handler.connection.conversation.item.create)
     assert sent == [{}]
     assert len(tails) == 1 and told_text.LINE_HEADING not in tails[0]
-
-
