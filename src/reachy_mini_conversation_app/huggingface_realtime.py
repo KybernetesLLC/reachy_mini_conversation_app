@@ -55,7 +55,7 @@ class HuggingFaceRealtimeHandler(ConversationHandler):
             settings=config,
             profile=reader,
             held_parts=self._held_parts,
-            tap=wire_log.tap,
+            record_in_wire_log=wire_log.tap,
             flush_player=lambda: self.clear_queue() if self.clear_queue else None,
             report_tool_call=self._report_tool_call,
             drop_tool_result=self._report_dropped_tool,

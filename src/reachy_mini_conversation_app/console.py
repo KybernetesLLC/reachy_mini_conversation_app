@@ -852,7 +852,7 @@ class LocalStream:
             logger.warning("camera: no frame for glance/%s", reason)
             return {"glanced": False, "reason": reason}
         b64 = base64.b64encode(jpeg).decode("ascii")
-        send = add_glance(b64, session=session, luma=luma, is_at_open=at_open)
+        send = add_glance(b64, asked_on=session, luma=luma, is_at_open=at_open)
         # The sends go on the handler's loop: this runs on the RPC server's.
         if not await self._on_handler_loop(send):
             return {"glanced": False, "reason": "the session changed"}

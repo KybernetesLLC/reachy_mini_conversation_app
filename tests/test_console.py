@@ -2266,8 +2266,8 @@ class _GlanceHandler(_FakeSessionHandler):
 
     glances_in = 0
 
-    async def add_glance(self, b64: str, *, session: Any, luma: float, is_at_open: bool) -> bool:
-        if self.connection is not session:
+    async def add_glance(self, b64: str, *, asked_on: Any, luma: float, is_at_open: bool) -> bool:
+        if self.connection is not asked_on:
             return False
         self.events.append(f"image:{b64}")
         self.glances_in += is_at_open

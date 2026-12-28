@@ -613,7 +613,7 @@ def _new_talk(recording: Recording, registry: ToolRegistry) -> Talk:
 
 async def send_glance(handler: Any, session: object, *, at_open: bool) -> bool:
     """Add a glance's picture if its session is still open; return whether it was added."""
-    return await handler.add_glance(PICTURE, session=session, luma=120.0, is_at_open=at_open)
+    return await handler.add_glance(PICTURE, asked_on=session, luma=120.0, is_at_open=at_open)
 
 
 def _record_the_output(talk: Talk) -> None:
