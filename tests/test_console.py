@@ -126,7 +126,7 @@ def test_mic_reports_and_toggles_mute_state_over_rpc() -> None:
 def _gate_stream() -> LocalStream:
     """A headless LocalStream over a mock handler."""
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
-    return LocalStream(MagicMock(), robot)
+    return LocalStream(MagicMock(connection=None), robot)
 
 
 @pytest.mark.asyncio
@@ -324,6 +324,7 @@ def _pose_stream() -> tuple[LocalStream, MovementManager, FastAPI]:
     robot = SimpleNamespace(media=SimpleNamespace(audio=None, backend=None))
     manager = MovementManager(MagicMock())
     handler = MagicMock()
+    handler.connection = None
     handler.deps = SimpleNamespace(movement_manager=manager)
     stream = LocalStream(handler, robot, settings_app=app)
     stream._init_settings_ui_if_needed()

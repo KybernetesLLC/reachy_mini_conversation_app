@@ -25,7 +25,7 @@ from typing import Any
 from unittest.mock import MagicMock, patch
 
 import numpy as np
-from reachy_companion.speech import tool_calls
+from reachy_companion.speech import connection, tool_calls
 from reachy_companion.speech.audio_frames import AdditionalOutputs
 from reachy_companion.speech.speech_ports import SpeechPorts
 from reachy_companion.speech.tool import Tool, ToolDependencies
@@ -523,11 +523,18 @@ async def _play(
 ) -> None:
     talk = _new_talk(recording, registry)
     talk.send_seconds = send_seconds
-    try:
-        await talk.open_session()
-        await script(talk)
-    finally:
-        await talk.finish()
+
+    async def build_client(*_settings: object) -> tuple[Fields, dict[str, str]]:
+        await asyncio.sleep(talk.build_seconds)
+        realtime = Fields(connect=talk.connect)
+        return Fields(realtime=realtime, base_url="wss://service.invalid"), {}
+
+    with patch.object(connection, "build_client", build_client):
+        try:
+            await talk.open_session()
+            await script(talk)
+        finally:
+            await talk.finish()
 
 
 @contextmanager
@@ -564,12 +571,13 @@ def _scripted_surroundings(registry: ToolRegistry) -> Iterator[None]:
     with (
         patch.object(tool_calls, "BackgroundTool", start_on_the_talks_clock),
         patch.multiple(
-            handler_module,
-            get_profile_instructions=lambda: "You are a small robot.",
-            get_thought_instructions=lambda: "Write back.",
-            get_session_voice=lambda default: default,
-            read_session_block=lambda: ("Earlier: a talk about the sea.", {}),
-            get_tool_specs=registry.specs,
+            handler_module.reader,
+            instructions=lambda: "You are a small robot.",
+            thought_instructions=lambda: "Write back.",
+            voice=lambda default: default,
+        ),
+        patch.object(
+            connection, "read_session_block", lambda: ("Earlier: a talk about the sea.", {})
         ),
     ):
         yield
@@ -594,28 +602,18 @@ def _new_talk(recording: Recording, registry: ToolRegistry) -> Talk:
 
     movement.set_listening = set_listening
 
-    async def build_client(*_settings: object) -> Fields:
-        await asyncio.sleep(talk.build_seconds)
-        return Fields(realtime=Fields(connect=talk.connect), base_url="wss://service.invalid")
-
-    _join(talk, build_client)
+    # Its default was bound before the clock was fixed.
+    handler._service.talk.writer.clock = time.monotonic
     _record_the_output(talk)
     return talk
 
 
-# These functions, and `_scripted_surroundings`, are all that know the handler's own names.
+# These functions, `_play` and `_scripted_surroundings` are all that know the handler's own names.
 
 
 async def send_glance(handler: Any, session: object, *, at_open: bool) -> bool:
     """Add a glance's picture if its session is still open; return whether it was added."""
     return await handler.add_glance(PICTURE, session=session, luma=120.0, is_at_open=at_open)
-
-
-def _join(talk: Talk, build_client: Callable[..., Awaitable[Fields]]) -> None:
-    """Give the handler the talk's clock and its service."""
-    # Its default was bound before the clock was fixed.
-    talk.handler._talk.writer.clock = time.monotonic
-    talk.handler._build_realtime_client = build_client
 
 
 def _record_the_output(talk: Talk) -> None:

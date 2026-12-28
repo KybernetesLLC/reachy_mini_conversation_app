@@ -6,14 +6,20 @@ The log itself is the companion's (reachy_companion.speech.wire_log), and its te
 from __future__ import annotations
 
 import asyncio
+import contextlib
 import sqlite3
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from unittest.mock import MagicMock
 
 import pytest
+from reachy_companion.speech import connection
 
 from reachy_mini_conversation_app import wire_log
+from reachy_mini_conversation_app.huggingface_realtime import HuggingFaceRealtimeHandler
+from reachy_mini_conversation_app.tools.core_tools import ToolDependencies
+from speech_support import speech_ports
 
 
 def _rows(path: Path) -> list[tuple[Any, ...]]:
@@ -107,29 +113,23 @@ async def test_the_handlers_session_is_recorded(
     monkeypatch: pytest.MonkeyPatch, tmp_path: Path
 ) -> None:
     """The real session path, its connect tapped: its session.update and events reach the log."""
-    from test_huggingface_realtime import _FakeEvent, _ordering_client, _session_handler
-
     path = tmp_path / "wire.db"
     monkeypatch.setenv(wire_log.ENV, str(path))
     monkeypatch.setattr(wire_log, "_LOG", None)
-    sent: list[tuple[str, Any]] = []
-    handler = _session_handler(monkeypatch, ())
-    handler.client = _ordering_client(
-        (
-            _FakeEvent(
-                "conversation.item.input_audio_transcription.completed",
-                item_id="u1",
-                transcript="hello",
-            ),
-        ),
-        sent,
-        handler,
-    )
-    await handler._run_realtime_session()
+    transcript = "conversation.item.input_audio_transcription.completed"
+    event = SimpleNamespace(type=transcript, item_id="u1", transcript="hello")
+
+    async def build_client(*_settings: object) -> tuple[Any, dict[str, str]]:
+        opened = contextlib.nullcontext(_Conn([event]))
+        return SimpleNamespace(realtime=SimpleNamespace(connect=lambda **_: opened)), {}
+
+    monkeypatch.setattr(connection, "build_client", build_client)
+    deps = ToolDependencies(reachy_mini=MagicMock(), movement_manager=MagicMock())
+    await HuggingFaceRealtimeHandler(deps, speech_ports()).start_up()
     log = wire_log.from_env()
     assert log is not None
     log.flush()
     kinds = [(r[0], r[1]) for r in _rows(path)]
     assert ("out", "session.update") in kinds
-    assert ("in", "conversation.item.input_audio_transcription.completed") in kinds
+    assert ("in", transcript) in kinds
     monkeypatch.setattr(wire_log, "_LOG", None)

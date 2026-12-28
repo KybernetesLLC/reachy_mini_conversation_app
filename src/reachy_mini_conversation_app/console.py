@@ -523,11 +523,7 @@ class LocalStream:
 
     def _backend_connected(self) -> bool:
         """Return whether the active handler currently has a realtime connection."""
-        try:
-            handler_state = vars(self.handler)
-        except TypeError:
-            handler_state = {}
-        return handler_state.get("connection") is not None
+        return getattr(self.handler, "connection", None) is not None
 
     async def _queue_dance(self, params: dict[str, object]) -> dict[str, object]:
         """conversation.dance's body (the RPC above)."""
