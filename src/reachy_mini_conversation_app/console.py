@@ -17,6 +17,7 @@ from typing import Any
 
 import gi
 import numpy as np
+from reachy_companion.body.movement.dances import start_dance
 from reachy_mini import ReachyMini
 from reachy_mini.apps.jsonrpc_server import JsonRpcServer
 from reachy_mini.io.jsonrpc import JsonRpcError
@@ -54,10 +55,8 @@ def _finite_float(value: object, message: str) -> float:
     return parsed
 
 
-# conversation.dance (the companion's dance intention, 2026-11-10): the tempos it takes, and
-# how long past the dance's own length the wobbler's return waits for its last move.
+# conversation.dance (the companion's dance intention, 2026-11-10): the tempos it takes.
 DANCE_BPM_LOW, DANCE_BPM_HIGH = 40.0, 240.0
-DANCE_WOBBLE_SLACK_S = 30.0
 DANCE_MAX_S = (
     60.0  # the companion's dances are at most 40 s with a beat's wait; wobbling is off throughout
 )
@@ -91,7 +90,7 @@ def _held_body_yaw(value: object) -> float:
 
     Wider than a turn's on purpose. The supervisor holds at the body yaw it reads, and a read can
     lie past a commanded limit. The mover clips what it sends and steps such a body inward
-    (moves._within_body_range); refusing here would fail the hold instead.
+    (robot_output.within_body_range); refusing here would fail the hold instead.
     """
     yaw = _finite_float(value, "pose body_yaw must be numeric")
     if abs(yaw) > _BODY_YAW_SDK_LIMIT:
@@ -294,8 +293,6 @@ class LocalStream:
         self._send_stall_told = False
         self._now: Callable[[], float] = time.monotonic
         self._background: set[asyncio.Future[Any]] = set()
-        # conversation.dance: each dance's number, so only the latest brings wobbling back.
-        self._dance_number = 0
         # The unheard-reply trigger: replies pushed, judged against the speaker's monitor.
         self._replies = playback_health.ReplyTracker()
         self._speaker_sink_cache: dict[str, Any] = {}
@@ -597,53 +594,14 @@ class LocalStream:
             )
             move.ends_on_release = True
             moves.append(move)
-        dance = GridDanceMove(moves, grid_at=grid_at, period_s=period)
+        dance = GridDanceMove(moves, grid_at=grid_at, period_seconds=period)
         if dance.duration > DANCE_MAX_S:
             raise JsonRpcError(
                 f"a dance is at most {DANCE_MAX_S:.0f}s", reason="invalid_params", code=-32602
             )
-        self._dance_number += 1
-        number = self._dance_number
-        await asyncio.to_thread(self._wobbling, False)
-        done = manager.queue_watched_move(dance)
-        seconds = dance.duration  # at most one beat's wait for the grid, then its moves
-        waiter = threading.Thread(
-            target=self._wobble_after_dance,
-            args=(manager, done, number, seconds + DANCE_WOBBLE_SLACK_S),
-            name="dance-wobble",
-            daemon=True,
-        )
-        waiter.start()
+        seconds = await start_dance(dance, self._robot, manager)
         logger.info("Dance: %d moves at %.1f bpm over %.1fs", len(moves), bpm, seconds)
         return {"queued": len(moves), "seconds": seconds}
-
-    def _wobble_after_dance(
-        self, manager: Any, done: threading.Event, number: int, wait_s: float
-    ) -> None:
-        """Turn wobbling back on once the dance's last move has played or was dropped.
-
-        Not after a later dance began (it owns the wobbler), nor once the movement manager
-        has stopped (going to sleep turned wobbling off on purpose).
-        """
-        ended = done.wait(wait_s)
-        if number != self._dance_number:
-            return
-        if not ended:
-            logger.warning("Dance: its last move had not ended %.0fs on; wobbling back on", wait_s)
-        stopped = getattr(manager, "_stop_event", None)
-        if stopped is not None and stopped.is_set():
-            return
-        self._wobbling(True)
-
-    def _wobbling(self, on: bool) -> None:
-        """Turn the SDK's audio-reactive head wobble on or off; a robot without it is left alone."""
-        call = getattr(self._robot, "enable_wobbling" if on else "disable_wobbling", None)
-        if not callable(call):
-            return
-        try:
-            call()
-        except Exception as e:
-            logger.warning("Dance: wobbling %s failed: %s", "on" if on else "off", e)
 
     def _movement_manager(self) -> Any:
         """Return the active handler's movement manager, if any."""
@@ -1342,9 +1300,9 @@ class LocalStream:
             """Hold the body in a target pose until released.
 
             Holding queues an infinite move as the movement manager's current
-            move, which blocks its own idle breathing: moves.py's
-            _manage_breathing only starts breathing when there is no current
-            move, and an infinite move never ends on its own.
+            move, which blocks its own idle breathing: the companion's move queue
+            only starts breathing when there is no current move, and an infinite
+            move never ends on its own.
             """
             manager = self._movement_manager()
             if manager is None:
@@ -1545,7 +1503,7 @@ class LocalStream:
             Each move is a library dance move played for `beats` at `bpm`, its amplitudes
             scaled by `amplitude`, the antennas still, and wobbling off until the last move
             has played or was dropped. Queued moves set a hold aside, as a cue does; a later
-            hold, or {release: true}, ends the dance (moves.py's release_hold).
+            hold, or {release: true}, ends the dance (MovementManager.release_hold).
             """
             return await self._queue_dance(params)
 

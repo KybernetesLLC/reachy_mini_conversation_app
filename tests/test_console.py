@@ -1914,14 +1914,8 @@ def test_an_unknown_cue_is_an_error(monkeypatch: pytest.MonkeyPatch) -> None:
     assert not manager._moves._queued
 
 
-_EARLIER_DANCE_WAITERS: set[threading.Thread] = set()  # waiting threads of earlier tests' dances
-
-
 def _dance_stream() -> tuple[LocalStream, MovementManager, FastAPI]:
     """_pose_stream with a robot whose wobbling calls are recorded."""
-    _EARLIER_DANCE_WAITERS.update(
-        thread for thread in threading.enumerate() if thread.name == "dance-wobble"
-    )
     stream, manager, app = _pose_stream()
     stream._robot.enable_wobbling = MagicMock()
     stream._robot.disable_wobbling = MagicMock()
@@ -1937,21 +1931,6 @@ _DANCE = {
     "bpm": 120.0,
     "grid": {"at": 1_792_500_000.25, "period_s": 0.5},  # the music's beat grid, a move beat
 }
-
-
-def _dance_waiters() -> list[threading.Thread]:
-    """Return the threads waiting for the last move of a dance this test queued."""
-    return [
-        thread
-        for thread in threading.enumerate()
-        if thread.name == "dance-wobble" and thread not in _EARLIER_DANCE_WAITERS
-    ]
-
-
-def _wait_waiter(stream: LocalStream) -> None:
-    for waiter in _dance_waiters():
-        waiter.join(timeout=2.0)
-        assert not waiter.is_alive()
 
 
 def test_a_dance_over_rpc_queues_its_moves_at_its_tempo() -> None:
@@ -2031,142 +2010,6 @@ def test_a_bad_dance_is_refused_and_moves_nothing(params: dict[str, Any], reason
     _drive_manager(manager)
     assert manager._moves.current is None and not manager._moves._queued
     stream._robot.disable_wobbling.assert_not_called()
-
-
-def test_wobbling_comes_back_once_the_dance_has_played() -> None:
-    """The dance's end turns wobbling back on: its steps and at most one beat's wait for the grid."""
-    stream, manager, app = _dance_stream()
-    _rpc_call(app, "conversation.dance", _DANCE)
-    t = manager._now()
-    _drive_manager(manager, t)
-    _drive_manager(manager, t + 8.0 - 0.01)  # its steps; the wait is still to come
-    assert getattr(manager._moves.current, "ends_on_release", False)
-    _drive_manager(manager, t + 8.5 + 0.01)  # 16 beats at 120 bpm and one beat's wait
-    assert not getattr(manager._moves.current, "ends_on_release", False)
-    assert not manager._moves._queued
-    _wait_waiter(stream)
-    stream._robot.enable_wobbling.assert_called_once()
-
-
-def test_a_dance_is_placed_on_the_grid_by_the_managers_own_sampling() -> None:
-    """Place the dance on the grid's next beat at the manager's first sample (the second review's 5).
-
-    Through the manager's pose path; its length is then that wait and the steps.
-    """
-    import time
-
-    from reachy_mini_conversation_app.dance_emotion_moves import GridDanceMove
-
-    stream, manager, app = _dance_stream()
-    grid_at = time.time() + 100.3
-    _rpc_call(app, "conversation.dance", {**_DANCE, "grid": {"at": grid_at, "period_s": 0.5}})
-    t = manager._now()
-    _drive_manager(manager, t)
-    dance = manager._moves.current
-    assert isinstance(dance, GridDanceMove) and dance.wait_s is None
-    # The move's own clock reads 0.13 s past a grid beat at the manager's sample, and the manager passes
-    # its own t (+0.07) to the move: a wrong t from the manager moves the wait.
-    dance.clock = lambda: grid_at + 0.13 + 0.07
-    manager._moves.pose_at(t + 0.07)
-    assert dance.wait_s is not None and 0.0 <= dance.wait_s < 0.5
-    # the beat it starts on is the grid's: 0.13 s past a beat, so 0.37 s to the next
-    assert dance.wait_s == pytest.approx(0.37, abs=1e-6)
-    assert abs(dance.duration - (dance.wait_s + 8.0)) < 1e-9
-    _drive_manager(manager, t + dance.duration + 0.01)
-    assert not getattr(manager._moves.current, "ends_on_release", False)
-    _wait_waiter(stream)
-
-
-def test_a_hold_ends_the_dance_and_wobbling_comes_back() -> None:
-    """A hold replaces the dance's moves, and the dropped last move brings wobbling back."""
-    stream, manager, app = _dance_stream()
-    _rpc_call(app, "conversation.dance", _DANCE)
-    _drive_manager(manager)
-
-    _rpc_call(app, "conversation.pose", {"antennas": [0.0, 0.0], "duration": 0.5})
-    _drive_manager(manager)
-
-    assert isinstance(manager._moves.current, HoldPoseMove) and not manager._moves._queued
-    _wait_waiter(stream)
-    stream._robot.enable_wobbling.assert_called_once()
-
-
-def test_a_release_ends_a_dance_with_no_hold() -> None:
-    """A release drops the dance's moves when nothing is held.
-
-    release_hold: the posture driver cuts a dance with one {release: true}.
-    """
-    stream, manager, app = _dance_stream()
-    _rpc_call(app, "conversation.dance", _DANCE)
-    _drive_manager(manager)
-    assert manager._moves.is_holding() is False
-
-    assert _rpc_call(app, "conversation.pose", {"release": True})["result"] == {"holding": False}
-    _drive_manager(manager)
-
-    assert not getattr(manager._moves.current, "ends_on_release", False)
-    assert not any(getattr(m, "ends_on_release", False) for m in manager._moves._queued)
-    _wait_waiter(stream)
-    stream._robot.enable_wobbling.assert_called_once()
-
-
-def test_a_release_ends_a_dance_that_set_a_hold_aside() -> None:
-    """A dance over a hold sets it aside; a release ends both."""
-    stream, manager, app = _dance_stream()
-    _rpc_call(app, "conversation.pose", {"antennas": [0.1, -0.1], "duration": 0.5})
-    _drive_manager(manager)
-    _rpc_call(app, "conversation.dance", _DANCE)
-    _drive_manager(manager)
-    assert manager._moves.current.ends_on_release and manager._moves.is_holding()  # set aside
-
-    _rpc_call(app, "conversation.pose", {"release": True})
-    _drive_manager(manager)
-
-    assert manager._moves.current is None and not manager._moves._queued
-    assert manager._moves.is_holding() is False
-
-
-def test_a_release_leaves_the_models_own_dance_alone() -> None:
-    """The dance tool's moves are not marked: a release with no hold stays a no-op for them."""
-    from reachy_mini_conversation_app.dance_emotion_moves import DanceQueueMove
-
-    _stream, manager, app = _pose_stream()
-    manager.queue_move(DanceQueueMove("simple_nod"))
-    _drive_manager(manager)
-
-    _rpc_call(app, "conversation.pose", {"release": True})
-    _drive_manager(manager)
-
-    assert manager._moves.current.move_name == "simple_nod"
-
-
-def test_wobbling_stays_off_once_the_movement_loop_has_stopped() -> None:
-    """A dance that ends as he goes to sleep leaves the wobble off; the manager says it stopped."""
-    stream, manager, app = _dance_stream()
-    _rpc_call(app, "conversation.dance", _DANCE)
-    _drive_manager(manager)
-    manager._stop_event.set()
-
-    _rpc_call(app, "conversation.pose", {"release": True})
-    _drive_manager(manager)
-
-    _wait_waiter(stream)
-    stream._robot.enable_wobbling.assert_not_called()
-
-
-def test_an_earlier_dance_never_brings_wobbling_back_during_a_later_one() -> None:
-    """Only the latest dance's end turns wobbling back on."""
-    stream, manager, app = _dance_stream()
-    _rpc_call(app, "conversation.dance", _DANCE)
-    first = _dance_waiters()
-    _drive_manager(manager)
-    _rpc_call(app, "conversation.pose", {"antennas": [0.0, 0.0], "duration": 0.5})  # ends it
-    _rpc_call(app, "conversation.dance", _DANCE)
-    _drive_manager(manager)
-    for waiter in first:
-        waiter.join(timeout=2.0)
-
-    stream._robot.enable_wobbling.assert_not_called()
 
 
 def test_the_preroll_keeps_four_seconds() -> None:
