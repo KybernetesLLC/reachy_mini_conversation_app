@@ -1,17 +1,18 @@
 """The companion's read functions, which the app imports from the companion's checkout."""
 
 from __future__ import annotations
-import os
-import sys
+
 import json
 import logging
+import os
 import sqlite3
 import subprocess
+import sys
 from pathlib import Path
 
 import pytest
 
-from reachy_mini_conversation_app import wire_log, companion
+from reachy_mini_conversation_app import companion, wire_log
 
 # --- the helper ----------------------------------------------------------------------------
 
@@ -165,11 +166,10 @@ def test_the_fallback_literals_equal_the_companions_constants(companion_on) -> N
     )
 
 
-def test_the_chars_per_token_is_the_companions(companion_on) -> None:
+def test_the_chars_per_token_is_the_companions() -> None:
     from reachy_mini_conversation_app import huggingface_realtime as hf
 
     cfg = {"instructions": "x" * 100, "tools": []}
-    assert companion.value("talk.context_size", "CHARS_PER_TOKEN", None) == 4
     assert hf.session_size(cfg).endswith("~25 tokens")  # (100 + len("[]")) // 4
 
 
